@@ -1,0 +1,45 @@
+# Changelog
+
+## 0.1.0 - 2026-12-02
+
+Initial release.
+
+### Added
+
+  * BAM reader: records one at a time (`read_record`, `records`), in batches, or zero-copy in
+    parallel. The parallel methods run on the BGZF reader's Rayon pool or on one created for
+    the call; their `_on_pool` forms take a `&rayon::ThreadPool`. `rayon` is re-exported.
+  * `into_par_for_each_zero_copy` and `into_par_transform` locate record boundaries mostly on
+    the BGZF inflate threads, from a speculative walk checked against the true record chain,
+    so the reading thread does not walk every record.
+  * `Reader::into_par_transform`: parallel read, edit and write that keeps the input order.
+  * BAM writer, single-threaded and multithreaded. With single-threaded compression it builds a
+    BAI or CSI index as it writes (`WriterBuilder::set_index_format`,
+    `Writer::finish_with_index`).
+  * `ReaderBuilder` (`set_worker_count`, `set_rayon_pool`, `set_require_eof_block`;
+    `build_from_path`, `build_from_reader`) builds readers over a multithreaded BGZF reader;
+    readers built with `ReaderBuilder::build_from_path` read the compressed file with
+    positioned reads on the inflate threads, without a dedicated I/O thread.
+    `WriterBuilder` (`set_compression_level`, `set_worker_count`, `set_index_format`;
+    `build_from_path`, `build_from_writer`) builds writers over an `okazaki_bgzf::AnyWriter`,
+    and rejects an index combined with a worker count. `Reader::new`, `Reader::from_path`,
+    `Writer::new` and `Writer::from_path` read and write on the calling thread.
+  * Reading a header whose text lacks `@SQ` lines adds them from the binary reference
+    dictionary.
+  * `RecordBuilder`: builds records from fields, from an existing record
+    (`RecordBuilder::from_record`) or from a SAM record (`RecordBuilder::from_sam_record`), with
+    `set_aux` and `remove_aux`.
+  * `RecordEditor`: replaces names (borrowed or owned), flags, core fields
+    (`set_reference_id`, `set_alignment_start`, `set_mapping_quality`, `set_cigar`,
+    `set_mate_reference_id`, `set_mate_alignment_start`, `set_template_length`,
+    `set_sequence_and_quality_scores`, recomputing `bin`) and auxiliary fields, keeps a base
+    range, and soft- or hard-clips alignments.
+  * `RecordRef::{sequence_iter, sequence_base, alignment_end}`.
+  * BAM to SAM record conversion: `RecordRef::to_sam_record(_into)` and `FormatSam` for
+    `RecordRef` and `Record`; a record converts to SAM and back to the same bytes.
+  * BAI and CSI indexes: build, read and write (the CSI type is `okazaki_csi::Index`).
+  * `IndexedReader`: lazy `query(&Region)` with 1-based inclusive regions, `query_unmapped`,
+    and sequential `read_record` and `records`.
+  * SIMD kernels for 4-bit sequence packing, unpacking, slicing and GC counting.
+  * Asynchronous BAM reader, writer (`async::WriterBuilder` with `set_compression_level` and
+    `build_from_writer`) and indexed region queries on Tokio (feature `async`).
