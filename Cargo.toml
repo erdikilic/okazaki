@@ -3,6 +3,7 @@ members = [
     "crates/okazaki-bam",
     "crates/okazaki-bgzf",
     "crates/okazaki-core",
+    "crates/okazaki-cram",
     "crates/okazaki-csi",
     "crates/okazaki-fasta",
     "crates/okazaki-fastq",
@@ -37,6 +38,7 @@ zstd = { version = "0.14", default-features = false }
 okazaki-bam = { path = "crates/okazaki-bam", version = "0.1" }
 okazaki-bgzf = { path = "crates/okazaki-bgzf", version = "0.1" }
 okazaki-core = { path = "crates/okazaki-core", version = "0.1" }
+okazaki-cram = { path = "crates/okazaki-cram", version = "0.1" }
 okazaki-csi = { path = "crates/okazaki-csi", version = "0.1" }
 okazaki-fasta = { path = "crates/okazaki-fasta", version = "0.1" }
 okazaki-fastq = { path = "crates/okazaki-fastq", version = "0.1", default-features = false }
