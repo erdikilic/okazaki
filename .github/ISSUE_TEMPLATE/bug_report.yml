@@ -1,0 +1,79 @@
+name: Bug report
+description: A crash, an error, wrong decoded output, or a hang
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do not attach large read files. A description, and if possible a
+        small input that reproduces the problem, is enough to start.
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The crate version from Cargo.lock, or the commit if built from git.
+      placeholder: "okazaki-fastq 0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: OS and CPU. `uname -srm` covers it.
+      placeholder: "Linux 6.8.0 x86_64"
+    validations:
+      required: true
+
+  - type: input
+    id: features
+    attributes:
+      label: Enabled features
+      placeholder: "default, or e.g. --no-default-features --features zlib-rs"
+
+  - type: dropdown
+    id: format
+    attributes:
+      label: Input format
+      multiple: true
+      options:
+        - FASTQ (plain)
+        - FASTQ (gzip)
+        - FASTQ (BGZF)
+        - FASTA
+        - SAM
+        - BAM
+        - CRAM
+        - VCF
+        - BCF
+        - Index (BAI, CSI, CRAI, tabix, FAI, GZI)
+        - Other gzip or BGZF data
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: input
+    attributes:
+      label: How was the input produced?
+      description: >-
+        The tool that wrote the file (gzip, pigz, bgzip, samtools, a basecaller…),
+        its version and compression level if known, and the file size.
+
+  - type: textarea
+    id: code
+    attributes:
+      label: Code
+      description: The smallest code that shows the problem.
+      render: rust
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What happened, and what did you expect instead?
+      description: If the output differs from another reader (htslib, noodles, seq_io), say which.
+    validations:
+      required: true

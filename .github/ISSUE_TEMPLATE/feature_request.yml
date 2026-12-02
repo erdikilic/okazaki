@@ -1,0 +1,33 @@
+name: Feature request
+description: Suggest a capability or an interface change
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the situation you are actually in, not only the feature you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behaviour
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you tried instead
+      description: Existing APIs, other libraries, or workarounds you are using today.
+
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Does this touch existing behaviour?
+      options:
+        - label: This would change decoded or written output
+        - label: This would change the public API
+        - label: This would add a dependency
