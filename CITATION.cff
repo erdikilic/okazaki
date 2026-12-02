@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+title: "okazaki: fast, parallel BAM, CRAM, VCF, FASTQ and gzip I/O for Rust"
+message: "If you use okazaki in work that you publish, please cite it."
+type: software
+authors:
+  - family-names: Kilic
+    given-names: Erdi
+repository-code: "https://github.com/erdikilic/okazaki"
+license: Apache-2.0
+version: 0.1.0
+keywords:
+  - bioinformatics
+  - BAM
+  - CRAM
+  - SAM
+  - VCF
+  - FASTQ
+  - FASTA
+  - BGZF
+  - gzip
+  - parallel decompression
+  - Rust
+abstract: >-
+  okazaki is a Rust library for reading and writing sequencing data formats:
+  BGZF and gzip, SAM, BAM, CRAM, VCF, BCF, FASTQ and FASTA, with their indexes.
+  It decodes on every core, including plain single-member gzip files through
+  speculative parallel DEFLATE decoding, and hands records to the caller
+  without copying them.
