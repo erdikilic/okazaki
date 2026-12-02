@@ -1,0 +1,104 @@
+[package]
+name = "okazaki-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+okazaki-bam = { path = "../crates/okazaki-bam" }
+okazaki-bgzf = { path = "../crates/okazaki-bgzf", features = ["parallel-gz"] }
+okazaki-cram = { path = "../crates/okazaki-cram" }
+okazaki-fasta = { path = "../crates/okazaki-fasta" }
+okazaki-fastq = { path = "../crates/okazaki-fastq" }
+okazaki-sam = { path = "../crates/okazaki-sam" }
+okazaki-vcf = { path = "../crates/okazaki-vcf" }
+flate2 = "1.1"
+libfuzzer-sys = "0.4"
+rayon = "1.12"
+
+[[bin]]
+name = "bam_record"
+path = "fuzz_targets/bam_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sam_line"
+path = "fuzz_targets/sam_line.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fastq"
+path = "fuzz_targets/fastq.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fasta"
+path = "fuzz_targets/fasta.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bgzf_reader"
+path = "fuzz_targets/bgzf_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "index"
+path = "fuzz_targets/index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parallel_gz"
+path = "fuzz_targets/parallel_gz.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vcf"
+path = "fuzz_targets/vcf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cram"
+path = "fuzz_targets/cram.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bam_zero_copy"
+path = "fuzz_targets/bam_zero_copy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bgzf_positioned"
+path = "fuzz_targets/bgzf_positioned.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fastq_bgzf_batches"
+path = "fuzz_targets/fastq_bgzf_batches.rs"
+test = false
+doc = false
+bench = false
