@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/okazaki-bgzf",
     "crates/okazaki-core",
 ]
 exclude = ["fuzz"]
@@ -27,6 +28,7 @@ tokio = { version = "1.54", default-features = false }
 zlib-rs = "0.6"
 zstd = { version = "0.14", default-features = false }
 
+okazaki-bgzf = { path = "crates/okazaki-bgzf", version = "0.1" }
 okazaki-core = { path = "crates/okazaki-core", version = "0.1" }
 
 [profile.release]
