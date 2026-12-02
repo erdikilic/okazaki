@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 220" width="880" height="220" role="img" aria-labelledby="t d">
+  <title id="t">okazaki: fast, parallel sequencing-data I/O for Rust</title>
+  <desc id="d">A compressed file is cut into fragments, which are decoded on separate threads at the same time and then joined, in order, into one stream of records, the way a cell copies DNA as Okazaki fragments and joins them into one strand.</desc>
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #0b0b0b; }
+    .name { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; font-size: 44px; font-weight: 600; }
+    .tag { font-size: 15px; fill: #52514e; }
+    .s { font-size: 12.5px; fill: #52514e; }
+    .m { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; font-size: 12.5px; fill: #52514e; }
+    .strand { fill: #ffffff; stroke: #c3c2b7; stroke-width: 1; }
+    .tick { stroke: #c3c2b7; stroke-width: 1; }
+    .flow { stroke: #898781; stroke-width: 1.25; fill: none; }
+    .f1 { fill: #2a78d6; } .f2 { fill: #199e70; } .f3 { fill: #eb6834; } .f4 { fill: #8a63d2; }
+    .join { fill: #0b0b0b; }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0.5 L7 4 L0 7.5 Z" fill="#898781"/>
+    </marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="879" height="219" rx="8" fill="#fcfcfb" stroke="#e1e0d9"/>
+
+  <text class="name" x="32" y="96">okazaki</text>
+  <text class="tag" x="34" y="126">fast, parallel I/O for sequencing data</text>
+  <text class="s" x="34" y="150">BAM · CRAM · SAM · VCF · BCF · FASTQ · FASTA · BGZF · gzip</text>
+
+  <text class="m" x="352" y="38">reads.fastq.gz</text>
+  <rect class="strand" x="352" y="46" width="496" height="16" rx="3"/>
+  <path class="tick" d="M476 46 V62 M600 46 V62 M724 46 V62"/>
+
+  <path class="flow" d="M414 62 V80" marker-end="url(#a)"/>
+  <path class="flow" d="M538 62 V80" marker-end="url(#a)"/>
+  <path class="flow" d="M662 62 V80" marker-end="url(#a)"/>
+  <path class="flow" d="M786 62 V80" marker-end="url(#a)"/>
+
+  <rect class="f1" x="356" y="84" width="116" height="12" rx="3"/>
+  <rect class="f2" x="480" y="102" width="116" height="12" rx="3"/>
+  <rect class="f3" x="604" y="84" width="116" height="12" rx="3"/>
+  <rect class="f4" x="728" y="102" width="116" height="12" rx="3"/>
+  <text class="s" x="352" y="134">decoded in parallel, one fragment per thread</text>
+
+  <path class="flow" d="M600 140 V160" marker-end="url(#a)"/>
+
+  <rect class="f1" x="352" y="166" width="124" height="16" rx="3"/>
+  <rect class="f2" x="476" y="166" width="124" height="16"/>
+  <rect class="f3" x="600" y="166" width="124" height="16"/>
+  <rect class="f4" x="724" y="166" width="124" height="16" rx="3"/>
+  <rect class="join" x="475" y="164" width="2" height="20"/>
+  <rect class="join" x="599" y="164" width="2" height="20"/>
+  <rect class="join" x="723" y="164" width="2" height="20"/>
+  <text class="s" x="352" y="204">joined in order, every seam checked: records, exactly as written</text>
+</svg>
