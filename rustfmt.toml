@@ -1,0 +1,56 @@
+# Formatting configuration for `okazaki`.
+#
+# The options in the "nightly" sections require the nightly toolchain:
+# `cargo +nightly fmt --all`. Stable `cargo fmt` runs and passes `--check` with
+# this file; it ignores the unstable options and leaves the affected code as
+# written. CI checks both.
+#
+# String reflowing (format_strings) is not enabled: multi-line error and assert
+# strings are hand-formatted.
+
+# Width and general options (stable).
+# rustfmt's default width.
+max_width = 100
+newline_style = "Unix"
+edition = "2024"
+style_edition = "2024"
+
+# Expression options (stable).
+# `Foo { x }` instead of `Foo { x: x }`.
+use_field_init_shorthand = true
+# `x?` instead of `try!(x)`.
+use_try_shorthand = true
+# Trailing comma after block match arms.
+match_block_trailing_comma = true
+
+# Literal options (stable).
+# `0x1f`, not `0x1F`.
+hex_literal_case = "Lower"
+
+# Import options (nightly).
+# Merges `use a::b; use a::c;` into `use a::{b, c};`.
+imports_granularity = "Module"
+# Groups imports as std, external crates, this crate.
+group_imports = "StdExternalCrate"
+
+# Comment options (nightly).
+# Wraps comments longer than the code width.
+wrap_comments = true
+comment_width = 100
+# Formats Rust code blocks in doc comments.
+format_code_in_doc_comments = true
+# `#[doc = "..."]` becomes `///`.
+normalize_doc_attributes = true
+
+# Item options (nightly).
+# Orders impl items as types, consts, macros, then functions.
+reorder_impl_items = true
+# Formats `macro_rules!` matchers like ordinary code.
+format_macro_matchers = true
+
+# Checks (nightly).
+# Fails on a line that cannot be fitted to max_width.
+error_on_line_overflow = true
+# Long string literals (test tables, JSON, help texts) are left as written; a
+# code line that does not fit still fails.
+error_on_unformatted = false

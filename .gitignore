@@ -1,0 +1,4 @@
+/target
+*.profdata
+*.perf
+perf.data*
