@@ -1,0 +1,161 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # A manual run checks any branch without a pull request.
+  workflow_dispatch:
+
+# Cancel superseded runs on the same ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+# The toolchain comes from rust-toolchain.toml, which rustup installs on first
+# use.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -D warnings
+
+jobs:
+  commit-message:
+    name: commit messages
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Validate commit messages
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_HEAD_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            base=$PR_BASE_SHA
+            head=$PR_HEAD_SHA
+          else
+            base=$PUSH_BEFORE_SHA
+            head=$PUSH_HEAD_SHA
+          fi
+
+          zero=0000000000000000000000000000000000000000
+          if [ -n "$base" ] && [ "$base" != "$zero" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then
+            commits=$(git rev-list --no-merges --reverse "$base..$head")
+          elif [ "$(git rev-list --no-walk --count --merges "$head")" = 0 ]; then
+            commits=$head
+          else
+            commits=
+          fi
+
+          status=0
+          for commit in $commits; do
+            # Dependabot writes its own message body; its subjects follow the format.
+            case "$(git show -s --format=%ae "$commit")" in
+              *'dependabot[bot]@users.noreply.github.com') continue ;;
+            esac
+            message_file="$RUNNER_TEMP/commit-message-$commit"
+            git show -s --format=%B "$commit" > "$message_file"
+            if ! scripts/validate-commit-message.sh "$message_file"; then
+              printf 'Commit %s has an invalid message.\n' "$commit" >&2
+              status=1
+            fi
+          done
+          exit "$status"
+
+  # rustfmt.toml mixes stable and nightly options; both toolchains must agree.
+  fmt:
+    name: formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo fmt --all -- --check
+      - run: rustup toolchain install nightly --profile minimal --component rustfmt
+      - run: cargo +nightly fmt --all -- --check
+
+  # macOS runners are aarch64, so the NEON kernels are compiled and tested there.
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --workspace --all-features --locked
+      - run: cargo test --workspace --release --locked
+
+  features:
+    name: feature combinations
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p okazaki-bgzf --no-default-features --features libdeflate --locked
+      - run: cargo test -p okazaki-bgzf --no-default-features --features zlib-rs --locked
+      - run: cargo test -p okazaki-bgzf --no-default-features --features parallel-gz,zlib-rs --locked
+      - run: cargo check -p okazaki --no-default-features --locked
+      - run: cargo check -p okazaki --no-default-features --features sam --locked
+      - run: cargo check -p okazaki --no-default-features --features bam --locked
+      - run: cargo test -p okazaki --no-default-features --features "bgzf,sam,bam,fastq,fasta,parallel-gz" --locked
+      - run: cargo check -p okazaki --no-default-features --features fasta --locked
+      - run: cargo check -p okazaki --no-default-features --features vcf --locked
+      - run: cargo check -p okazaki --no-default-features --features cram --locked
+      - run: cargo test -p okazaki-fastq --features async --locked
+
+  # Surfaces breakage from newer stable releases before the pin is bumped.
+  stable:
+    name: latest stable
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --workspace --all-features --locked
+
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Rustdoc reads RUSTDOCFLAGS, not RUSTFLAGS.
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --workspace --no-deps --all-features --locked
+      # docs.rs builds with nightly and `--cfg docsrs`, which labels feature-gated items.
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +nightly doc --workspace --no-deps --all-features --locked
+        env:
+          RUSTDOCFLAGS: --cfg docsrs -D warnings
+
+  deny:
+    name: licenses and advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check bans licenses sources advisories
