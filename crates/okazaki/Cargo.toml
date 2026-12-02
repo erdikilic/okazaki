@@ -1,0 +1,104 @@
+[package]
+name = "okazaki"
+description = "Fast, parallel BAM, CRAM, SAM, VCF, FASTQ, FASTA and gzip I/O for bioinformatics"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/okazaki"
+readme.workspace = true
+keywords = ["bioinformatics", "bam", "fastq", "fasta", "sam"]
+categories = ["science::bioinformatics", "compression", "parser-implementations"]
+
+[features]
+default = ["bgzf", "sam", "bam", "fastq", "fasta", "parallel-gz", "libdeflate"]
+bgzf = ["dep:okazaki-bgzf", "okazaki-bgzf/rayon"]
+sam = ["dep:okazaki-sam"]
+bam = ["dep:okazaki-bam", "bgzf", "csi", "sam"]
+csi = ["dep:okazaki-csi", "bgzf"]
+fastq = ["dep:okazaki-fastq", "bgzf", "sam"]
+fasta = ["dep:okazaki-fasta", "bgzf"]
+vcf = ["dep:okazaki-vcf", "bgzf", "csi"]
+cram = ["dep:okazaki-cram", "bam", "fasta"]
+gz = ["okazaki-bgzf?/gz"]
+parallel-gz = ["okazaki-bgzf?/parallel-gz"]
+libdeflate = [
+    "okazaki-bgzf?/libdeflate",
+    "okazaki-fastq?/libdeflate",
+    "okazaki-fasta?/libdeflate",
+]
+zlib-rs = ["okazaki-bgzf?/zlib-rs", "okazaki-fasta?/zlib-rs"]
+zstd = ["okazaki-fastq?/zstd"]
+async = [
+    "okazaki-bgzf?/async",
+    "okazaki-bam?/async",
+    "okazaki-fastq?/async",
+    "okazaki-fasta?/async",
+    "okazaki-vcf?/async",
+]
+
+[dependencies]
+rayon.workspace = true
+
+okazaki-bam = { workspace = true, optional = true }
+okazaki-bgzf = { path = "../okazaki-bgzf", version = "0.1", optional = true, default-features = false }
+okazaki-core.workspace = true
+okazaki-cram = { workspace = true, optional = true }
+okazaki-csi = { workspace = true, optional = true }
+okazaki-fasta = { path = "../okazaki-fasta", version = "0.1", optional = true, default-features = false }
+okazaki-fastq = { workspace = true, optional = true }
+okazaki-sam = { workspace = true, optional = true }
+okazaki-vcf = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["fs", "macros", "rt"] }
+
+[[example]]
+name = "async_bam_count"
+required-features = ["async", "bam"]
+doc-scrape-examples = true
+
+[[example]]
+name = "bam_filter"
+required-features = ["bam"]
+doc-scrape-examples = true
+
+[[example]]
+name = "bam_region"
+required-features = ["bam"]
+doc-scrape-examples = true
+
+[[example]]
+name = "bgzf_compress"
+required-features = ["bgzf"]
+doc-scrape-examples = true
+
+[[example]]
+name = "fastq_count"
+required-features = ["fastq"]
+doc-scrape-examples = true
+
+[[example]]
+name = "fastq_filter"
+required-features = ["fastq"]
+doc-scrape-examples = true
+
+[[example]]
+name = "paired_count"
+required-features = ["fastq"]
+doc-scrape-examples = true
+
+[[example]]
+name = "vcf_to_bcf"
+required-features = ["vcf"]
+doc-scrape-examples = true
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+cargo-args = ["-Zunstable-options", "-Zrustdoc-scrape-examples"]

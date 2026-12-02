@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/okazaki",
     "crates/okazaki-bam",
     "crates/okazaki-bgzf",
     "crates/okazaki-core",

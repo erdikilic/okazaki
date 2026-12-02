@@ -278,6 +278,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "okazaki"
+version = "0.1.0"
+dependencies = [
+ "okazaki-bam",
+ "okazaki-bgzf",
+ "okazaki-core",
+ "okazaki-cram",
+ "okazaki-csi",
+ "okazaki-fasta",
+ "okazaki-fastq",
+ "okazaki-sam",
+ "okazaki-vcf",
+ "rayon",
+ "tokio",
+]
+
+[[package]]
 name = "okazaki-bam"
 version = "0.1.0"
 dependencies = [
