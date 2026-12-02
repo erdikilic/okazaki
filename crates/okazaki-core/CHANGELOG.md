@@ -1,0 +1,18 @@
+# Changelog
+
+## 0.1.0 - 2026-12-02
+
+Initial release.
+
+### Added
+
+  * `Region`: a reference sequence name and a 1-based inclusive interval, built with
+    `Region::new` from any `u64` range or `Region::whole`, or parsed from `name`, `name:start`,
+    `name:start-` and `name:start-end` (thousands separators allowed, `{name}` for names
+    containing `:`).
+  * `Region::parse_with` resolves region strings against the known reference names, so names
+    containing `:` need no braces.
+  * `Region::contains`, `Region::overlaps` and `Region::to_zero_based` (the 0-based half-open
+    bounds used by binning indexes); `Display` writes a string that parses back.
+  * `region::Error` converts into `io::Error` (`NotFound` for an unknown reference sequence,
+    `InvalidInput` otherwise).
