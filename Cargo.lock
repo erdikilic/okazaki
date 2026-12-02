@@ -228,6 +228,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "okazaki-fasta"
+version = "0.1.0"
+dependencies = [
+ "async-compression",
+ "flate2",
+ "okazaki-bgzf",
+ "okazaki-core",
+ "tokio",
+]
+
+[[package]]
 name = "okazaki-fastq"
 version = "0.1.0"
 dependencies = [
