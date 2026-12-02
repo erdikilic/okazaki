@@ -1,0 +1,32 @@
+# Changelog
+
+## 0.1.0 - 2026-12-02
+
+Initial release.
+
+### Added
+
+  * VCF header with typed INFO, FORMAT, FILTER and contig definitions, including the `Number`
+    codes of VCF 4.4 (`P`) and 4.5 (`LA`, `LR`, `LG`, `M`).
+  * VCF reader (plain, BGZF, gzip) and writer (`get_ref`, `get_mut`, `into_inner`); lazy
+    record views and a record builder.
+  * BCF 2.2 reader and writer; the writer can build the CSI index as it writes
+    (`bcf::WriterBuilder::set_index`, `finish_with_index`).
+  * `ReaderBuilder` and `bcf::ReaderBuilder` (`set_compression`, `set_worker_count`,
+    `set_require_eof_block`; `build_from_path`, `build_from_reader`) detect or take the
+    compression and inflate BGZF on the calling thread or on worker threads; `Reader::from_path`
+    and `bcf::Reader::from_path` use them with the defaults.
+  * `WriterBuilder` and `bcf::WriterBuilder` (`set_compression`, `set_compression_level`,
+    `set_worker_count`, and `set_index` for BCF; `build_from_path`, `build_from_writer`) build
+    writers over an `okazaki_bgzf::AnyWriter`, whose `finish` writes the BGZF end-of-file marker.
+    The VCF writer builder takes the compression from the file extension by default. A BCF
+    index combined with worker threads or uncompressed output is rejected.
+  * `Compression` (`Plain`, `Bgzf`).
+  * `records()` iterators of owned records on the VCF and BCF readers.
+  * Tabix (`.tbi`) and CSI indexes: build, read, write (the CSI type is `okazaki_csi::Index`);
+    lazy `query(&Region)` on VCF (tabix) and BCF (CSI) with 1-based inclusive regions.
+  * Asynchronous VCF reader and writer on Tokio (feature `async`).
+  * Typed genotypes: `Sample::genotype` returns a `Genotype` of `Allele`s (index and
+    `Phasing`), parsed and written as in VCF 4.4.
+  * `RecordBuilder::from_record`, `set_info`, `remove_info` and `select_samples`;
+    `Header::{remove_info, remove_format, subset_samples}`.

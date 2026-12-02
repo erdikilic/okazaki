@@ -1,0 +1,329 @@
+//! BCF 2.2 writing.
+
+use std::io::{self, Write};
+
+use okazaki_bgzf::{AnyWriter, VirtualPosition};
+use okazaki_csi::{Chunk, Indexer};
+
+use crate::csi;
+use crate::header::Header;
+use crate::indexing::SortCheck;
+use crate::record::Record;
+
+mod builder;
+mod encode;
+mod typed;
+
+pub use builder::WriterBuilder;
+use encode::{Dictionaries, Scratch, encode_indiv, encode_shared};
+
+fn invalid_input(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
+fn invalid_data(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// A BCF 2.2 writer.
+///
+/// [`Writer::new`] writes BGZF-compressed BCF, the usual `.bcf` format;
+/// [`Writer::from_uncompressed`] writes the binary stream without compression; a [`WriterBuilder`]
+/// sets the compression, compression level and threads, and can build a CSI index while
+/// writing. Call [`Writer::write_header`] once, then [`Writer::write_record`] for each record,
+/// and finally [`Writer::finish`] (BGZF and built writers) or [`Writer::into_inner`]
+/// (uncompressed).
+///
+/// Records are VCF [`Record`]s; each field is encoded with the type of its header definition:
+///
+/// - Integers use the smallest of int8, int16 and int32 that holds every present value of the field
+///   (of all samples, for FORMAT fields). Values below `-2^31 + 8` are rejected, since BCF reserves
+///   them for markers.
+/// - Floats are stored as 32-bit IEEE values; `.` becomes the BCF missing value.
+/// - String and Character values are stored as their VCF text, so a list of characters keeps its
+///   commas, as htslib stores it.
+/// - `GT` is stored as allele codes `(allele + 1) << 1 | phased`. A sample with fewer alleles than
+///   the record's largest ploidy is padded with end-of-vector markers.
+/// - In FORMAT data, a sample that omits a trailing field stores it as missing (`.`), as htslib
+///   does, so it is decoded as `.`. Values shorter than the longest of the record are padded with
+///   end-of-vector markers (NUL bytes for strings).
+/// - `rlen` is `END - POS + 1` when INFO has an `END` at or after POS, and the length of REF
+///   otherwise.
+///
+/// The header text is written unchanged; its string and contig dictionaries are derived as BCF
+/// 2.2 specifies (see [`crate::bcf`]), so readers that build them the same way decode the
+/// records. Contigs, filters, INFO and FORMAT keys used by a record must be defined in the
+/// header.
+///
+/// ```
+/// use okazaki_vcf::{Header, Record, bcf};
+///
+/// let text = concat!(
+///     "##fileformat=VCFv4.3\n",
+///     "##contig=<ID=chr1>\n",
+///     "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n",
+///     "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n",
+///     "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\n",
+/// );
+/// let header = Header::parse(text.as_bytes())?;
+/// let record = Record::parse("chr1\t100\trs7\tA\tG\t29.5\tPASS\tDP=14\tGT\t0|1")?;
+///
+/// let mut writer = bcf::Writer::new(Vec::new());
+/// writer.write_header(&header)?;
+/// writer.write_record(&record)?;
+/// let data = writer.finish()?;
+///
+/// let mut reader = bcf::Reader::new(data.as_slice());
+/// reader.read_header()?;
+/// let mut decoded = Record::default();
+/// assert!(reader.read_record(&mut decoded)?);
+/// assert_eq!(decoded, record);
+/// # Ok::<(), std::io::Error>(())
+/// ```
+#[derive(Debug)]
+pub struct Writer<W> {
+    inner: W,
+    dicts: Option<Dictionaries>,
+    shared: Vec<u8>,
+    indiv: Vec<u8>,
+    scratch: Scratch,
+    indexing: Option<Box<Indexing<W>>>,
+}
+
+/// CSI index state of a [`Writer`] built with [`WriterBuilder::set_index`].
+#[derive(Debug)]
+struct Indexing<W> {
+    /// Returns the virtual position of the next byte written to the BGZF writer.
+    position: fn(&W) -> VirtualPosition,
+    indexer: Indexer,
+    sort: SortCheck,
+    /// Contig names by BCF contig index, set by [`Writer::write_header`].
+    contigs: Vec<Option<String>>,
+    /// Set when a record was written without being indexed; the index is then unusable.
+    incomplete: bool,
+}
+
+impl<W> Indexing<W> {
+    /// Indexes the record whose site data is `shared`, stored at `start..stop`.
+    fn add(
+        &mut self,
+        shared: &[u8],
+        start: VirtualPosition,
+        stop: VirtualPosition,
+    ) -> io::Result<()> {
+        let field = |i: usize| i32::from_le_bytes(shared[4 * i..4 * i + 4].try_into().unwrap());
+        let (chrom, pos, rlen) = (field(0), field(1), field(2));
+        let tid = usize::try_from(chrom).unwrap_or(usize::MAX);
+        let beg = u64::try_from(pos).unwrap_or(0);
+        let end = beg + u64::try_from(rlen).unwrap_or(0).max(1);
+        let name = self.contigs.get(tid).cloned().flatten().unwrap_or_default();
+        let result = self
+            .sort
+            .check(tid, beg, |last| match last {
+                Some(last) => format!(
+                    "BCF record at {name}:{} follows {name}:{}",
+                    beg + 1,
+                    last + 1
+                ),
+                None => format!("BCF record at {name}:{}", beg + 1),
+            })
+            .and_then(|()| {
+                self.indexer
+                    .add_record(tid, Some((beg, end)), true, Chunk::new(start, stop))
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "record ending at {end} exceeds the CSI coordinate limit of 2^35"
+                            ),
+                        )
+                    })
+            });
+        if result.is_err() {
+            self.incomplete = true;
+        }
+        result
+    }
+}
+
+impl<W: Write> Writer<okazaki_bgzf::Writer<W>> {
+    /// Creates a writer of BGZF-compressed BCF over `inner`, compressed on the calling thread at
+    /// the default level; see [`WriterBuilder`] for other settings.
+    pub fn new(inner: W) -> Self {
+        Self::from_uncompressed(okazaki_bgzf::Writer::new(inner))
+    }
+
+    /// Writes the remaining data and the BGZF end-of-file marker, and returns the underlying
+    /// sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from compression or the underlying sink.
+    pub fn finish(self) -> io::Result<W> {
+        self.inner.finish()
+    }
+}
+
+impl<W: Write> Writer<AnyWriter<W>> {
+    /// Finishes the output, writing the BGZF end-of-file marker block for BGZF output, and
+    /// returns the underlying sink, flushed; see [`AnyWriter::finish`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from compression or the underlying sink.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the writer thread of a multithreaded BGZF writer panicked.
+    pub fn finish(self) -> io::Result<W> {
+        self.inner.finish()
+    }
+
+    /// Writes the remaining data and the BGZF end-of-file marker, and returns the underlying sink
+    /// with the CSI index built while writing (see [`WriterBuilder::set_index`]), as
+    /// [`csi::build_from_bcf`] would build it from the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if the writer was built without an index;
+    /// [`io::ErrorKind::InvalidData`] if a record could not be indexed (unsorted records, or a
+    /// record ending at or beyond 2^35); and the errors of [`finish`](Self::finish).
+    pub fn finish_with_index(self) -> io::Result<(W, csi::Index)> {
+        let (Some(indexing), AnyWriter::Single(mut bgzf)) = (self.indexing, self.inner) else {
+            return Err(invalid_input(
+                "indexing was not enabled (see bcf::WriterBuilder::set_index)",
+            ));
+        };
+        if indexing.incomplete {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "some records were written without being indexed",
+            ));
+        }
+        let mut indexer = indexing.indexer;
+        // Once the last data block is flushed, the end of the last record is the start of the
+        // following block. An index built from the finished file records that virtual position,
+        // so the recorded end is replaced with it.
+        let tail = bgzf.virtual_position();
+        bgzf.flush()?;
+        indexer.replace_end(tail, bgzf.virtual_position());
+        let inner = bgzf.finish()?;
+        Ok((inner, indexer.build(indexing.contigs.len())))
+    }
+}
+
+impl<W> Writer<W> {
+    /// Creates a writer of uncompressed BCF over `inner`.
+    ///
+    /// `inner` may also be a BGZF writer built elsewhere; finish it after [`Writer::into_inner`].
+    /// [`WriterBuilder`] builds writers with a compression level, threads or an index.
+    pub fn from_uncompressed(inner: W) -> Self {
+        Self {
+            inner,
+            dicts: None,
+            shared: Vec::new(),
+            indiv: Vec::new(),
+            scratch: Scratch::default(),
+            indexing: None,
+        }
+    }
+
+    /// Returns a shared reference to the underlying sink.
+    pub fn get_ref(&self) -> &W {
+        &self.inner
+    }
+
+    /// Returns a mutable reference to the underlying sink.
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.inner
+    }
+
+    /// Consumes the writer and returns the underlying sink, without flushing it.
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: Write> Writer<W> {
+    /// Writes the BCF magic number and the header text, and builds the dictionaries used to
+    /// encode records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if the header has `2^24` or more samples or its
+    /// text contains a NUL byte or exceeds 4 GiB, and any error from the underlying sink.
+    pub fn write_header(&mut self, header: &Header) -> io::Result<()> {
+        let dicts = Dictionaries::new(header)?;
+        let mut text = header.to_text().into_bytes();
+        if text.contains(&0) {
+            return Err(invalid_input("VCF header text contains a NUL byte"));
+        }
+        text.push(0);
+        let l_text = u32::try_from(text.len())
+            .map_err(|_| invalid_input("VCF header text is too long for BCF"))?;
+        self.inner.write_all(b"BCF\x02\x02")?;
+        self.inner.write_all(&l_text.to_le_bytes())?;
+        self.inner.write_all(&text)?;
+        self.dicts = Some(dicts);
+        if let Some(indexing) = self.indexing.as_deref_mut() {
+            indexing.contigs = header.contig_dictionary();
+        }
+        Ok(())
+    }
+
+    /// Encodes `record` and writes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if the header has not been written, the record
+    /// uses a contig, filter, INFO or FORMAT key that the header does not define, its number of
+    /// sample columns differs from the header, or a count exceeds a BCF field width (65 535
+    /// alleles or INFO fields, 255 FORMAT keys). Returns [`io::ErrorKind::InvalidData`] if a
+    /// position, number or genotype does not parse, a non-flag INFO field has no value, or a
+    /// flag has one. Returns any error from the underlying sink. Nothing is written when one of
+    /// these errors is returned. When building an index ([`WriterBuilder::set_index`]), returns
+    /// [`io::ErrorKind::InvalidData`] for a record out of order or ending at or beyond 2^35,
+    /// after the record has been written; the index is then unusable.
+    pub fn write_record(&mut self, record: &Record) -> io::Result<()> {
+        let dicts = self
+            .dicts
+            .as_ref()
+            .ok_or_else(|| invalid_input("BCF header must be written before records"))?;
+        self.shared.clear();
+        self.indiv.clear();
+        encode_shared(dicts, record, &mut self.shared, &mut self.scratch)?;
+        encode_indiv(dicts, record, &mut self.indiv, &mut self.scratch)?;
+        let l_shared = u32::try_from(self.shared.len())
+            .map_err(|_| invalid_input("BCF record site data exceeds 4 GiB"))?;
+        let l_indiv = u32::try_from(self.indiv.len())
+            .map_err(|_| invalid_input("BCF record sample data exceeds 4 GiB"))?;
+        let Some(indexing) = self.indexing.as_deref_mut() else {
+            self.inner.write_all(&l_shared.to_le_bytes())?;
+            self.inner.write_all(&l_indiv.to_le_bytes())?;
+            self.inner.write_all(&self.shared)?;
+            return self.inner.write_all(&self.indiv);
+        };
+        let start = (indexing.position)(&self.inner);
+        let written = self
+            .inner
+            .write_all(&l_shared.to_le_bytes())
+            .and_then(|()| self.inner.write_all(&l_indiv.to_le_bytes()))
+            .and_then(|()| self.inner.write_all(&self.shared))
+            .and_then(|()| self.inner.write_all(&self.indiv));
+        if written.is_err() {
+            indexing.incomplete = true;
+        }
+        written?;
+        let stop = (indexing.position)(&self.inner);
+        indexing.add(&self.shared, start, stop)
+    }
+
+    /// Flushes the underlying sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from the underlying sink.
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}

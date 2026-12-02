@@ -261,6 +261,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "okazaki-vcf"
+version = "0.1.0"
+dependencies = [
+ "async-compression",
+ "flate2",
+ "memchr",
+ "okazaki-bgzf",
+ "okazaki-core",
+ "okazaki-csi",
+ "tokio",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
