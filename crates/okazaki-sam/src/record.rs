@@ -1,0 +1,647 @@
+//! SAM v1 text alignment records: a borrowed line view ([`RecordRef`]) and an owned, reusable
+//! record ([`Record`]).
+
+use std::io;
+
+use crate::aux::{
+    AuxValueBuf, Tag, format_aux_buf_text, parse_aux_text_fields, parse_aux_text_fields_into,
+};
+use crate::cigar::{CigarKind, CigarOp};
+use crate::flags::Flags;
+
+/// Parses a SAM CIGAR string (e.g. `10M2I3D5S` or `*`) into `dst`, clearing `dst` first.
+///
+/// Each operation is `[0-9]+[MIDNSHP=X]`; zero-length operations are accepted as the SAM
+/// specification permits. An empty string is rejected (an absent CIGAR is written as `*`).
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidData`] if `raw` is empty, contains a byte other than a digit
+/// or an op letter, has an op without a length or trailing digits without an op, or has a length
+/// that overflows `u32`. `dst` holds the operations parsed before the error.
+pub fn parse_cigar_into(raw: &[u8], dst: &mut Vec<CigarOp>) -> io::Result<()> {
+    dst.clear();
+    if raw == b"*" {
+        return Ok(());
+    }
+    if raw.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty SAM CIGAR field",
+        ));
+    }
+    let mut len: u32 = 0;
+    let mut have_digits = false;
+    for &b in raw {
+        let d = b.wrapping_sub(b'0');
+        if d <= 9 {
+            len = len
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(u32::from(d)))
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "SAM CIGAR op length overflow")
+                })?;
+            have_digits = true;
+        } else if let Some(kind) = CigarKind::from_byte(b) {
+            if !have_digits {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SAM CIGAR op missing length",
+                ));
+            }
+            dst.push(CigarOp::new(kind, len));
+            len = 0;
+            have_digits = false;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid SAM CIGAR byte 0x{b:02x}"),
+            ));
+        }
+    }
+    if have_digits {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing digits in SAM CIGAR string",
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+fn parse_u32_ascii(raw: &[u8]) -> io::Result<u32> {
+    if raw.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty SAM integer field",
+        ));
+    }
+    let mut acc: u32 = 0;
+    for &b in raw {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid digit in SAM unsigned integer",
+            ));
+        }
+        acc = acc
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(u32::from(d)))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "SAM u32 field overflow"))?;
+    }
+    Ok(acc)
+}
+
+#[inline]
+fn parse_i32_ascii(raw: &[u8]) -> io::Result<i32> {
+    let (neg, digits) = match raw {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, raw),
+    };
+    if digits.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty SAM signed integer field",
+        ));
+    }
+    let mut mag: u64 = 0;
+    for &b in digits {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid digit in SAM signed integer",
+            ));
+        }
+        mag = mag
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(u64::from(d)))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "SAM i32 overflow"))?;
+    }
+    let val = if neg {
+        0i64.checked_sub_unsigned(mag)
+    } else {
+        i64::try_from(mag).ok()
+    }
+    .and_then(|v| i32::try_from(v).ok())
+    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "SAM i32 out of range"))?;
+    Ok(val)
+}
+
+/// Parses a 1-based SAM position column (POS or PNEXT); `0` means unavailable.
+fn parse_position(raw: &[u8], what: &str) -> io::Result<Option<u32>> {
+    let p = parse_u32_ascii(raw)?;
+    if p > i32::MAX as u32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("SAM {what} exceeds 2147483647"),
+        ));
+    }
+    Ok((p > 0).then_some(p))
+}
+
+#[inline]
+fn push_u32(out: &mut Vec<u8>, mut n: u32) {
+    if n < 10 {
+        out.push(b'0' + n as u8);
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+#[inline]
+fn push_i32(out: &mut Vec<u8>, n: i32) {
+    if n < 0 {
+        out.push(b'-');
+    }
+    push_u32(out, n.unsigned_abs());
+}
+
+/// Borrowed view of one SAM v1 alignment line: 11 mandatory TAB-separated columns followed by
+/// optional `TAG:TYPE:VALUE` fields, without the line terminator.
+///
+/// Construction ([`parse_line`](Self::parse_line)) only locates the column boundaries. Accessors
+/// return borrowed column bytes; numeric columns are parsed on each call and return an error if
+/// malformed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordRef<'a> {
+    line: &'a [u8],
+    /// End byte indices of the first 10 TAB separators (splitting 11 mandatory columns) +
+    /// optional 11th TAB starting the aux fields (`tab_pos[10] == line.len()` if no aux).
+    tabs: [usize; 11],
+}
+
+/// Maximum QNAME length permitted by SAMv1 (`l_read_name` in BAM includes a trailing NUL).
+const MAX_QNAME_LEN: usize = 254;
+
+impl<'a> RecordRef<'a> {
+    /// Splits a SAM alignment line (with the trailing `\r`/`\n` already removed) into its 11
+    /// mandatory columns and the optional aux tail, without allocating.
+    ///
+    /// Only the column count and QNAME length are validated here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if the line has fewer than 11 columns or QNAME is
+    /// empty or longer than 254 bytes.
+    pub fn parse_line(line: &'a [u8]) -> io::Result<Self> {
+        let mut tabs = [line.len(); 11];
+        let mut pos = 0usize;
+        for (i, slot) in tabs.iter_mut().enumerate().take(10) {
+            let rel = memchr::memchr(b'\t', &line[pos..]).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "SAM record has fewer than 11 columns (stopped at col {})",
+                        i + 1
+                    ),
+                )
+            })?;
+            *slot = pos + rel;
+            pos = *slot + 1;
+        }
+        // Optional 11th tab separating QUAL from optional aux tags.
+        if let Some(rel) = memchr::memchr(b'\t', &line[pos..]) {
+            tabs[10] = pos + rel;
+        }
+        // QNAME is `*` or 1..=254 bytes; longer names cannot be represented in BAM.
+        if tabs[0] == 0 || tabs[0] > MAX_QNAME_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "SAM QNAME must be 1..={MAX_QNAME_LEN} bytes (got {})",
+                    tabs[0]
+                ),
+            ));
+        }
+        Ok(Self { line, tabs })
+    }
+
+    /// Returns the entire line this view was parsed from.
+    #[inline]
+    pub fn raw_line(&self) -> &'a [u8] {
+        self.line
+    }
+
+    #[inline]
+    fn col(&self, idx: usize) -> &'a [u8] {
+        let start = if idx == 0 { 0 } else { self.tabs[idx - 1] + 1 };
+        let end = self.tabs[idx];
+        &self.line[start..end]
+    }
+
+    /// Raw QNAME column (`*` if missing).
+    #[inline]
+    pub fn raw_name(&self) -> &'a [u8] {
+        self.col(0)
+    }
+
+    /// Read name (`None` if `*`).
+    #[inline]
+    pub fn name(&self) -> Option<&'a [u8]> {
+        let q = self.col(0);
+        (q != b"*").then_some(q)
+    }
+
+    /// Parses the FLAG column into [`Flags`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if the column is not a decimal integer in
+    /// `0..=65535`.
+    #[inline]
+    pub fn flags(&self) -> io::Result<Flags> {
+        let bits = parse_u32_ascii(self.col(1))?;
+        let bits = u16::try_from(bits)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SAM FLAG exceeds u16"))?;
+        Ok(Flags::from_bits(bits))
+    }
+
+    /// Reference sequence name (`None` if `*`).
+    #[inline]
+    pub fn reference_name(&self) -> Option<&'a [u8]> {
+        let r = self.col(2);
+        (r != b"*").then_some(r)
+    }
+
+    /// Parses POS, the 1-based leftmost mapping position (`None` if `0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if the column is not a decimal integer in
+    /// `0..=2147483647` (SAMv1 `[0, 2^31-1]`).
+    #[inline]
+    pub fn alignment_start(&self) -> io::Result<Option<u32>> {
+        parse_position(self.col(3), "POS")
+    }
+
+    /// Parses MAPQ (`None` if `255`, meaning unavailable).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if the column is not a decimal integer in
+    /// `0..=255`.
+    #[inline]
+    pub fn mapping_quality(&self) -> io::Result<Option<u8>> {
+        let m = parse_u32_ascii(self.col(4))?;
+        let m = u8::try_from(m)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SAM MAPQ exceeds u8"))?;
+        Ok((m != 255).then_some(m))
+    }
+
+    /// Raw CIGAR column bytes (e.g. `b"100M"` or `b"*"`).
+    #[inline]
+    pub fn raw_cigar(&self) -> &'a [u8] {
+        self.col(5)
+    }
+
+    /// Parses the CIGAR column into `dst`, clearing it first; `*` yields no operations.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`parse_cigar_into`].
+    #[inline]
+    pub fn cigar_into(&self, dst: &mut Vec<CigarOp>) -> io::Result<()> {
+        parse_cigar_into(self.col(5), dst)
+    }
+
+    /// Raw RNEXT column (`*`, `=`, or reference name).
+    #[inline]
+    pub fn raw_mate_reference_name(&self) -> &'a [u8] {
+        self.col(6)
+    }
+
+    /// Mate reference sequence name, resolving `=` to
+    /// [`reference_name`](Self::reference_name) and `*` to `None`.
+    #[inline]
+    pub fn mate_reference_name(&self) -> Option<&'a [u8]> {
+        let r = self.col(6);
+        if r == b"*" {
+            None
+        } else if r == b"=" {
+            self.reference_name()
+        } else {
+            Some(r)
+        }
+    }
+
+    /// Parses PNEXT, the 1-based mate mapping position (`None` if `0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if the column is not a decimal integer in
+    /// `0..=2147483647` (SAMv1 `[0, 2^31-1]`).
+    #[inline]
+    pub fn mate_alignment_start(&self) -> io::Result<Option<u32>> {
+        parse_position(self.col(7), "PNEXT")
+    }
+
+    /// Parses TLEN, the signed observed template length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if the column is not a decimal integer in the `i32`
+    /// range.
+    #[inline]
+    pub fn template_length(&self) -> io::Result<i32> {
+        parse_i32_ascii(self.col(8))
+    }
+
+    /// Raw SEQ column (`*` if absent).
+    #[inline]
+    pub fn raw_sequence(&self) -> &'a [u8] {
+        self.col(9)
+    }
+
+    /// Sequence bytes (empty slice when `*`).
+    #[inline]
+    pub fn sequence(&self) -> &'a [u8] {
+        let s = self.col(9);
+        if s == b"*" { &[] } else { s }
+    }
+
+    /// Raw QUAL column (`*` if absent).
+    #[inline]
+    pub fn raw_quality_scores(&self) -> &'a [u8] {
+        self.col(10)
+    }
+
+    /// QUAL bytes as written, ASCII Phred+33 (empty slice when `*`).
+    #[inline]
+    pub fn quality_scores(&self) -> &'a [u8] {
+        let q = self.col(10);
+        if q == b"*" { &[] } else { q }
+    }
+
+    /// Optional aux fields as written, TAB-delimited (empty if there are none).
+    #[inline]
+    pub fn raw_aux(&self) -> &'a [u8] {
+        if self.tabs[10] < self.line.len() {
+            &self.line[self.tabs[10] + 1..]
+        } else {
+            &[]
+        }
+    }
+
+    /// Parses all optional `TAG:TYPE:VALUE` fields into owned values, in line order.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`parse_aux_text_fields`].
+    pub fn parse_aux(&self) -> io::Result<Vec<(Tag, AuxValueBuf)>> {
+        parse_aux_text_fields(self.raw_aux())
+    }
+
+    /// Decodes this view into `dst`, clearing it first and reusing its allocations.
+    ///
+    /// QNAME `*` becomes an empty name. QUAL is converted from Phred+33 to raw Phred scores.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if a numeric column or the CIGAR is malformed, QUAL
+    /// is present without SEQ or with a different length, a QUAL byte is outside `!..=~` (raw Phred
+    /// `0..=93`), or an aux field is invalid or repeated. The contents of `dst` are unspecified
+    /// after an error.
+    pub fn decode_into(&self, dst: &mut Record) -> io::Result<()> {
+        dst.clear();
+        if let Some(n) = self.name() {
+            dst.name.extend_from_slice(n);
+        }
+        dst.flags = self.flags()?;
+        dst.reference_name = self.reference_name().map(<[u8]>::to_vec);
+        dst.alignment_start = self.alignment_start()?;
+        dst.mapping_quality = self.mapping_quality()?;
+        self.cigar_into(&mut dst.cigar)?;
+        dst.mate_reference_name = self.mate_reference_name().map(<[u8]>::to_vec);
+        dst.mate_alignment_start = self.mate_alignment_start()?;
+        dst.template_length = self.template_length()?;
+        dst.sequence.extend_from_slice(self.sequence());
+        let qa = self.quality_scores();
+        if !qa.is_empty() && dst.sequence.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SAM QUAL is present but SEQ is `*`",
+            ));
+        }
+        if !qa.is_empty() && qa.len() != dst.sequence.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "SAM QUAL length {} does not match SEQ length {}",
+                    qa.len(),
+                    dst.sequence.len()
+                ),
+            ));
+        }
+        if !qa.is_empty() {
+            dst.quality_scores.resize(qa.len(), 0);
+            let mut max_q = 0u8;
+            for (d, &b) in dst.quality_scores.iter_mut().zip(qa) {
+                let q = b.wrapping_sub(33);
+                *d = q;
+                max_q = max_q.max(q);
+            }
+            if max_q > 93 {
+                let pos = qa
+                    .iter()
+                    .position(|&b| b.wrapping_sub(33) > 93)
+                    .unwrap_or(0);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("SAM quality byte 0x{:02x} outside Phred+33 range", qa[pos]),
+                ));
+            }
+        }
+        let aux_raw = self.raw_aux();
+        if !aux_raw.is_empty() {
+            parse_aux_text_fields_into(aux_raw, &mut dst.aux)?;
+        }
+        Ok(())
+    }
+}
+
+/// Owned, reusable SAM v1 alignment record.
+///
+/// Positions are 1-based as in SAM text, and qualities are raw Phred scores (not +33).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Record {
+    /// Read name (`QNAME`; empty formats as `*`).
+    pub name: Vec<u8>,
+    /// Bitwise SAM [`Flags`].
+    pub flags: Flags,
+    /// Reference sequence name (`RNAME`; `None` formats as `*`).
+    pub reference_name: Option<Vec<u8>>,
+    /// 1-based leftmost alignment position (`POS`; `None` formats as `0`).
+    pub alignment_start: Option<u32>,
+    /// Mapping quality (`MAPQ`; `None` formats as `255`).
+    pub mapping_quality: Option<u8>,
+    /// Parsed CIGAR operations (empty formats as `*`).
+    pub cigar: Vec<CigarOp>,
+    /// Mate reference sequence name (`RNEXT`; `None` formats as `*`; equal to
+    /// `reference_name` formats as `=`).
+    pub mate_reference_name: Option<Vec<u8>>,
+    /// 1-based mate alignment position (`PNEXT`; `None` formats as `0`).
+    pub mate_alignment_start: Option<u32>,
+    /// Observed template length (`TLEN`).
+    pub template_length: i32,
+    /// ASCII nucleotide sequence (`SEQ`; empty formats as `*`).
+    pub sequence: Vec<u8>,
+    /// Raw Phred quality scores (`QUAL` without the +33 offset, `0..=93`; empty formats as
+    /// `*`).
+    pub quality_scores: Vec<u8>,
+    /// Optional auxiliary fields (`TAG:TYPE:VALUE`).
+    pub aux: Vec<(Tag, AuxValueBuf)>,
+}
+
+impl Record {
+    /// Creates an empty record; equivalent to [`Default::default`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resets every field to its empty or default value, keeping allocated capacity.
+    pub fn clear(&mut self) {
+        self.name.clear();
+        self.flags = Flags::empty();
+        self.reference_name = None;
+        self.alignment_start = None;
+        self.mapping_quality = None;
+        self.cigar.clear();
+        self.mate_reference_name = None;
+        self.mate_alignment_start = None;
+        self.template_length = 0;
+        self.sequence.clear();
+        self.quality_scores.clear();
+        self.aux.clear();
+    }
+
+    /// Returns the value of the first auxiliary field with `tag`, or `None` if absent.
+    pub fn aux_get(&self, tag: Tag) -> Option<&AuxValueBuf> {
+        self.aux.iter().find(|(t, _)| *t == tag).map(|(_, v)| v)
+    }
+
+    /// Returns the value of the first auxiliary field with `tag` mutably, or `None` if absent.
+    pub fn aux_get_mut(&mut self, tag: Tag) -> Option<&mut AuxValueBuf> {
+        self.aux.iter_mut().find(|(t, _)| *t == tag).map(|(_, v)| v)
+    }
+
+    /// Sets auxiliary field `tag` to `value`: the first field with `tag` is replaced in place,
+    /// keeping its position, or the field is appended if absent. Returns the replaced value.
+    pub fn aux_insert(&mut self, tag: Tag, value: AuxValueBuf) -> Option<AuxValueBuf> {
+        match self.aux_get_mut(tag) {
+            Some(slot) => Some(std::mem::replace(slot, value)),
+            None => {
+                self.aux.push((tag, value));
+                None
+            },
+        }
+    }
+
+    /// Removes the first auxiliary field with `tag`, keeping the order of the others, and
+    /// returns its value, or `None` if absent.
+    pub fn aux_remove(&mut self, tag: Tag) -> Option<AuxValueBuf> {
+        let i = self.aux.iter().position(|(t, _)| *t == tag)?;
+        Some(self.aux.remove(i).1)
+    }
+
+    /// Appends this record to `out` as a SAM v1 alignment line terminated by `\n`.
+    ///
+    /// Missing values are written as `*`, `0`, or `255` as documented on each field. RNEXT is
+    /// written as `=` when it equals RNAME, and qualities are clamped to 93 before adding 33.
+    /// Values are not validated, so a record with embedded TABs or newlines yields invalid
+    /// SAM.
+    pub fn format_into(&self, out: &mut Vec<u8>) {
+        // 1. QNAME
+        if self.name.is_empty() {
+            out.push(b'*');
+        } else {
+            out.extend_from_slice(&self.name);
+        }
+        out.push(b'\t');
+
+        // 2. FLAG
+        push_u32(out, u32::from(self.flags.bits()));
+        out.push(b'\t');
+
+        // 3. RNAME
+        match self.reference_name.as_deref() {
+            Some(r) if !r.is_empty() => out.extend_from_slice(r),
+            _ => out.push(b'*'),
+        }
+        out.push(b'\t');
+
+        // 4. POS (1-based, 0 if missing)
+        push_u32(out, self.alignment_start.unwrap_or(0));
+        out.push(b'\t');
+
+        // 5. MAPQ (255 if missing)
+        push_u32(out, u32::from(self.mapping_quality.unwrap_or(255)));
+        out.push(b'\t');
+
+        // 6. CIGAR
+        if self.cigar.is_empty() {
+            out.push(b'*');
+        } else {
+            for op in &self.cigar {
+                push_u32(out, op.len());
+                out.push(op.kind().as_byte());
+            }
+        }
+        out.push(b'\t');
+
+        // 7. RNEXT (`=` if equal to RNAME)
+        match (&self.mate_reference_name, &self.reference_name) {
+            (Some(rn), Some(r)) if !rn.is_empty() && rn == r => out.push(b'='),
+            (Some(rn), _) if !rn.is_empty() => out.extend_from_slice(rn),
+            _ => out.push(b'*'),
+        }
+        out.push(b'\t');
+
+        // 8. PNEXT
+        push_u32(out, self.mate_alignment_start.unwrap_or(0));
+        out.push(b'\t');
+
+        // 9. TLEN
+        push_i32(out, self.template_length);
+        out.push(b'\t');
+
+        // 10. SEQ
+        if self.sequence.is_empty() {
+            out.push(b'*');
+        } else {
+            out.extend_from_slice(&self.sequence);
+        }
+        out.push(b'\t');
+
+        // 11. QUAL (Phred+33, clamped at 93)
+        if self.quality_scores.is_empty() {
+            out.push(b'*');
+        } else {
+            let base = out.len();
+            out.resize(base + self.quality_scores.len(), 0);
+            for (d, &q) in out[base..].iter_mut().zip(&self.quality_scores) {
+                *d = q.min(93) + 33;
+            }
+        }
+
+        // 12+. Optional AUX fields
+        for (tag, val) in &self.aux {
+            out.push(b'\t');
+            format_aux_buf_text(out, *tag, val);
+        }
+
+        out.push(b'\n');
+    }
+}
