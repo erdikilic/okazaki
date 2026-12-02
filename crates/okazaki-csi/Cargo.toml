@@ -1,0 +1,24 @@
+[package]
+name = "okazaki-csi"
+description = "Coordinate-sorted index (CSI) reading, writing, building and binning queries"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/okazaki-csi"
+readme.workspace = true
+keywords = ["bioinformatics", "csi", "index", "bam", "bcf"]
+categories = ["science::bioinformatics", "parser-implementations"]
+
+[dependencies]
+okazaki-bgzf.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+cargo-args = ["-Zunstable-options", "-Zrustdoc-scrape-examples"]

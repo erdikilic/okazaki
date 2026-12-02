@@ -2,6 +2,7 @@
 members = [
     "crates/okazaki-bgzf",
     "crates/okazaki-core",
+    "crates/okazaki-csi",
 ]
 exclude = ["fuzz"]
 resolver = "3"
@@ -30,6 +31,7 @@ zstd = { version = "0.14", default-features = false }
 
 okazaki-bgzf = { path = "crates/okazaki-bgzf", version = "0.1" }
 okazaki-core = { path = "crates/okazaki-core", version = "0.1" }
+okazaki-csi = { path = "crates/okazaki-csi", version = "0.1" }
 
 [profile.release]
 lto = "thin"
