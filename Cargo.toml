@@ -4,6 +4,7 @@ members = [
     "crates/okazaki-bgzf",
     "crates/okazaki-core",
     "crates/okazaki-csi",
+    "crates/okazaki-fastq",
     "crates/okazaki-sam",
 ]
 exclude = ["fuzz"]
@@ -35,6 +36,7 @@ okazaki-bam = { path = "crates/okazaki-bam", version = "0.1" }
 okazaki-bgzf = { path = "crates/okazaki-bgzf", version = "0.1" }
 okazaki-core = { path = "crates/okazaki-core", version = "0.1" }
 okazaki-csi = { path = "crates/okazaki-csi", version = "0.1" }
+okazaki-fastq = { path = "crates/okazaki-fastq", version = "0.1", default-features = false }
 okazaki-sam = { path = "crates/okazaki-sam", version = "0.1" }
 
 [profile.release]

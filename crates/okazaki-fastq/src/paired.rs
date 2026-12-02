@@ -1,0 +1,578 @@
+//! Paired-end FASTQ reading: two files (R1 and R2) read in step.
+
+use std::collections::VecDeque;
+use std::io::{self, Read};
+use std::ops::Range;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::{fmt, thread};
+
+use crossbeam_channel::Receiver;
+
+use crate::parallel::{CallbackPanic, ParallelReader, default_pool, recv_while_helping};
+use crate::reader::{Reader, RecordBatch};
+use crate::record::{Record, RecordRef};
+
+/// Bytes of decompressed input per batch read from one file.
+const BATCH_BYTES: usize = 1 << 20;
+
+/// Batches of one file buffered ahead of the pairing step.
+const BATCHES_AHEAD: usize = 4;
+
+/// Pool size from which each file is decompressed by the parallel gzip decoder instead of one
+/// thread per file.
+const PARALLEL_GZ_THREADS: usize = 12;
+
+/// Reads of one file inside a shared [`RecordBatch`].
+#[derive(Clone)]
+struct Part {
+    batch: Arc<RecordBatch>,
+    range: Range<usize>,
+}
+
+/// Records of both files of a pair, in input order: record `i` of R1 is the mate of record `i`
+/// of R2.
+pub struct PairedBatch {
+    r1: Vec<Part>,
+    r2: Vec<Part>,
+    len: usize,
+}
+
+impl fmt::Debug for PairedBatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairedBatch")
+            .field("pairs", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PairedBatch {
+    /// Number of read pairs.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if the batch holds no pairs.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Iterates over the R1 records.
+    pub fn r1(&self) -> impl Iterator<Item = RecordRef<'_>> {
+        records(&self.r1)
+    }
+
+    /// Iterates over the R2 records.
+    pub fn r2(&self) -> impl Iterator<Item = RecordRef<'_>> {
+        records(&self.r2)
+    }
+
+    /// Iterates over the pairs as `(R1 record, R2 record)`.
+    pub fn iter(&self) -> impl Iterator<Item = (RecordRef<'_>, RecordRef<'_>)> {
+        self.r1().zip(self.r2())
+    }
+}
+
+fn records(parts: &[Part]) -> impl Iterator<Item = RecordRef<'_>> {
+    parts
+        .iter()
+        .flat_map(|p| p.batch.iter_range(p.range.clone()))
+}
+
+/// Read identifier without a trailing `/1` or `/2` mate suffix.
+fn pair_id(id: &[u8]) -> &[u8] {
+    match id {
+        [rest @ .., b'/', b'1' | b'2'] => rest,
+        _ => id,
+    }
+}
+
+/// The error for mates whose names differ; `pair` is 1-based.
+fn name_mismatch(pair: u64, r1: &[u8], r2: &[u8]) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "read pair {pair} has different names in R1 and R2: {} and {}",
+            String::from_utf8_lossy(r1),
+            String::from_utf8_lossy(r2)
+        ),
+    )
+}
+
+/// The error for files holding different numbers of records, after `pairs` complete pairs.
+fn unequal_counts(pairs: u64, r1_ended: bool) -> io::Error {
+    let (ended, longer) = if r1_ended { ("R1", "R2") } else { ("R2", "R1") };
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "paired FASTQ files hold different numbers of records: {ended} ends after {pairs} \
+             records, {longer} has more"
+        ),
+    )
+}
+
+/// Reader for a pair of FASTQ files, R1 and R2, read in step and processed in parallel.
+///
+/// [`PairedReader`] decompresses and scans both files at the same time, each on its own
+/// thread, and cuts the two record streams into [`PairedBatch`]es holding the same reads of
+/// both files. The batches are processed on a Rayon pool. With
+/// [`check_names`](PairedReader::check_names) on (the default), the identifiers of every
+/// pair must agree, ignoring a trailing `/1` or `/2`.
+///
+/// [`pairs`](Self::pairs) reads the pairs one by one on the calling thread instead.
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+/// use std::sync::atomic::{AtomicU64, Ordering};
+///
+/// use okazaki_fastq::{PairedReader, rayon};
+///
+/// let dir = std::env::temp_dir();
+/// let (r1, r2) = (
+///     dir.join(format!("okazaki-paired-doc-{}_R1.fq", std::process::id())),
+///     dir.join(format!("okazaki-paired-doc-{}_R2.fq", std::process::id())),
+/// );
+/// std::fs::write(&r1, b"@a/1\nACGT\n+\nIIII\n@b/1\nGG\n+\nII\n")?;
+/// std::fs::write(&r2, b"@a/2\nTTTT\n+\nIIII\n@b/2\nCC\n+\nII\n")?;
+///
+/// let pool = Arc::new(
+///     rayon::ThreadPoolBuilder::new()
+///         .num_threads(4)
+///         .build()
+///         .unwrap(),
+/// );
+/// let pairs = AtomicU64::new(0);
+/// PairedReader::from_paths(&r1, &r2)?.par_for_each_batch_on_pool(&pool, |batch| {
+///     for (m1, m2) in batch.iter() {
+///         assert_eq!(m1.sequence().len(), m2.sequence().len());
+///     }
+///     pairs.fetch_add(batch.len() as u64, Ordering::Relaxed);
+///     Ok(())
+/// })?;
+/// assert_eq!(pairs.into_inner(), 2);
+/// # std::fs::remove_file(&r1)?;
+/// # std::fs::remove_file(&r2)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+#[derive(Debug)]
+pub struct PairedReader {
+    r1: ParallelReader,
+    r2: ParallelReader,
+    check_names: bool,
+}
+
+impl PairedReader {
+    /// Opens both files, detecting the compression of each like [`ParallelReader::from_path`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from opening either file.
+    pub fn from_paths(r1: impl AsRef<Path>, r2: impl AsRef<Path>) -> io::Result<Self> {
+        Ok(Self::new(
+            ParallelReader::from_path(r1)?,
+            ParallelReader::from_path(r2)?,
+        ))
+    }
+
+    /// Pairs two opened files.
+    pub fn new(r1: ParallelReader, r2: ParallelReader) -> Self {
+        Self {
+            r1,
+            r2,
+            check_names: true,
+        }
+    }
+
+    /// Sets whether the identifiers of the two reads of each pair must agree (default `true`).
+    /// Identifiers are compared up to the first space or tab, ignoring a trailing `/1` or `/2`.
+    pub fn check_names(mut self, check: bool) -> Self {
+        self.check_names = check;
+        self
+    }
+
+    /// Returns an iterator over the read pairs that reads, decompresses and parses both files on
+    /// the calling thread; see [`Pairs`]. Identifiers are checked as set with
+    /// [`check_names`](Self::check_names).
+    ///
+    /// # Errors
+    ///
+    /// As for [`ParallelReader::sequential_reader`], for either file.
+    pub fn pairs(&self) -> io::Result<Pairs> {
+        Ok(Pairs {
+            r1: self.r1.sequential_reader()?,
+            r2: self.r2.sequential_reader()?,
+            check_names: self.check_names,
+            pairs: 0,
+            failed: None,
+        })
+    }
+
+    /// Reads both files to the end and calls `f` on batches of read pairs, in parallel on a pool
+    /// with one thread per available CPU created for this call; see
+    /// [`par_for_each_batch_on_pool`](Self::par_for_each_batch_on_pool).
+    ///
+    /// # Errors
+    ///
+    /// As for [`par_for_each_batch_on_pool`](Self::par_for_each_batch_on_pool), and an error if
+    /// the pool cannot be created.
+    pub fn par_for_each_batch<F>(&self, f: F) -> io::Result<()>
+    where
+        F: Fn(&PairedBatch) -> io::Result<()> + Sync,
+    {
+        self.par_for_each_batch_on_pool(&default_pool()?, f)
+    }
+
+    /// Reads both files to the end and calls `f` on batches of read pairs, in parallel on `pool`.
+    ///
+    /// Each file is decompressed and scanned on its own thread. With a pool of at least twelve
+    /// threads, plain gzip files are also inflated in parallel on `pool`, under the conditions
+    /// listed for [`ParallelReader::par_for_each_batch_on_pool`]. `f` is called
+    /// concurrently, with batches in no particular order; pairs within a batch are in input
+    /// order, and every pair is delivered exactly once. May be called from a worker thread of
+    /// `pool`. If `f` panics, processing stops as after an error and the panic resumes on the
+    /// calling thread once the batches in flight are done. The decompression and scanning threads
+    /// have finished when this returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error from either file (as for [`ParallelReader::par_for_each_batch`])
+    /// or from `f`; [`io::ErrorKind::InvalidData`] if the files hold different numbers of records
+    /// or, with [`check_names`](Self::check_names), if the identifiers of a pair differ.
+    /// Processing stops after the first error, and every batch delivered so far must be
+    /// discarded.
+    pub fn par_for_each_batch_on_pool<F>(
+        &self,
+        pool: &Arc<rayon::ThreadPool>,
+        f: F,
+    ) -> io::Result<()>
+    where
+        F: Fn(&PairedBatch) -> io::Result<()> + Sync,
+    {
+        let parallel = pool.current_num_threads() >= PARALLEL_GZ_THREADS;
+        // Declared before the receivers so that, on every return path, the receivers are dropped
+        // first (unblocking the scanners) and the scanner threads are then stopped and joined.
+        let mut scanners = Scanners::default();
+        let rx1 = scanners.spawn(self.r1.decoded_stream(pool, parallel)?)?;
+        let rx2 = scanners.spawn(self.r2.decoded_stream(pool, parallel)?)?;
+        let panic = CallbackPanic::default();
+
+        let aborted = AtomicBool::new(false);
+        let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+        let fail = |e: io::Error| {
+            aborted.store(true, Ordering::Relaxed);
+            let mut slot = first_err.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(e);
+            }
+        };
+        let check = self.check_names;
+
+        pool.in_place_scope(|scope| {
+            let mut q1 = Queue::new(&rx1);
+            let mut q2 = Queue::new(&rx2);
+            // Pairs before the next batch, for 1-based pair numbers in errors.
+            let mut paired = 0u64;
+            loop {
+                if aborted.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (avail1, avail2) = match (q1.fill(), q2.fill()) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (Err(e), _) | (_, Err(e)) => {
+                        fail(e);
+                        break;
+                    },
+                };
+                if avail1 == 0 && avail2 == 0 {
+                    break;
+                }
+                if avail1 == 0 || avail2 == 0 {
+                    fail(unequal_counts(paired, avail1 == 0));
+                    break;
+                }
+                let n = avail1.min(avail2);
+                let batch = PairedBatch {
+                    r1: q1.take(n),
+                    r2: q2.take(n),
+                    len: n,
+                };
+                let first = paired;
+                paired += n as u64;
+                let (f, aborted, fail, panic) = (&f, &aborted, &fail, &panic);
+                scope.spawn(move |_| {
+                    if aborted.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if check {
+                        for (i, (a, b)) in batch.iter().enumerate() {
+                            if pair_id(a.id()) != pair_id(b.id()) {
+                                fail(name_mismatch(first + i as u64 + 1, a.id(), b.id()));
+                                return;
+                            }
+                        }
+                    }
+                    if let Err(e) = panic.call(|| f(&batch)) {
+                        fail(e);
+                    }
+                });
+            }
+        });
+        drop((rx1, rx2));
+        let scanners_ok = scanners.join();
+        panic.resume();
+        match first_err.into_inner().unwrap() {
+            Some(e) => Err(e),
+            // A scanner that panicked closed its channel as if its file had ended.
+            None if !scanners_ok => Err(io::Error::other("FASTQ scanner thread panicked")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Sequential reader of read pairs, returned by [`PairedReader::pairs`].
+///
+/// [`read_pair`](Self::read_pair) fills two reused [`Record`]s; the [`Iterator`] yields owned
+/// pairs and ends after the first error.
+///
+/// ```
+/// use okazaki_fastq::{PairedReader, Record};
+///
+/// let dir = std::env::temp_dir();
+/// let (r1, r2) = (
+///     dir.join(format!("okazaki-pairs-doc-{}_R1.fq", std::process::id())),
+///     dir.join(format!("okazaki-pairs-doc-{}_R2.fq", std::process::id())),
+/// );
+/// std::fs::write(&r1, b"@a/1\nACGT\n+\nIIII\n@b/1\nGG\n+\nII\n")?;
+/// std::fs::write(&r2, b"@a/2\nTTTT\n+\nIIII\n@b/2\nCC\n+\nII\n")?;
+///
+/// let mut pairs = PairedReader::from_paths(&r1, &r2)?.pairs()?;
+/// let (mut m1, mut m2) = (Record::default(), Record::default());
+/// let mut n = 0;
+/// while pairs.read_pair(&mut m1, &mut m2)? {
+///     assert_eq!(m1.as_ref().sequence().len(), m2.as_ref().sequence().len());
+///     n += 1;
+/// }
+/// assert_eq!(n, 2);
+/// # std::fs::remove_file(&r1)?;
+/// # std::fs::remove_file(&r2)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub struct Pairs {
+    r1: Reader<Box<dyn Read + Send>>,
+    r2: Reader<Box<dyn Read + Send>>,
+    check_names: bool,
+    /// Pairs read so far.
+    pairs: u64,
+    /// Error already returned; every later call returns it again.
+    failed: Option<(io::ErrorKind, String)>,
+}
+
+impl fmt::Debug for Pairs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pairs")
+            .field("pairs", &self.pairs)
+            .field("check_names", &self.check_names)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Pairs {
+    /// Reads the next pair into `r1` and `r2`, reusing their buffers. Returns `Ok(false)` once
+    /// both files have ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from reading either file (as for [`Reader::read_record`]), and
+    /// [`io::ErrorKind::InvalidData`] if one file ends before the other or, with name checks on,
+    /// if the identifiers of the pair differ. After an error, every later call returns it again.
+    pub fn read_pair(&mut self, r1: &mut Record, r2: &mut Record) -> io::Result<bool> {
+        if let Some((kind, msg)) = &self.failed {
+            return Err(io::Error::new(*kind, msg.clone()));
+        }
+        let res = self.next_pair(r1, r2);
+        if let Err(e) = &res {
+            self.failed = Some((e.kind(), e.to_string()));
+        }
+        res
+    }
+
+    fn next_pair(&mut self, r1: &mut Record, r2: &mut Record) -> io::Result<bool> {
+        let more1 = self.r1.read_record(r1)?;
+        let more2 = self.r2.read_record(r2)?;
+        match (more1, more2) {
+            (false, false) => return Ok(false),
+            (true, true) => {},
+            (more1, _) => return Err(unequal_counts(self.pairs, !more1)),
+        }
+        self.pairs += 1;
+        let (a, b) = (r1.as_ref(), r2.as_ref());
+        if self.check_names && pair_id(a.id()) != pair_id(b.id()) {
+            return Err(name_mismatch(self.pairs, a.id(), b.id()));
+        }
+        Ok(true)
+    }
+}
+
+impl Iterator for Pairs {
+    type Item = io::Result<(Record, Record)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed.is_some() {
+            return None;
+        }
+        let (mut r1, mut r2) = (Record::default(), Record::default());
+        match self.read_pair(&mut r1, &mut r2) {
+            Ok(true) => Some(Ok((r1, r2))),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+/// Scanner threads of one call; dropping this stops and joins them.
+#[derive(Default)]
+struct Scanners {
+    stop: Arc<AtomicBool>,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl Scanners {
+    /// Scans `stream` into batches on a dedicated thread.
+    fn spawn(
+        &mut self,
+        stream: Box<dyn Read + Send>,
+    ) -> io::Result<Receiver<io::Result<RecordBatch>>> {
+        let (rx, handle) = spawn_scanner(stream, Arc::clone(&self.stop))?;
+        self.handles.push(handle);
+        Ok(rx)
+    }
+
+    /// Stops the threads and waits for them; returns `false` if one of them panicked. A scanner
+    /// blocked on a full channel ends once its receiver is dropped; one blocked on input ends
+    /// after its current read.
+    fn join(&mut self) -> bool {
+        self.stop.store(true, Ordering::Relaxed);
+        let mut ok = true;
+        for h in self.handles.drain(..) {
+            ok &= h.join().is_ok();
+        }
+        ok
+    }
+}
+
+impl Drop for Scanners {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+/// Scans `stream` into batches on a dedicated thread.
+fn spawn_scanner(
+    stream: Box<dyn Read + Send>,
+    stop: Arc<AtomicBool>,
+) -> io::Result<(Receiver<io::Result<RecordBatch>>, thread::JoinHandle<()>)> {
+    let (tx, rx) = crossbeam_channel::bounded(BATCHES_AHEAD);
+    let handle = thread::Builder::new()
+        .name("okazaki-fq-mate".into())
+        .spawn(move || {
+            let mut reader = Reader::with_capacity(stream, BATCH_BYTES);
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut batch = RecordBatch::with_capacity(BATCH_BYTES + (64 << 10), 4096);
+                match reader.read_batch(&mut batch) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(Ok(batch)).is_err() {
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    },
+                }
+            }
+        })?;
+    Ok((rx, handle))
+}
+
+/// Records of one file received but not yet paired.
+struct Queue<'a> {
+    rx: &'a Receiver<io::Result<RecordBatch>>,
+    parts: VecDeque<Part>,
+    available: usize,
+    done: bool,
+}
+
+impl<'a> Queue<'a> {
+    fn new(rx: &'a Receiver<io::Result<RecordBatch>>) -> Self {
+        Self {
+            rx,
+            parts: VecDeque::new(),
+            available: 0,
+            done: false,
+        }
+    }
+
+    /// Receives batches until at least one record is queued or the file ends; returns the
+    /// number of queued records.
+    fn fill(&mut self) -> io::Result<usize> {
+        while self.available == 0 && !self.done {
+            match recv_while_helping(self.rx) {
+                Ok(Ok(batch)) => {
+                    let n = batch.len();
+                    if n > 0 {
+                        self.available += n;
+                        self.parts.push_back(Part {
+                            batch: Arc::new(batch),
+                            range: 0..n,
+                        });
+                    }
+                },
+                Ok(Err(e)) => return Err(e),
+                Err(_) => self.done = true,
+            }
+        }
+        Ok(self.available)
+    }
+
+    /// Removes the first `n` queued records (`n <= available`).
+    fn take(&mut self, mut n: usize) -> Vec<Part> {
+        self.available -= n;
+        let mut out = Vec::new();
+        while n > 0 {
+            let front = self.parts.front_mut().expect("n <= available");
+            let k = front.range.len().min(n);
+            out.push(Part {
+                batch: Arc::clone(&front.batch),
+                range: front.range.start..front.range.start + k,
+            });
+            front.range.start += k;
+            n -= k;
+            if front.range.is_empty() {
+                self.parts.pop_front();
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pair_id;
+
+    #[test]
+    fn mate_suffixes_are_ignored() {
+        assert_eq!(pair_id(b"read1/1"), b"read1");
+        assert_eq!(pair_id(b"read1/2"), b"read1");
+        assert_eq!(pair_id(b"read1/3"), b"read1/3");
+        assert_eq!(pair_id(b"read1"), b"read1");
+    }
+}
