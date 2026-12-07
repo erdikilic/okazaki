@@ -154,3 +154,172 @@ fn mismatched_names_are_an_error_unless_unchecked() {
     let _ = std::fs::remove_file(a);
     let _ = std::fs::remove_file(b);
 }
+
+#[test]
+fn bounded_in_flight_batches_apply_backpressure() {
+    use std::io::Read;
+    use std::sync::Condvar;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use okazaki_fastq::ParallelReader;
+
+    /// Repeats a single valid FASTQ record up to `total` bytes, counting bytes read.
+    struct RepeatingFastq {
+        rec: Vec<u8>,
+        pos: usize,
+        total: usize,
+        bytes_read: Arc<AtomicUsize>,
+    }
+
+    impl Read for RepeatingFastq {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let rem = self.total.saturating_sub(self.pos);
+            if rem == 0 {
+                return Ok(0);
+            }
+            let n = buf.len().min(rem);
+            let mut written = 0;
+            while written < n {
+                let off = (self.pos + written) % self.rec.len();
+                let k = (n - written).min(self.rec.len() - off);
+                buf[written..written + k].copy_from_slice(&self.rec[off..off + k]);
+                written += k;
+            }
+            self.pos += n;
+            self.bytes_read.fetch_add(n, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    // 1024-byte record * 32_768 = 32 MiB (~32 batches).
+    let mut rec = Vec::with_capacity(1024);
+    rec.extend_from_slice(b"@r00000\n");
+    rec.extend(std::iter::repeat_n(b'A', 506));
+    rec.extend_from_slice(b"\n+\n");
+    rec.extend(std::iter::repeat_n(b'I', 506));
+    rec.push(b'\n');
+    assert_eq!(rec.len(), 1024);
+    let num_recs = 32_768usize;
+    let total = num_recs * rec.len();
+
+    let bytes_r1 = Arc::new(AtomicUsize::new(0));
+    let bytes_r2 = Arc::new(AtomicUsize::new(0));
+    let r1 = ParallelReader::from_reader(RepeatingFastq {
+        rec: rec.clone(),
+        pos: 0,
+        total,
+        bytes_read: Arc::clone(&bytes_r1),
+    })
+    .unwrap();
+    let r2 = ParallelReader::from_reader(RepeatingFastq {
+        rec,
+        pos: 0,
+        total,
+        bytes_read: Arc::clone(&bytes_r2),
+    })
+    .unwrap();
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered = Arc::new(AtomicBool::new(false));
+    let gate_release = Arc::clone(&gate);
+    let entered_check = Arc::clone(&entered);
+    let bytes_check = Arc::clone(&bytes_r1);
+
+    let releaser = std::thread::spawn(move || {
+        while !entered_check.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        let read_while_blocked = bytes_check.load(Ordering::Relaxed);
+        let (lock, cvar) = &*gate_release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+        read_while_blocked
+    });
+
+    let pairs = AtomicUsize::new(0);
+    PairedReader::new(r1, r2)
+        .par_for_each_batch_on_pool(&pool(2), |batch| {
+            entered.store(true, Ordering::Release);
+            let (lock, cvar) = &*gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cvar.wait(open).unwrap();
+            }
+            drop(open);
+            pairs.fetch_add(batch.len(), Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+
+    let read_while_blocked = releaser.join().unwrap();
+    assert_eq!(pairs.into_inner(), num_recs);
+    assert!(
+        read_while_blocked < total,
+        "coordinator read all {read_while_blocked} / {total} bytes while workers were blocked"
+    );
+}
+
+#[test]
+fn on_pool_paired_reading_completes_beyond_in_flight_limit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (t1, t2) = pair_texts(40_000, true);
+    let (a, b) = (tmp("onpool1.fq", &t1), tmp("onpool2.fq", &t2));
+    for threads in [1, 2] {
+        let p = pool(threads);
+        let pairs = AtomicUsize::new(0);
+        p.install(|| {
+            PairedReader::from_paths(&a, &b)
+                .unwrap()
+                .par_for_each_batch_on_pool(&p, |batch| {
+                    pairs.fetch_add(batch.len(), Ordering::Relaxed);
+                    Ok(())
+                })
+        })
+        .unwrap();
+        assert_eq!(pairs.into_inner(), 40_000, "{threads} threads");
+    }
+    let _ = std::fs::remove_file(a);
+    let _ = std::fs::remove_file(b);
+}
+
+#[test]
+fn r1_error_returns_promptly_without_consuming_r2() {
+    use std::io::Read;
+
+    use okazaki_fastq::ParallelReader;
+
+    struct FailAfterMagic {
+        prefix: Vec<u8>,
+        pos: usize,
+    }
+
+    impl Read for FailAfterMagic {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos < self.prefix.len() {
+                let n = buf.len().min(self.prefix.len() - self.pos);
+                buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "r1 failed",
+            ))
+        }
+    }
+
+    // A 70-byte incomplete header satisfies the magic probe without completing a record, so the
+    // scanner immediately hits the inner BrokenPipe error.
+    let mut prefix = vec![b'a'; 70];
+    prefix[0] = b'@';
+    let r1 = ParallelReader::from_reader(FailAfterMagic { prefix, pos: 0 }).unwrap();
+    let r2_data = b"@r1\nACGT\n+\nIIII\n".repeat(10);
+    let r2 = ParallelReader::from_reader(std::io::Cursor::new(r2_data)).unwrap();
+    let err = PairedReader::new(r1, r2)
+        .par_for_each_batch_on_pool(&pool(2), |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+}

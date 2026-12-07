@@ -51,7 +51,7 @@ use async_compression::tokio::bufread::GzipDecoder;
 use okazaki_bgzf::r#async::Reader as BgzfReader;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::reader::{Compression, RecordBatch, ScanState, detect_compression};
+use crate::reader::{Compression, MAGIC_LEN, RecordBatch, ScanState, detect_compression};
 use crate::record::{Record, RecordRef};
 use crate::writer::{append_fastq_ascii, append_fastq_phred};
 
@@ -60,9 +60,6 @@ pub type Decompressed = BufReader<Pin<Box<dyn AsyncRead + Send>>>;
 
 /// Decoder of compressed input, before buffering.
 type Decoder = Pin<Box<dyn AsyncRead + Send>>;
-
-/// Bytes read ahead to detect the compression format (a full BGZF header).
-const MAGIC_LEN: usize = 18;
 
 /// An asynchronous FASTQ reader.
 ///
@@ -103,7 +100,10 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         self.inner
     }
 
-    async fn refill_and_scan(&mut self) -> io::Result<bool> {
+    /// Refills the buffer and scans it. With `fill_full`, reads until the buffer is full or the
+    /// input ends, as [`read_batch`](Self::read_batch) wants whole batches; otherwise one read
+    /// is enough, so records are returned as soon as they arrive.
+    async fn refill_and_scan(&mut self, fill_full: bool) -> io::Result<bool> {
         self.state.start_refill()?;
         loop {
             if let Some(found) = self.state.prepare_fill()? {
@@ -113,12 +113,12 @@ impl<R: AsyncRead + Unpin> Reader<R> {
                 match self.inner.read(self.state.spare()).await {
                     Ok(n) => {
                         self.state.advance(n);
-                        if n == 0 {
+                        if n == 0 || !fill_full {
                             break;
                         }
                     },
                     Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {},
-                    Err(e) => return Err(self.state.fail(e)),
+                    Err(e) => return self.state.fail_io(e),
                 }
             }
             if let Some(found) = self.state.finish_fill()? {
@@ -135,7 +135,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     /// Returns the errors listed for
     /// [`Reader::read_record`](crate::Reader::read_record).
     pub async fn read_record(&mut self, dst: &mut Record) -> io::Result<bool> {
-        if !self.state.has_pending() && !self.refill_and_scan().await? {
+        if !self.state.has_pending() && !self.refill_and_scan(false).await? {
             return Ok(false);
         }
         self.state.take_record(dst);
@@ -146,12 +146,16 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     /// first if none remain (clearing `batch` first). Returns the number of records loaded (`0`
     /// on EOF).
     ///
+    /// A refill reads until the internal buffer is full or the input ends, so on a stream that
+    /// stalls, records already received wait for more input; [`read_record`](Self::read_record)
+    /// returns each record as soon as it is complete.
+    ///
     /// # Errors
     ///
     /// Same as [`read_record`](Self::read_record).
     pub async fn read_batch(&mut self, batch: &mut RecordBatch) -> io::Result<usize> {
         batch.clear();
-        if !self.state.has_pending() && !self.refill_and_scan().await? {
+        if !self.state.has_pending() && !self.refill_and_scan(true).await? {
             return Ok(0);
         }
         Ok(self.state.take_batch(batch))
@@ -248,13 +252,13 @@ enum Output<W> {
 }
 
 impl<W: AsyncWrite + Unpin> Output<W> {
-    async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+    async fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Plain(w) => w.write_all(bytes).await,
-            Self::Bgzf(w) => w.write_all(bytes).await,
-            Self::Gzip(w) => w.write_all(bytes).await,
+            Self::Plain(w) => w.write(bytes).await,
+            Self::Bgzf(w) => w.write(bytes).await,
+            Self::Gzip(w) => w.write(bytes).await,
             #[cfg(feature = "zstd")]
-            Self::Zstd(w) => w.write_all(bytes).await,
+            Self::Zstd(w) => w.write(bytes).await,
         }
     }
 }
@@ -292,6 +296,7 @@ impl<W: AsyncWrite + Unpin> Output<W> {
 pub struct Writer<W> {
     out: Output<W>,
     buf: Vec<u8>,
+    written: usize,
 }
 
 impl<W> fmt::Debug for Writer<W> {
@@ -305,7 +310,7 @@ impl<W> fmt::Debug for Writer<W> {
         };
         f.debug_struct("Writer")
             .field("output", &kind)
-            .field("buffered", &self.buf.len())
+            .field("buffered", &(self.buf.len() - self.written))
             .finish()
     }
 }
@@ -377,6 +382,7 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
         Self {
             out: Output::Plain(inner),
             buf: Vec::with_capacity(WRITE_BUF_BYTES),
+            written: 0,
         }
     }
 
@@ -417,13 +423,34 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
         Ok(Self {
             out,
             buf: Vec::with_capacity(WRITE_BUF_BYTES),
+            written: 0,
         })
     }
 
+    /// Drains `self.buf[self.written..]` to `self.out`, advancing `self.written` after each write
+    /// so a cancelled or interrupted drain never duplicates bytes.
+    async fn drain_buf(&mut self) -> io::Result<()> {
+        while self.written < self.buf.len() {
+            match self.out.write(&self.buf[self.written..]).await {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ));
+                },
+                Ok(n) => self.written += n,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {},
+                Err(e) => return Err(e),
+            }
+        }
+        self.buf.clear();
+        self.written = 0;
+        Ok(())
+    }
+
     async fn maybe_drain(&mut self) -> io::Result<()> {
-        if self.buf.len() >= WRITE_BUF_BYTES {
-            self.out.write_all(&self.buf).await?;
-            self.buf.clear();
+        if self.buf.len() - self.written >= WRITE_BUF_BYTES || self.written > 0 {
+            self.drain_buf().await?;
         }
         Ok(())
     }
@@ -501,9 +528,7 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
     ///
     /// Returns any error from compressing or from the inner writer.
     pub async fn finish(mut self) -> io::Result<W> {
-        if !self.buf.is_empty() {
-            self.out.write_all(&self.buf).await?;
-        }
+        self.drain_buf().await?;
         match self.out {
             Output::Plain(mut w) => {
                 w.flush().await?;

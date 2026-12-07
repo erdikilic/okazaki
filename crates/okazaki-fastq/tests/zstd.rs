@@ -280,5 +280,22 @@ mod without_feature {
             .build_from_writer(Vec::new())
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Unsupported);
+
+        // build_from_path must fail before creating or truncating the file.
+        let new_path = dir.path("should_not_exist.fastq.zst");
+        let err = okazaki_fastq::WriterBuilder::new()
+            .build_from_path(&new_path)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        assert!(!new_path.exists());
+
+        let existing = dir.path("keep_me.fastq");
+        std::fs::write(&existing, b"keep").unwrap();
+        let err = okazaki_fastq::WriterBuilder::new()
+            .set_compression(Compression::Zstd)
+            .build_from_path(&existing)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
     }
 }

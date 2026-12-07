@@ -4,8 +4,9 @@ use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 use std::{fmt, thread};
 
 use crossbeam_channel::Receiver;
@@ -190,6 +191,7 @@ impl PairedReader {
 
     /// Sets whether the identifiers of the two reads of each pair must agree (default `true`).
     /// Identifiers are compared up to the first space or tab, ignoring a trailing `/1` or `/2`.
+    #[must_use]
     pub fn check_names(mut self, check: bool) -> Self {
         self.check_names = check;
         self
@@ -271,6 +273,10 @@ impl PairedReader {
             }
         };
         let check = self.check_names;
+        let workers = pool.current_num_threads().max(1);
+        let max_in_flight = (workers * 2).max(4);
+        let on_pool = pool.current_thread_index().is_some();
+        let in_flight = InFlight::new();
 
         pool.in_place_scope(|scope| {
             let mut q1 = Queue::new(&rx1);
@@ -278,12 +284,19 @@ impl PairedReader {
             // Pairs before the next batch, for 1-based pair numbers in errors.
             let mut paired = 0u64;
             loop {
-                if aborted.load(Ordering::Relaxed) {
+                let Some(permit) = in_flight.acquire(max_in_flight, on_pool, &aborted) else {
                     break;
-                }
-                let (avail1, avail2) = match (q1.fill(), q2.fill()) {
-                    (Ok(a), Ok(b)) => (a, b),
-                    (Err(e), _) | (_, Err(e)) => {
+                };
+                let avail1 = match q1.fill() {
+                    Ok(a) => a,
+                    Err(e) => {
+                        fail(e);
+                        break;
+                    },
+                };
+                let avail2 = match q2.fill() {
+                    Ok(b) => b,
+                    Err(e) => {
                         fail(e);
                         break;
                     },
@@ -305,6 +318,7 @@ impl PairedReader {
                 paired += n as u64;
                 let (f, aborted, fail, panic) = (&f, &aborted, &fail, &panic);
                 scope.spawn(move |_| {
+                    let _permit = permit;
                     if aborted.load(Ordering::Relaxed) {
                         return;
                     }
@@ -561,6 +575,72 @@ impl<'a> Queue<'a> {
             }
         }
         out
+    }
+}
+
+/// Bounds the number of [`PairedBatch`]es spawned on the pool at once.
+struct InFlight {
+    count: AtomicUsize,
+    wait: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl InFlight {
+    fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            wait: Mutex::new(()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    /// Waits until fewer than `limit` batches are in flight, or `aborted` is set.
+    fn acquire<'a>(
+        &'a self,
+        limit: usize,
+        on_pool: bool,
+        aborted: &AtomicBool,
+    ) -> Option<InFlightGuard<'a>> {
+        loop {
+            if aborted.load(Ordering::Relaxed) {
+                return None;
+            }
+            if self.count.load(Ordering::Acquire) < limit {
+                self.count.fetch_add(1, Ordering::AcqRel);
+                return Some(InFlightGuard(self));
+            }
+            if on_pool {
+                if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                    thread::sleep(Duration::from_micros(200));
+                }
+            } else {
+                let guard = self
+                    .wait
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.count.load(Ordering::Acquire) >= limit && !aborted.load(Ordering::Relaxed) {
+                    let _guard = self
+                        .cvar
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+        }
+    }
+}
+
+/// Releases one in-flight batch slot on drop, waking a waiting coordinator.
+struct InFlightGuard<'a>(&'a InFlight);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.count.fetch_sub(1, Ordering::AcqRel);
+        let _guard = self
+            .0
+            .wait
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.0.cvar.notify_one();
     }
 }
 

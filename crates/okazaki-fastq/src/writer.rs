@@ -476,6 +476,13 @@ impl WriterBuilder {
         let compression = self
             .compression
             .unwrap_or_else(|| compression_from_extension(path));
+        #[cfg(not(feature = "zstd"))]
+        if compression == Compression::Zstd {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "writing Zstandard output requires the `zstd` feature of okazaki-fastq",
+            ));
+        }
         let file = BufWriter::with_capacity(OUTPUT_BUF_BYTES, File::create(path)?);
         self.set_compression(compression).build_from_writer(file)
     }

@@ -205,3 +205,154 @@ async fn malformed_input_reports_the_same_error_after_the_same_records() {
         .unwrap();
     assert!(read_async(reader).await.1.is_some());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn duplex_stream_returns_records_immediately() {
+    use tokio::io::AsyncWriteExt;
+
+    let (mut writer, reader) = tokio::io::duplex(4096);
+    let mut fq = AsyncReader::new(reader);
+    let mut rec = Record::default();
+
+    writer.write_all(b"@r1\nACGT\n+\nIIII\n").await.unwrap();
+    assert!(fq.read_record(&mut rec).await.unwrap());
+    assert_eq!(rec.as_ref().id(), b"r1");
+    assert_eq!(rec.as_ref().sequence(), b"ACGT");
+
+    writer.write_all(b"@r2\nTT\n+\nII\n").await.unwrap();
+    assert!(fq.read_record(&mut rec).await.unwrap());
+    assert_eq!(rec.as_ref().id(), b"r2");
+
+    drop(writer);
+    assert!(!fq.read_record(&mut rec).await.unwrap());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn yields_records_before_inner_io_error() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    struct ChunkThenError {
+        chunks: Vec<io::Result<Vec<u8>>>,
+        idx: usize,
+    }
+
+    impl AsyncRead for ChunkThenError {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.idx >= self.chunks.len() {
+                return Poll::Ready(Ok(()));
+            }
+            let idx = self.idx;
+            let item = std::mem::replace(&mut self.chunks[idx], Ok(Vec::new()));
+            self.idx += 1;
+            match item {
+                Ok(bytes) => {
+                    buf.put_slice(&bytes);
+                    Poll::Ready(Ok(()))
+                },
+                Err(e) => Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    let inner = ChunkThenError {
+        chunks: vec![
+            Ok(b"@r1\nACGT\n+\nIIII\n@r2\nGG\n+\nII\n".to_vec()),
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream broken")),
+        ],
+        idx: 0,
+    };
+    let mut reader = AsyncReader::new(inner);
+    let mut rec = Record::default();
+
+    assert!(reader.read_record(&mut rec).await.unwrap());
+    assert_eq!(rec.as_ref().id(), b"r1");
+    assert!(reader.read_record(&mut rec).await.unwrap());
+    assert_eq!(rec.as_ref().id(), b"r2");
+
+    let err = reader.read_record(&mut rec).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    let again = reader.read_record(&mut rec).await.unwrap_err();
+    assert_eq!(again.kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn detects_bgzf_with_extra_subfield_beyond_18_bytes() {
+    // Wrap a valid BGZF block with an extra 12-byte subfield before BC so BC sits past byte 18
+    // (within the 64-byte magic probe).
+    let payload = b"@r1\nACGT\n+\nIIII\n";
+    let base = bgzf(payload);
+    // Standard BGZF block starts with 10-byte gzip header, XLEN=6 (2 bytes), BC subfield (6 bytes),
+    // then deflate payload + 8-byte trailer, followed by the 28-byte EOF block.
+    let first_block_len = base.len() - okazaki_bgzf::EOF_BLOCK.len();
+    let new_xlen = 18u16; // 12 (custom) + 6 (BC)
+    let new_bsize = (first_block_len + 12 - 1) as u16;
+
+    let mut extended = Vec::new();
+    extended.extend_from_slice(&base[..10]);
+    extended.extend_from_slice(&new_xlen.to_le_bytes());
+    extended.extend_from_slice(b"XX");
+    extended.extend_from_slice(&8u16.to_le_bytes());
+    extended.extend_from_slice(&[0u8; 8]);
+    extended.extend_from_slice(b"BC");
+    extended.extend_from_slice(&2u16.to_le_bytes());
+    extended.extend_from_slice(&new_bsize.to_le_bytes());
+    extended.extend_from_slice(&base[18..]);
+
+    let reader = AsyncReader::from_compressed(Cursor::new(extended))
+        .await
+        .unwrap();
+    let (recs, err) = read_async(reader).await;
+    assert_eq!(err, None);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].0, b"r1");
+    assert_eq!(recs[0].1, b"ACGT");
+}
+
+/// Delivers its input a few bytes per read, as decompressors and sockets often do.
+struct Trickle {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl tokio::io::AsyncRead for Trickle {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let n = buf.remaining().min(7).min(self.data.len() - self.pos);
+        let start = self.pos;
+        buf.put_slice(&self.data[start..start + n]);
+        self.pos += n;
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn read_batch_fills_from_short_reads_like_the_sync_reader() {
+    let mut text = Vec::new();
+    for i in 0..200 {
+        writeln!(text, "@r{i}\nACGTACGT\n+\nIIIIIIII").unwrap();
+    }
+    let mut sync = Reader::new(Cursor::new(text.clone()));
+    let mut expected = RecordBatch::default();
+    let n_sync = sync.read_batch(&mut expected).unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let n_async = rt.block_on(async {
+        let mut reader = AsyncReader::new(Trickle { data: text, pos: 0 });
+        let mut batch = RecordBatch::default();
+        reader.read_batch(&mut batch).await.unwrap()
+    });
+    assert_eq!(n_sync, 200);
+    assert_eq!(n_async, n_sync);
+}

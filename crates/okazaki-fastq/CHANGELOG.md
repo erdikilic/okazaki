@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.1 - 2026-12-07
+
+### Changed
+
+  * `read_batch` (sync and async) fills a full batch from short reads without rescanning.
+  * `PairedReader::check_names` is `#[must_use]`.
+
+### Fixed
+
+  * Worker panics are propagated, channels are bounded, and SIMD tail cases in quality/GC.
+
 ## 0.1.0 - 2026-12-02
 
 Initial release.

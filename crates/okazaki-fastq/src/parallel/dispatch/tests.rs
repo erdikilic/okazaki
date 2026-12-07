@@ -393,3 +393,50 @@ fn truncated_final_record_fails_the_same_with_marks() {
     let (_, err, _) = check_bgzf(&bgzf_with_blocks(ok, &UNEVEN), ok);
     assert_eq!(err, None);
 }
+
+#[test]
+fn splitter_rejects_oversized_carried_records() {
+    use crate::{ParseError, ParseErrorKind};
+
+    // Accumulation across buffers exceeds the record size limit.
+    let mut s = Splitter::with_max_record_bytes(false, 40);
+    assert!(
+        s.split(BatchBacking::BorrowedCopy(
+            b"@r1\nAAAAAAAAAAAAAAAAAAAA".to_vec()
+        ))
+        .unwrap()
+        .is_none()
+    );
+    let err = s
+        .split(BatchBacking::BorrowedCopy(
+            b"AAAAAAAAAAAAAAAAAAAAAAAAA".to_vec(),
+        ))
+        .unwrap_err();
+    let pe = ParseError::from_io_error(&err).expect("ParseError payload");
+    assert_eq!(pe.kind(), ParseErrorKind::RecordTooLarge);
+    assert_eq!(pe.record(), Some(1));
+
+    // Seam record completes past the record size limit.
+    let mut s = Splitter::with_max_record_bytes(false, 30);
+    assert!(
+        s.split(BatchBacking::BorrowedCopy(
+            b"@r1\nAAAAAAAAAAAA\n+\n".to_vec()
+        ))
+        .unwrap()
+        .is_none()
+    );
+    let err = s
+        .split(BatchBacking::BorrowedCopy(
+            b"IIIIIIIIIIII\n@r2\nA\n+\nI\n".to_vec(),
+        ))
+        .unwrap_err();
+    let pe = ParseError::from_io_error(&err).expect("ParseError payload");
+    assert_eq!(pe.kind(), ParseErrorKind::RecordTooLarge);
+
+    // Carry exceeding the limit at finish.
+    let mut s = Splitter::with_max_record_bytes(false, 30);
+    s.carry = b"@r1\nAAAAAAAAAAAA\n+\nIIIIIIIIIIII".to_vec();
+    let err = s.finish().unwrap_err();
+    let pe = ParseError::from_io_error(&err).expect("ParseError payload");
+    assert_eq!(pe.kind(), ParseErrorKind::RecordTooLarge);
+}

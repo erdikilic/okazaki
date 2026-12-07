@@ -470,3 +470,47 @@ fn writer_writes_records_as_read() {
     }
     assert_eq!(writer.finish().unwrap(), input);
 }
+
+#[test]
+fn parallel_gzip_seam_error_is_preserved_across_windows() {
+    let raw = gen_fastq(42, 6 << 20, false);
+    let mut enc = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(&raw).unwrap();
+    let gz = enc.finish().unwrap();
+
+    let path = std::env::temp_dir().join(format!("okazaki_seam_err_{}.fq.gz", std::process::id()));
+    std::fs::write(&path, &gz).unwrap();
+
+    let cfg = small_gz_config().set_chunks_in_flight(2);
+    let reader = ParallelReader::from_path(&path)
+        .unwrap()
+        .set_parallel_gz_config(cfg);
+
+    // Return a distinct error on the first failing callback and a different error on any later
+    // callback to verify the first error is never overwritten.
+    let failed = AtomicUsize::new(0);
+    let err = reader
+        .par_for_each_batch_on_pool(&pool(4), |_| {
+            let n = failed.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "first error",
+                ))
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "later error",
+                ))
+            }
+        })
+        .unwrap_err();
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::PermissionDenied
+        ),
+        "unexpected error: {err:?}"
+    );
+}

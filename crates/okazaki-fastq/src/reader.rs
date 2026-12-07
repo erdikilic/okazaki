@@ -15,8 +15,8 @@ use crate::scan::scan_fastq_chunk_partial;
 const BATCH_BYTES: usize = 1 << 20;
 /// Buffer between a compressed source and its decoder.
 pub(crate) const COMPRESSED_INPUT_BUF: usize = 1 << 20;
-/// Bytes read ahead to detect the compression format (a full BGZF header).
-pub(crate) const MAGIC_LEN: usize = 18;
+/// Bytes read ahead to detect the compression format.
+pub(crate) const MAGIC_LEN: usize = 64;
 
 /// Compression format of FASTQ input or output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,20 +79,8 @@ pub fn detect_compression(magic: &[u8]) -> Compression {
     if magic.len() < 2 || magic[0] != 0x1f || magic[1] != 0x8b {
         return Compression::Plain;
     }
-    // Check BGZF signature: CM=8, FLG.FEXTRA set, XLEN >= 6, and BC subfield present.
-    if magic.len() >= 16 && magic[2] == 0x08 && (magic[3] & 0x04) != 0 {
-        let xlen = usize::from(u16::from_le_bytes([magic[10], magic[11]]));
-        let end = (12 + xlen).min(magic.len());
-        let mut p = 12usize;
-        while p + 4 <= end {
-            let si1 = magic[p];
-            let si2 = magic[p + 1];
-            let slen = usize::from(u16::from_le_bytes([magic[p + 2], magic[p + 3]]));
-            if si1 == b'B' && si2 == b'C' && slen == 2 && p + 6 <= end {
-                return Compression::Bgzf;
-            }
-            p = p.saturating_add(4 + slen);
-        }
+    if okazaki_bgzf::is_bgzf(magic) {
+        return Compression::Bgzf;
     }
     Compression::Gzip
 }
@@ -200,10 +188,11 @@ impl<R> fmt::Debug for Reader<R> {
 /// asynchronous reader. Only the step that reads more input differs between the two.
 ///
 /// A refill runs [`start_refill`](Self::start_refill) once, then repeats
-/// [`prepare_fill`](Self::prepare_fill), reading into [`spare`](Self::spare) until it is empty
-/// or the input ends, and [`finish_fill`](Self::finish_fill), until either returns a result.
+/// [`prepare_fill`](Self::prepare_fill), a read into [`spare`](Self::spare), and
+/// [`finish_fill`](Self::finish_fill), until a complete record, EOF, or an error is reached.
 pub(crate) struct ScanState {
     buf: Vec<u8>,
+    max_record_bytes: usize,
     filled: usize,
     pos: usize,
     eof: bool,
@@ -214,6 +203,10 @@ pub(crate) struct ScanState {
     records_scanned: u64,
     /// Parse or I/O error to report once the records before it have been consumed.
     error: Option<StoredError>,
+    /// Bytes already inspected in the current incomplete single-record buffer.
+    partial_scanned: usize,
+    /// Newlines seen within `buf[..partial_scanned]` while awaiting a complete record.
+    partial_nls: u8,
 }
 
 /// Terminal error of a [`ScanState`], kept to be returned again by every later call.
@@ -233,10 +226,15 @@ impl StoredError {
 }
 
 impl ScanState {
-    /// Creates the state with an initial buffer of `cap` bytes (at least 64 KiB).
+    /// Creates the state with an initial buffer of `cap` bytes (at least 64 KiB, at most 4 GiB).
     pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self::with_bounds(cap.clamp(64 * 1024, u32::MAX as usize), u32::MAX as usize)
+    }
+
+    fn with_bounds(initial_cap: usize, max_record_bytes: usize) -> Self {
         Self {
-            buf: vec![0u8; cap.max(64 * 1024)],
+            buf: vec![0u8; initial_cap.min(max_record_bytes)],
+            max_record_bytes,
             filled: 0,
             pos: 0,
             eof: false,
@@ -244,6 +242,8 @@ impl ScanState {
             span_idx: 0,
             records_scanned: 0,
             error: None,
+            partial_scanned: 0,
+            partial_nls: 0,
         }
     }
 
@@ -259,6 +259,30 @@ impl ScanState {
         e
     }
 
+    /// Records the I/O error `e` as the terminal error of this reader. If buffered bytes already
+    /// contain complete records, returns `Ok(true)` so they are yielded before `e` is reported on
+    /// the next refill; otherwise returns `Err(e)`. A malformed record among the buffered bytes
+    /// comes before `e` in the input, so its parse error is reported instead of `e`.
+    pub(crate) fn fail_io(&mut self, e: io::Error) -> io::Result<bool> {
+        let err = self.fail(e);
+        if self.filled > self.pos {
+            let (consumed, parse_err) =
+                scan_fastq_chunk_partial(&self.buf[..self.filled], &mut self.spans, false);
+            self.pos = consumed;
+            if let Some(pe) = parse_err {
+                let pe_io = self.fail_parse(pe.at(Some(self.records_scanned)));
+                if self.spans.is_empty() {
+                    return Err(pe_io);
+                }
+                return Ok(true);
+            }
+            if !self.spans.is_empty() {
+                return Ok(true);
+            }
+        }
+        Err(err)
+    }
+
     /// Records the parse error `e` as the terminal error of this reader and returns it.
     fn fail_parse(&mut self, e: ParseError) -> io::Error {
         let io = e.clone().into();
@@ -268,6 +292,8 @@ impl ScanState {
 
     /// Scans the buffered bytes; keeps records preceding a parse error and defers the error.
     fn scan_buffered(&mut self) -> io::Result<()> {
+        self.partial_scanned = 0;
+        self.partial_nls = 0;
         let (consumed, err) =
             scan_fastq_chunk_partial(&self.buf[..self.filled], &mut self.spans, self.eof);
         self.pos = consumed;
@@ -285,6 +311,8 @@ impl ScanState {
         self.records_scanned += self.spans.len() as u64;
         self.spans.clear();
         self.span_idx = 0;
+        self.partial_scanned = 0;
+        self.partial_nls = 0;
         if let Some(e) = &self.error {
             return Err(e.to_io());
         }
@@ -303,6 +331,8 @@ impl ScanState {
             }
             self.filled = unread;
             self.pos = 0;
+            self.partial_scanned = 0;
+            self.partial_nls = 0;
         }
 
         if self.eof {
@@ -313,9 +343,10 @@ impl ScanState {
             return Ok(Some(!self.spans.is_empty()));
         }
 
-        // Grow the buffer if a single record exceeds its current capacity.
+        // Grow the buffer if a single record exceeds its current capacity, capped at the maximum
+        // size addressable by 32-bit span offsets.
         if self.filled == self.buf.len() {
-            if self.filled >= u32::MAX as usize {
+            if self.filled >= self.max_record_bytes {
                 let record = self.records_scanned + 1;
                 let e = ParseError::new(
                     ParseErrorKind::RecordTooLarge,
@@ -325,7 +356,8 @@ impl ScanState {
                 );
                 return Err(self.fail_parse(e));
             }
-            self.buf.resize(self.buf.len() * 2, 0);
+            let next_len = self.buf.len().saturating_mul(2).min(self.max_record_bytes);
+            self.buf.resize(next_len, 0);
         }
         Ok(None)
     }
@@ -347,12 +379,38 @@ impl ScanState {
 
     /// Scans the bytes read so far. Returns `Some(found)` when the refill is complete.
     pub(crate) fn finish_fill(&mut self) -> io::Result<Option<bool>> {
+        if !self.eof && self.partial_scanned > 0 && self.partial_nls < 4 {
+            let new_bytes = &self.buf[self.partial_scanned..self.filled];
+            for _ in memchr::memchr_iter(b'\n', new_bytes) {
+                self.partial_nls += 1;
+                if self.partial_nls >= 4 {
+                    break;
+                }
+            }
+            self.partial_scanned = self.filled;
+            if self.partial_nls < 4 {
+                return Ok(None);
+            }
+        }
         self.scan_buffered()?;
+        // The buffer never grows past `max_record_bytes`, so an oversized record is reported by
+        // `prepare_fill` when the full buffer would have to grow again.
         if !self.spans.is_empty() {
             return Ok(Some(true));
         }
         if self.eof {
             return Ok(Some(false));
+        }
+        if self.pos == 0 && self.filled > 0 {
+            let mut nls = 0u8;
+            for _ in memchr::memchr_iter(b'\n', &self.buf[..self.filled]) {
+                nls += 1;
+                if nls >= 4 {
+                    break;
+                }
+            }
+            self.partial_scanned = self.filled;
+            self.partial_nls = nls;
         }
         Ok(None)
     }
@@ -430,23 +488,22 @@ impl<R: Read> Reader<R> {
         self.compression
     }
 
-    fn refill_and_scan(&mut self) -> io::Result<bool> {
+    fn refill_and_scan(&mut self, fill_full: bool) -> io::Result<bool> {
         self.state.start_refill()?;
         loop {
             if let Some(found) = self.state.prepare_fill()? {
                 return Ok(found);
             }
-            // Fill the remaining buffer space.
             while !self.state.spare().is_empty() {
                 match self.inner.read(self.state.spare()) {
                     Ok(n) => {
                         self.state.advance(n);
-                        if n == 0 {
+                        if n == 0 || !fill_full {
                             break;
                         }
                     },
                     Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {},
-                    Err(e) => return Err(self.state.fail(e)),
+                    Err(e) => return self.state.fail_io(e),
                 }
             }
             if let Some(found) = self.state.finish_fill()? {
@@ -478,7 +535,7 @@ impl<R: Read> Reader<R> {
     /// record. Any error from the inner reader is returned unchanged. The error is returned once
     /// all records preceding it have been read, and again by every later call.
     pub fn read_record(&mut self, dst: &mut Record) -> io::Result<bool> {
-        if !self.state.has_pending() && !self.refill_and_scan()? {
+        if !self.state.has_pending() && !self.refill_and_scan(false)? {
             return Ok(false);
         }
         self.state.take_record(dst);
@@ -492,12 +549,16 @@ impl<R: Read> Reader<R> {
     /// first if none remain. Records are copied into `batch` in input order as one contiguous
     /// block.
     ///
+    /// A refill reads until the internal buffer is full or the input ends, so on a pipe that
+    /// stalls, records already received wait for more input; [`read_record`](Self::read_record)
+    /// returns each record as soon as it is complete.
+    ///
     /// # Errors
     ///
     /// Same as [`read_record`](Self::read_record).
     pub fn read_batch(&mut self, batch: &mut RecordBatch) -> io::Result<usize> {
         batch.clear();
-        if !self.state.has_pending() && !self.refill_and_scan()? {
+        if !self.state.has_pending() && !self.refill_and_scan(true)? {
             return Ok(0);
         }
         Ok(self.state.take_batch(batch))
@@ -718,5 +779,163 @@ impl ReaderBuilder {
             !self.allow_missing_eof_block,
         )?)
         .with_detected(compression))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Read};
+
+    use super::*;
+
+    #[test]
+    fn scan_state_caps_growth_and_reports_record_too_large() {
+        // Initial buffer 40, max 60: doubling must cap at 60 rather than grow to 80.
+        let mut state = ScanState::with_bounds(40, 60);
+        let input = b"@r1\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\n";
+        assert!(input.len() > 60);
+
+        state.start_refill().unwrap();
+        assert_eq!(state.prepare_fill().unwrap(), None);
+        let n1 = state.spare().len();
+        assert_eq!(n1, 40);
+        state.spare().copy_from_slice(&input[..n1]);
+        state.advance(n1);
+        assert_eq!(state.finish_fill().unwrap(), None);
+
+        assert_eq!(state.prepare_fill().unwrap(), None);
+        assert_eq!(state.buf.len(), 60);
+        let n2 = state.spare().len();
+        assert_eq!(n2, 20);
+        state.spare().copy_from_slice(&input[n1..n1 + n2]);
+        state.advance(n2);
+        assert_eq!(state.finish_fill().unwrap(), None);
+
+        let err = state.prepare_fill().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let pe = ParseError::from_io_error(&err).expect("ParseError payload");
+        assert_eq!(pe.kind(), ParseErrorKind::RecordTooLarge);
+        assert_eq!(pe.record(), Some(1));
+    }
+
+    #[test]
+    fn fail_io_yields_buffered_records_before_error() {
+        let mut state = ScanState::with_bounds(64, 64);
+        let rec = b"@r1\nACGT\n+\nIIII\n";
+        state.spare()[..rec.len()].copy_from_slice(rec);
+        state.advance(rec.len());
+
+        assert!(
+            state
+                .fail_io(io::Error::new(io::ErrorKind::BrokenPipe, "boom"))
+                .unwrap()
+        );
+        let mut out = Record::default();
+        state.take_record(&mut out);
+        assert_eq!(out.as_ref().id(), b"r1");
+
+        let err = state.start_refill().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn reader_yields_records_before_inner_io_error() {
+        struct ChunkThenError {
+            chunks: Vec<io::Result<Vec<u8>>>,
+            idx: usize,
+        }
+
+        impl Read for ChunkThenError {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.idx >= self.chunks.len() {
+                    return Ok(0);
+                }
+                let item = std::mem::replace(&mut self.chunks[self.idx], Ok(Vec::new()));
+                self.idx += 1;
+                match item {
+                    Ok(bytes) => {
+                        buf[..bytes.len()].copy_from_slice(&bytes);
+                        Ok(bytes.len())
+                    },
+                    Err(e) => Err(e),
+                }
+            }
+        }
+
+        let inner = ChunkThenError {
+            chunks: vec![
+                Ok(b"@r1\nACGT\n+\nIIII\n@r2\nGG\n+\nII\n".to_vec()),
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream broken")),
+            ],
+            idx: 0,
+        };
+        let mut reader = Reader::new(inner);
+        let mut rec = Record::default();
+
+        assert!(reader.read_record(&mut rec).unwrap());
+        assert_eq!(rec.as_ref().id(), b"r1");
+        assert!(reader.read_record(&mut rec).unwrap());
+        assert_eq!(rec.as_ref().id(), b"r2");
+
+        let err = reader.read_record(&mut rec).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        let again = reader.read_record(&mut rec).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn reader_returns_complete_record_after_single_short_read() {
+        struct OneShotReader {
+            data: Option<Vec<u8>>,
+        }
+
+        impl Read for OneShotReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let Some(bytes) = self.data.take() else {
+                    panic!("reader polled a second time before returning the first record");
+                };
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+        }
+
+        let mut reader = Reader::new(OneShotReader {
+            data: Some(b"@r1\nACGT\n+\nIIII\n".to_vec()),
+        });
+        let mut rec = Record::default();
+        assert!(reader.read_record(&mut rec).unwrap());
+        assert_eq!(rec.as_ref().id(), b"r1");
+        assert_eq!(rec.as_ref().sequence(), b"ACGT");
+    }
+
+    #[test]
+    fn detect_compression_handles_bgzf_extra_subfield_beyond_18_bytes() {
+        // Build a valid BGZF block whose extra field has a 12-byte custom subfield before BC,
+        // placing BC at bytes 24..30 (past 18 bytes, within MAGIC_LEN = 64).
+        let mut header = Vec::new();
+        header.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff]);
+        // XLEN = 12 (custom: 4 + 8) + 6 (BC: 4 + 2) = 18.
+        header.extend_from_slice(&18u16.to_le_bytes());
+        // Custom subfield "XX" with 8 zero bytes.
+        header.extend_from_slice(b"XX");
+        header.extend_from_slice(&8u16.to_le_bytes());
+        header.extend_from_slice(&[0u8; 8]);
+        // BC subfield with valid BSIZE = 39 (total block size 40 >= 12 + 18 + 8 = 38).
+        header.extend_from_slice(b"BC");
+        header.extend_from_slice(&2u16.to_le_bytes());
+        header.extend_from_slice(&39u16.to_le_bytes());
+        // Empty raw deflate block + 8-byte trailer.
+        header.extend_from_slice(&[0x03, 0x00]);
+        header.extend_from_slice(&[0u8; 8]);
+        assert_eq!(header.len(), 40);
+
+        assert_eq!(detect_compression(&header), Compression::Bgzf);
+        assert_eq!(detect_compression(&header[..18]), Compression::Gzip);
+
+        // ReaderBuilder::build_from_reader reads up to MAGIC_LEN = 64 bytes and detects BGZF.
+        let reader = ReaderBuilder::new()
+            .build_from_reader(Cursor::new(header))
+            .unwrap();
+        assert_eq!(reader.compression(), Some(Compression::Bgzf));
     }
 }

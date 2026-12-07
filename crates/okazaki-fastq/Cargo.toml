@@ -1,7 +1,7 @@
 [package]
 name = "okazaki-fastq"
 description = "Parallel FASTQ reading and writing for plain, BGZF, gzip and Zstandard data"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

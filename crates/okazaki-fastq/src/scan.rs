@@ -275,6 +275,122 @@ pub(crate) fn next_record(
     Ok(Some((span, next_pos)))
 }
 
+/// Incremental scanner for a FASTQ record sync point (two complete consecutive FASTQ records with
+/// valid Phred+33 quality bytes followed by `@`), preserving its search cursor across appended
+/// slabs so rejected candidates and incomplete lines are not rescanned.
+#[derive(Debug, Default)]
+pub(crate) struct FastqSyncScanner {
+    /// Byte offset in `buf` where the next `\n` search starts.
+    search: usize,
+    /// Candidate offset awaiting more bytes, together with the buffer length already scanned and
+    /// whether a new `\n` is required before re-checking the candidate.
+    pending: Option<(usize, usize, bool)>,
+}
+
+enum CandidateStatus {
+    Match,
+    Reject,
+    Incomplete { need_nl: bool },
+}
+
+fn check_sync_candidate(buf: &[u8], cand: usize) -> CandidateStatus {
+    // Require two complete consecutive FASTQ records followed by '@'.
+    let mut p = cand;
+    let mut ok_records = 0usize;
+    while ok_records < 2 {
+        if p >= buf.len() {
+            return CandidateStatus::Incomplete { need_nl: false };
+        }
+        if buf[p] != b'@' {
+            return CandidateStatus::Reject;
+        }
+        let Some(nl1) = memchr::memchr(b'\n', &buf[p..]).map(|r| p + r) else {
+            return CandidateStatus::Incomplete { need_nl: true };
+        };
+        let seq_s = nl1 + 1;
+        let Some(nl2) = memchr::memchr(b'\n', &buf[seq_s..]).map(|r| seq_s + r) else {
+            return CandidateStatus::Incomplete { need_nl: true };
+        };
+        let seq_e = strip_cr(buf, nl2);
+        let plus_s = nl2 + 1;
+        if plus_s >= buf.len() {
+            return CandidateStatus::Incomplete { need_nl: false };
+        }
+        if buf[plus_s] != b'+' {
+            return CandidateStatus::Reject;
+        }
+        let Some(nl3) = memchr::memchr(b'\n', &buf[plus_s..]).map(|r| plus_s + r) else {
+            return CandidateStatus::Incomplete { need_nl: true };
+        };
+        let qual_s = nl3 + 1;
+        let Some(nl4) = memchr::memchr(b'\n', &buf[qual_s..]).map(|r| qual_s + r) else {
+            return CandidateStatus::Incomplete { need_nl: true };
+        };
+        let qual_e = strip_cr(buf, nl4);
+        let seq = &buf[seq_s..seq_e];
+        let qual = &buf[qual_s..qual_e];
+        if seq.len() != qual.len() || crate::simd::validate_phred33(qual).is_err() {
+            return CandidateStatus::Reject;
+        }
+        p = nl4 + 1;
+        ok_records += 1;
+    }
+    if p >= buf.len() {
+        return CandidateStatus::Incomplete { need_nl: false };
+    }
+    if buf[p] == b'@' {
+        CandidateStatus::Match
+    } else {
+        CandidateStatus::Reject
+    }
+}
+
+impl FastqSyncScanner {
+    /// Resumes scanning `buf` (which grows by appending) from the saved cursor.
+    pub(crate) fn scan(&mut self, buf: &[u8]) -> Option<usize> {
+        if let Some((cand, checked_len, need_nl)) = self.pending {
+            if buf.len() <= checked_len {
+                return None;
+            }
+            if need_nl && memchr::memchr(b'\n', &buf[checked_len..]).is_none() {
+                self.pending = Some((cand, buf.len(), true));
+                return None;
+            }
+            self.pending = None;
+            match check_sync_candidate(buf, cand) {
+                CandidateStatus::Match => return Some(cand),
+                CandidateStatus::Reject => {},
+                CandidateStatus::Incomplete { need_nl } => {
+                    self.pending = Some((cand, buf.len(), need_nl));
+                    return None;
+                },
+            }
+        }
+
+        while let Some(nl_rel) = memchr::memchr(b'\n', &buf[self.search..]) {
+            let cand = self.search + nl_rel + 1;
+            if cand >= buf.len() {
+                self.search = cand - 1;
+                return None;
+            }
+            self.search = cand;
+            if buf[cand] != b'@' {
+                continue;
+            }
+            match check_sync_candidate(buf, cand) {
+                CandidateStatus::Match => return Some(cand),
+                CandidateStatus::Reject => {},
+                CandidateStatus::Incomplete { need_nl } => {
+                    self.pending = Some((cand, buf.len(), need_nl));
+                    return None;
+                },
+            }
+        }
+        self.search = buf.len();
+        None
+    }
+}
+
 /// Scans `buf` for the first position where two structurally complete FASTQ records start
 /// (`@` header line, sequence line, `+` line, quality line of the sequence's length with valid
 /// Phred+33 bytes) followed by another `@` line, returning the offset of the first `@`.
@@ -282,62 +398,9 @@ pub(crate) fn next_record(
 /// The sequence alphabet is not checked (`N`, `.`, IUPAC codes, colour-space digits, and empty
 /// reads are all accepted). A wrong guess cannot go unnoticed: the bytes before the returned
 /// offset are later re-parsed as part of a seam that must consist of whole records.
+#[cfg(test)]
 pub(crate) fn find_fastq_sync_offset(buf: &[u8]) -> Option<usize> {
-    let mut search = 0usize;
-    while let Some(nl_rel) = memchr::memchr(b'\n', &buf[search..]) {
-        let cand = search + nl_rel + 1;
-        search = cand;
-        if cand >= buf.len() || buf[cand] != b'@' {
-            continue;
-        }
-        // Require two complete consecutive FASTQ records followed by '@'.
-        let mut p = cand;
-        let mut ok_records = 0usize;
-        let mut valid = true;
-        while ok_records < 2 {
-            if p >= buf.len() || buf[p] != b'@' {
-                valid = false;
-                break;
-            }
-            let Some(nl1) = memchr::memchr(b'\n', &buf[p..]).map(|r| p + r) else {
-                valid = false;
-                break;
-            };
-            let seq_s = nl1 + 1;
-            let Some(nl2) = memchr::memchr(b'\n', &buf[seq_s..]).map(|r| seq_s + r) else {
-                valid = false;
-                break;
-            };
-            let seq_e = strip_cr(buf, nl2);
-            let plus_s = nl2 + 1;
-            if plus_s >= buf.len() || buf[plus_s] != b'+' {
-                valid = false;
-                break;
-            }
-            let Some(nl3) = memchr::memchr(b'\n', &buf[plus_s..]).map(|r| plus_s + r) else {
-                valid = false;
-                break;
-            };
-            let qual_s = nl3 + 1;
-            let Some(nl4) = memchr::memchr(b'\n', &buf[qual_s..]).map(|r| qual_s + r) else {
-                valid = false;
-                break;
-            };
-            let qual_e = strip_cr(buf, nl4);
-            let seq = &buf[seq_s..seq_e];
-            let qual = &buf[qual_s..qual_e];
-            if seq.len() != qual.len() || crate::simd::validate_phred33(qual).is_err() {
-                valid = false;
-                break;
-            }
-            p = nl4 + 1;
-            ok_records += 1;
-        }
-        if valid && p < buf.len() && buf[p] == b'@' {
-            return Some(cand);
-        }
-    }
-    None
+    FastqSyncScanner::default().scan(buf)
 }
 
 #[cfg(test)]
@@ -363,6 +426,55 @@ mod tests {
         let buf = b"x\n@III\n@a\nACGT\n+\n@III\n@b\nACGT\n+\nIIII\n@c\n";
         let off = find_fastq_sync_offset(buf).unwrap();
         assert_eq!(&buf[off..off + 3], b"@a\n");
+    }
+
+    #[test]
+    fn sync_scanner_matches_full_scan_across_chunk_sizes() {
+        let cases: [&[u8]; 4] = [
+            b"x\n@III\n@a\nACGT\n+\n@III\n@b\nACGT\n+\nIIII\n@c\n",
+            b"IIII\n@a\nAC.N\n+\nIIII\n@b\nN..A\n+\nIIII\n@c\n",
+            b"\r\n@fake\r\n@a\r\nACGT\r\n+\r\nIIII\r\n@b\r\nTGCA\r\n+b\r\n!!!!\r\n@c\r\n",
+            b"no_newline_prefix\n@bad_len\nACGT\n+\nII\n@a\nG\n+\nI\n@b\nC\n+\nI\n@c\n",
+        ];
+        for (i, full) in cases.into_iter().enumerate() {
+            let expected = find_fastq_sync_offset(full);
+            for step in [1, 2, 3, 7, 17] {
+                let mut scanner = FastqSyncScanner::default();
+                let mut acc = Vec::new();
+                let mut found = None;
+                for chunk in full.chunks(step) {
+                    acc.extend_from_slice(chunk);
+                    if let Some(off) = scanner.scan(&acc) {
+                        found = Some(off);
+                        break;
+                    }
+                }
+                assert_eq!(found, expected, "case {i}, step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn sync_scanner_advances_cursor_on_ultra_long_lines() {
+        let mut full = Vec::new();
+        full.extend_from_slice(b"junk\n@long\n");
+        full.extend(std::iter::repeat_n(b'A', 256 * 1024));
+        full.extend_from_slice(b"\n+\n");
+        full.extend(std::iter::repeat_n(b'I', 256 * 1024));
+        full.extend_from_slice(b"\n@r2\nACGT\n+\nIIII\n@r3\n");
+
+        let mut scanner = FastqSyncScanner::default();
+        let mut acc = Vec::new();
+        let mut found = None;
+        for chunk in full.chunks(4096) {
+            acc.extend_from_slice(chunk);
+            if let Some(off) = scanner.scan(&acc) {
+                found = Some(off);
+                break;
+            }
+        }
+        assert_eq!(found, Some(5));
+        assert_eq!(&full[found.unwrap()..found.unwrap() + 6], b"@long\n");
     }
 
     /// Needs a buffer larger than 4 GiB.

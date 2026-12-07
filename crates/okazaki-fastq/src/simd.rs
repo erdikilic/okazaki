@@ -1,4 +1,3 @@
-#![allow(unsafe_op_in_unsafe_fn)]
 //! Runtime-dispatched SIMD kernels for FASTQ quality validation/conversion and ASCII GC counting.
 //!
 //! Each public kernel selects an implementation at runtime: AVX2 (32 bytes per iteration) or SSE2
@@ -221,7 +220,8 @@ unsafe fn validate_phred33_avx2(qual: &[u8]) -> Result<(), usize> {
     let n = qual.len();
 
     while i + 32 <= n {
-        let v = _mm256_loadu_si256(qual.as_ptr().add(i) as *const __m256i);
+        // SAFETY: `i + 32 <= qual.len()`, so 32 bytes from `qual[i..]` are readable.
+        let v = unsafe { _mm256_loadu_si256(qual.as_ptr().add(i) as *const __m256i) };
         let q = _mm256_sub_epi8(v, v33);
         let clamped = _mm256_min_epu8(q, v93);
         let ok = _mm256_cmpeq_epi8(q, clamped);
@@ -248,7 +248,8 @@ unsafe fn validate_phred33_sse2(qual: &[u8]) -> Result<(), usize> {
     let n = qual.len();
 
     while i + 16 <= n {
-        let v = _mm_loadu_si128(qual.as_ptr().add(i) as *const __m128i);
+        // SAFETY: `i + 16 <= qual.len()`, so 16 bytes from `qual[i..]` are readable.
+        let v = unsafe { _mm_loadu_si128(qual.as_ptr().add(i) as *const __m128i) };
         let q = _mm_sub_epi8(v, v33);
         let clamped = _mm_min_epu8(q, v93);
         let ok = _mm_cmpeq_epi8(q, clamped);
@@ -275,7 +276,8 @@ unsafe fn phred33_to_raw_validate_avx2(src: &[u8], dst: &mut [u8]) -> Result<(),
     let n = src.len();
 
     while i + 32 <= n {
-        let v = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+        // SAFETY: `i + 32 <= src.len()`, so 32 bytes from `src[i..]` are readable.
+        let v = unsafe { _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i) };
         let q = _mm256_sub_epi8(v, v33);
         let clamped = _mm256_min_epu8(q, v93);
         let ok = _mm256_cmpeq_epi8(q, clamped);
@@ -283,7 +285,8 @@ unsafe fn phred33_to_raw_validate_avx2(src: &[u8], dst: &mut [u8]) -> Result<(),
         if mask != u32::MAX {
             return Err(i + (!mask).trailing_zeros() as usize);
         }
-        _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, q);
+        // SAFETY: caller verified `dst.len() == src.len()` and `i + 32 <= n`.
+        unsafe { _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, q) };
         i += 32;
     }
     phred33_to_raw_validate_scalar(&src[i..], &mut dst[i..]).map_err(|off| i + off)
@@ -303,7 +306,8 @@ unsafe fn phred33_to_raw_validate_sse2(src: &[u8], dst: &mut [u8]) -> Result<(),
     let n = src.len();
 
     while i + 16 <= n {
-        let v = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+        // SAFETY: `i + 16 <= src.len()`, so 16 bytes from `src[i..]` are readable.
+        let v = unsafe { _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i) };
         let q = _mm_sub_epi8(v, v33);
         let clamped = _mm_min_epu8(q, v93);
         let ok = _mm_cmpeq_epi8(q, clamped);
@@ -311,7 +315,8 @@ unsafe fn phred33_to_raw_validate_sse2(src: &[u8], dst: &mut [u8]) -> Result<(),
         if mask != 0xffff {
             return Err(i + ((!mask) & 0xffff).trailing_zeros() as usize);
         }
-        _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, q);
+        // SAFETY: caller verified `dst.len() == src.len()` and `i + 16 <= n`.
+        unsafe { _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, q) };
         i += 16;
     }
     phred33_to_raw_validate_scalar(&src[i..], &mut dst[i..]).map_err(|off| i + off)
@@ -331,10 +336,12 @@ unsafe fn raw_to_phred33_clamped_avx2(src: &[u8], dst: &mut [u8]) {
     let n = src.len();
 
     while i + 32 <= n {
-        let v = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+        // SAFETY: `i + 32 <= src.len()`, so 32 bytes from `src[i..]` are readable.
+        let v = unsafe { _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i) };
         let clamped = _mm256_min_epu8(v, v93);
         let ascii = _mm256_add_epi8(clamped, v33);
-        _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, ascii);
+        // SAFETY: caller verified `dst.len() == src.len()` and `i + 32 <= n`.
+        unsafe { _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, ascii) };
         i += 32;
     }
     raw_to_phred33_clamped_scalar(&src[i..], &mut dst[i..]);
@@ -354,10 +361,12 @@ unsafe fn raw_to_phred33_clamped_sse2(src: &[u8], dst: &mut [u8]) {
     let n = src.len();
 
     while i + 16 <= n {
-        let v = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+        // SAFETY: `i + 16 <= src.len()`, so 16 bytes from `src[i..]` are readable.
+        let v = unsafe { _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i) };
         let clamped = _mm_min_epu8(v, v93);
         let ascii = _mm_add_epi8(clamped, v33);
-        _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, ascii);
+        // SAFETY: caller verified `dst.len() == src.len()` and `i + 16 <= n`.
+        unsafe { _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, ascii) };
         i += 16;
     }
     raw_to_phred33_clamped_scalar(&src[i..], &mut dst[i..]);
@@ -384,7 +393,8 @@ unsafe fn count_gc_ascii_avx2(seq: &[u8]) -> usize {
         let mut acc = zero;
         let end = (i + 255 * 32).min(n - (n % 32));
         while i + 32 <= end {
-            let v = _mm256_loadu_si256(seq.as_ptr().add(i) as *const __m256i);
+            // SAFETY: `i + 32 <= end <= seq.len()`, so 32 bytes from `seq[i..]` are readable.
+            let v = unsafe { _mm256_loadu_si256(seq.as_ptr().add(i) as *const __m256i) };
             let upper = _mm256_and_si256(v, v_df);
             let is_gc =
                 _mm256_or_si256(_mm256_cmpeq_epi8(upper, v_g), _mm256_cmpeq_epi8(upper, v_c));
@@ -393,7 +403,8 @@ unsafe fn count_gc_ascii_avx2(seq: &[u8]) -> usize {
         }
         let sad = _mm256_sad_epu8(acc, zero);
         let mut lanes = [0u64; 4];
-        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, sad);
+        // SAFETY: `lanes` is 32 bytes (`[u64; 4]`), matching an unaligned 256-bit store.
+        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, sad) };
         total += (lanes[0] + lanes[1] + lanes[2] + lanes[3]) as usize;
     }
 
@@ -421,7 +432,8 @@ unsafe fn count_gc_ascii_sse2(seq: &[u8]) -> usize {
         let mut acc = zero;
         let end = (i + 255 * 16).min(n - (n % 16));
         while i + 16 <= end {
-            let v = _mm_loadu_si128(seq.as_ptr().add(i) as *const __m128i);
+            // SAFETY: `i + 16 <= end <= seq.len()`, so 16 bytes from `seq[i..]` are readable.
+            let v = unsafe { _mm_loadu_si128(seq.as_ptr().add(i) as *const __m128i) };
             let upper = _mm_and_si128(v, v_df);
             let is_gc = _mm_or_si128(_mm_cmpeq_epi8(upper, v_g), _mm_cmpeq_epi8(upper, v_c));
             acc = _mm_sub_epi8(acc, is_gc);
@@ -429,7 +441,8 @@ unsafe fn count_gc_ascii_sse2(seq: &[u8]) -> usize {
         }
         let sad = _mm_sad_epu8(acc, zero);
         let mut lanes = [0u64; 2];
-        _mm_storeu_si128(lanes.as_mut_ptr() as *mut __m128i, sad);
+        // SAFETY: `lanes` is 16 bytes (`[u64; 2]`), matching an unaligned 128-bit store.
+        unsafe { _mm_storeu_si128(lanes.as_mut_ptr() as *mut __m128i, sad) };
         total += (lanes[0] + lanes[1]) as usize;
     }
 
@@ -446,17 +459,16 @@ unsafe fn validate_phred33_neon(qual: &[u8]) -> Result<(), usize> {
     use std::arch::aarch64::*;
 
     let v33 = vdupq_n_u8(33);
-    let v93 = vdupq_n_u8(MAX_PHRED33);
     let mut i = 0usize;
     let n = qual.len();
 
     while i + 16 <= n {
-        let v = vld1q_u8(qual.as_ptr().add(i));
+        // SAFETY: `i + 16 <= qual.len()`, so 16 bytes from `qual[i..]` are readable.
+        let v = unsafe { vld1q_u8(qual.as_ptr().add(i)) };
         let q = vsubq_u8(v, v33);
         if vmaxvq_u8(q) > MAX_PHRED33 {
             return validate_phred33_scalar(&qual[i..]).map_err(|off| i + off);
         }
-        let _ = v93;
         i += 16;
     }
     validate_phred33_scalar(&qual[i..]).map_err(|off| i + off)
@@ -472,12 +484,14 @@ unsafe fn phred33_to_raw_validate_neon(src: &[u8], dst: &mut [u8]) -> Result<(),
     let n = src.len();
 
     while i + 16 <= n {
-        let v = vld1q_u8(src.as_ptr().add(i));
+        // SAFETY: `i + 16 <= src.len()`, so 16 bytes from `src[i..]` are readable.
+        let v = unsafe { vld1q_u8(src.as_ptr().add(i)) };
         let q = vsubq_u8(v, v33);
         if vmaxvq_u8(q) > MAX_PHRED33 {
             return phred33_to_raw_validate_scalar(&src[i..], &mut dst[i..]).map_err(|off| i + off);
         }
-        vst1q_u8(dst.as_mut_ptr().add(i), q);
+        // SAFETY: caller verified `dst.len() == src.len()` and `i + 16 <= n`.
+        unsafe { vst1q_u8(dst.as_mut_ptr().add(i), q) };
         i += 16;
     }
     phred33_to_raw_validate_scalar(&src[i..], &mut dst[i..]).map_err(|off| i + off)
@@ -494,10 +508,12 @@ unsafe fn raw_to_phred33_clamped_neon(src: &[u8], dst: &mut [u8]) {
     let n = src.len();
 
     while i + 16 <= n {
-        let v = vld1q_u8(src.as_ptr().add(i));
+        // SAFETY: `i + 16 <= src.len()`, so 16 bytes from `src[i..]` are readable.
+        let v = unsafe { vld1q_u8(src.as_ptr().add(i)) };
         let clamped = vminq_u8(v, v93);
         let ascii = vaddq_u8(clamped, v33);
-        vst1q_u8(dst.as_mut_ptr().add(i), ascii);
+        // SAFETY: caller verified `dst.len() == src.len()` and `i + 16 <= n`.
+        unsafe { vst1q_u8(dst.as_mut_ptr().add(i), ascii) };
         i += 16;
     }
     raw_to_phred33_clamped_scalar(&src[i..], &mut dst[i..]);
@@ -521,7 +537,8 @@ unsafe fn count_gc_ascii_neon(seq: &[u8]) -> usize {
         let mut acc = vdupq_n_u8(0);
         let end = (i + 255 * 16).min(n - (n % 16));
         while i + 16 <= end {
-            let v = vld1q_u8(seq.as_ptr().add(i));
+            // SAFETY: `i + 16 <= end <= seq.len()`, so 16 bytes from `seq[i..]` are readable.
+            let v = unsafe { vld1q_u8(seq.as_ptr().add(i)) };
             let upper = vandq_u8(v, v_df);
             let is_gc = vorrq_u8(vceqq_u8(upper, v_g), vceqq_u8(upper, v_c));
             acc = vaddq_u8(acc, vandq_u8(is_gc, v_one));

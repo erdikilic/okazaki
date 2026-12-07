@@ -194,10 +194,13 @@ impl ParallelReader {
 
         drop(stop_tx);
         drop(filled_rx);
-        let _ = io_handle.join();
+        let io_panicked = io_handle.join().is_err();
 
         if let Some(e) = first_err.into_inner().unwrap() {
             return Err(e);
+        }
+        if io_panicked {
+            return Err(io::Error::other("FASTQ I/O thread panicked"));
         }
         Ok(())
     }
@@ -244,6 +247,8 @@ pub(super) fn complete_seam_record(carry: &mut Vec<u8>, data: &[u8]) -> Option<u
 pub(super) struct Splitter {
     /// Bytes of the record, or the blank lines, that straddle into the next buffer.
     carry: Vec<u8>,
+    /// Maximum byte length of a single carried record (default `u32::MAX`).
+    max_record_bytes: usize,
     /// Records cut so far: the position of parse errors.
     records: u64,
     /// Capacity for the next buffer's walked span table.
@@ -257,12 +262,27 @@ impl Splitter {
     /// of every BGZF batch passed to [`split`](Self::split) are empty or written by
     /// [`scan_batch`] for the batch.
     pub(super) fn new(use_marks: bool) -> Self {
+        Self::with_max_record_bytes(use_marks, u32::MAX as usize)
+    }
+
+    fn with_max_record_bytes(use_marks: bool, max_record_bytes: usize) -> Self {
         Self {
             carry: Vec::with_capacity(64 * 1024),
+            max_record_bytes,
             records: 0,
             spans_capacity: 64,
             use_marks,
         }
+    }
+
+    fn record_too_large(&self) -> ParseError {
+        let record = self.records + 1;
+        ParseError::new(
+            ParseErrorKind::RecordTooLarge,
+            Some(record),
+            Some(4 * (record - 1) + 1),
+            None,
+        )
     }
 
     /// Takes the next buffer and returns its complete records, including a record completed from
@@ -281,7 +301,6 @@ impl Splitter {
         if self.carry.first().is_some_and(|&b| b != b'@') {
             // The carry holds trailing blank lines: valid only if nothing but blank lines follows.
             if is_blank_tail(data) {
-                self.carry.extend_from_slice(data);
                 return Ok(None);
             }
             let record = self.records + 1;
@@ -297,11 +316,17 @@ impl Splitter {
         if !self.carry.is_empty() {
             let Some(used) = complete_seam_record(&mut self.carry, data) else {
                 // A single record spans the entire buffer; accumulate it and continue.
+                if self.carry.len().saturating_add(data.len()) > self.max_record_bytes {
+                    return Err(self.record_too_large().into());
+                }
                 self.carry.extend_from_slice(data);
                 return Ok(None);
             };
             start_in_backing = used;
             seam_data = std::mem::take(&mut self.carry);
+            if seam_data.len() > self.max_record_bytes {
+                return Err(self.record_too_large().into());
+            }
             let consumed = scan_fastq_chunk(&seam_data, &mut seam_spans, false)
                 .map_err(|e| e.at(Some(self.records)))?;
             if consumed < seam_data.len() {
@@ -326,7 +351,11 @@ impl Splitter {
         self.spans_capacity = backing_spans.len() + backing_spans.len() / 4 + 16;
 
         if located.tail < data.len() {
-            self.carry.extend_from_slice(&data[located.tail..]);
+            let tail = &data[located.tail..];
+            if self.carry.len().saturating_add(tail.len()) > self.max_record_bytes {
+                return Err(self.record_too_large().into());
+            }
+            self.carry.extend_from_slice(tail);
         }
 
         if seam_spans.is_empty() && records == 0 {
@@ -354,6 +383,9 @@ impl Splitter {
             return Ok(None);
         }
         let seam_data = std::mem::take(&mut self.carry);
+        if seam_data.len() > self.max_record_bytes {
+            return Err(self.record_too_large().into());
+        }
         let mut seam_spans = Vec::new();
         let consumed = scan_fastq_chunk(&seam_data, &mut seam_spans, true)
             .map_err(|e| e.at(Some(self.records)))?;

@@ -110,3 +110,37 @@ fn paired_reader_joins_its_threads_on_error() {
     let _ = std::fs::remove_file(&r1);
     let _ = std::fs::remove_file(&r2);
 }
+
+#[test]
+fn panicking_slab_reader_returns_io_error() {
+    use std::io::Read;
+
+    struct PanickingReader {
+        prefix: Vec<u8>,
+        pos: usize,
+    }
+
+    impl Read for PanickingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos < self.prefix.len() {
+                let n = buf.len().min(self.prefix.len() - self.pos);
+                buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            panic!("reader panicked on I/O thread");
+        }
+    }
+
+    // Four 16-byte records (64 bytes) satisfy the magic probe and end on a record boundary.
+    let prefix = b"@r1\nACGT\n+\nIIII\n".repeat(4);
+    let reader = ParallelReader::from_reader(PanickingReader { prefix, pos: 0 }).unwrap();
+    let err = reader
+        .par_for_each_batch_on_pool(&pool(2), |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Other);
+    assert!(
+        err.to_string().contains("panicked"),
+        "unexpected error: {err}"
+    );
+}
