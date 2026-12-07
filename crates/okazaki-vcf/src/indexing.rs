@@ -4,7 +4,7 @@
 //! Coordinates are 0-based and intervals half-open. Bin arithmetic comes from
 //! `okazaki_csi::binning`; tabix uses `min_shift = 14` and `depth = 5`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufRead, Read};
 
 use okazaki_bgzf::VirtualPosition;
@@ -79,6 +79,21 @@ impl ReferenceBuilder {
         }
     }
 
+    /// Replaces the virtual position `from` with `to` where it ends a chunk or the reference's
+    /// record span (matching the virtual position seen after flushing a BGZF block).
+    pub(crate) fn replace_end(&mut self, from: VirtualPosition, to: VirtualPosition) {
+        if self.count > 0 && self.end == from {
+            self.end = to;
+        }
+        for chunks in self.bins.values_mut() {
+            for chunk in chunks {
+                if chunk.end == from {
+                    chunk.end = to;
+                }
+            }
+        }
+    }
+
     /// The linear index: for each window, the virtual position of the first record overlapping
     /// it, or of the nearest earlier window when no record overlaps it. Windows before the first
     /// record take the position of the first record.
@@ -135,6 +150,36 @@ impl SortCheck {
     }
 }
 
+/// Sequence names in order of first appearance, with a map from name to reference ID.
+#[derive(Debug, Default)]
+pub(crate) struct SequenceNames {
+    names: Vec<String>,
+    ids: HashMap<String, usize>,
+}
+
+impl SequenceNames {
+    /// Returns the reference ID of `name`, adding it as the next ID when it is new.
+    pub(crate) fn id(&mut self, name: &str) -> usize {
+        match self.names.last() {
+            Some(last) if last == name => self.names.len() - 1,
+            _ => match self.ids.get(name) {
+                Some(&id) => id,
+                None => {
+                    let id = self.names.len();
+                    self.names.push(name.to_owned());
+                    self.ids.insert(name.to_owned(), id);
+                    id
+                },
+            },
+        }
+    }
+
+    /// Returns the names, indexed by reference ID.
+    pub(crate) fn into_names(self) -> Vec<String> {
+        self.names
+    }
+}
+
 /// One indexed line of a tab-delimited file.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LineRecord {
@@ -151,7 +196,7 @@ pub(crate) struct LineRecord {
 }
 
 /// Returns column `col` (1-based) of a tab-separated line.
-fn column(line: &[u8], col: i32) -> Option<&[u8]> {
+pub(crate) fn column(line: &[u8], col: i32) -> Option<&[u8]> {
     let i = usize::try_from(col).ok()?.checked_sub(1)?;
     line.split(|&b| b == b'\t').nth(i)
 }
@@ -303,14 +348,15 @@ pub(crate) fn vcf_end(line: &[u8], beg: i64) -> Option<i64> {
     Some(end.max(beg.saturating_add(reflen.max(svlen).max(fmtlen))))
 }
 
-/// Computes the 0-based half-open interval of a line as htslib does when it builds a tabix
-/// index.
+/// Computes the 0-based half-open interval of a line as htslib's tabix does.
 ///
 /// The start column is 1-based unless `config.format` has [`ZERO_BASED`]. For VCF the end is
 /// [`vcf_end`]; for other formats it is the end column (1-based inclusive or 0-based exclusive,
-/// the same number either way), or the start when there is no end column. An empty interval is
-/// widened to one base.
-fn line_interval(line: &[u8], config: &Config) -> Result<(u64, u64), String> {
+/// the same number either way), or the start when there is no end column. An end before the
+/// start is taken as the start, so the interval is empty for a BED line whose start and end are
+/// equal; such a line overlaps a region only if the region contains bases on both sides of it, as
+/// in htslib. [`index_interval`] widens an empty interval to one base for index construction.
+pub(crate) fn line_interval(line: &[u8], config: &Config) -> Result<(u64, u64), String> {
     let field = |col: i32, what: &str| {
         column(line, col).ok_or_else(|| format!("missing {what} column {col}"))
     };
@@ -341,7 +387,14 @@ fn line_interval(line: &[u8], config: &Config) -> Result<(u64, u64), String> {
             )
         })?;
     }
-    Ok((beg as u64, end.max(one_past) as u64))
+    Ok((beg as u64, end.max(beg) as u64))
+}
+
+/// Returns the [`line_interval`] of a line widened to at least one base, as the line is placed
+/// in the bins and linear index.
+pub(crate) fn index_interval(line: &[u8], config: &Config) -> Result<(u64, u64), String> {
+    let (beg, end) = line_interval(line, config)?;
+    Ok((beg, end.max(beg + 1)))
 }
 
 /// Reads every line of a BGZF-compressed tab-delimited file and passes the data lines to
@@ -361,7 +414,7 @@ pub(crate) fn walk_lines<R: Read>(
     config: &Config,
     mut on_record: impl FnMut(LineRecord) -> io::Result<()>,
 ) -> io::Result<Vec<String>> {
-    let mut names: Vec<String> = Vec::new();
+    let mut names = SequenceNames::default();
     let mut sort = SortCheck::default();
     let mut line = Vec::new();
     let mut line_no = 0u64;
@@ -369,7 +422,7 @@ pub(crate) fn walk_lines<R: Read>(
         let start = reader.virtual_position();
         line.clear();
         if reader.read_until(b'\n', &mut line)? == 0 {
-            return Ok(names);
+            return Ok(names.into_names());
         }
         line_no += 1;
         let stop = reader.virtual_position();
@@ -389,14 +442,8 @@ pub(crate) fn walk_lines<R: Read>(
         }
         let name = std::str::from_utf8(name)
             .map_err(|_| at_line("sequence name is not UTF-8".to_owned()))?;
-        let (beg, end) = line_interval(text, config).map_err(at_line)?;
-        let tid = match names.last() {
-            Some(last) if last == name => names.len() - 1,
-            _ => names.iter().position(|n| n == name).unwrap_or_else(|| {
-                names.push(name.to_owned());
-                names.len() - 1
-            }),
-        };
+        let (beg, end) = index_interval(text, config).map_err(at_line)?;
+        let tid = names.id(name);
         sort.check(tid, beg, |last| match last {
             Some(last) => format!(
                 "line {line_no} at {name}:{} follows {name}:{}",
@@ -413,6 +460,44 @@ pub(crate) fn walk_lines<R: Read>(
             stop,
         })?;
     }
+}
+
+/// Sorts and merges overlapping or adjacent 0-based half-open `(ref_id, start, end)` intervals
+/// into a strictly increasing, disjoint list.
+pub(crate) fn merge_intervals(mut intervals: Vec<(usize, u64, u64)>) -> Vec<(usize, u64, u64)> {
+    intervals.sort_unstable();
+    let mut merged: Vec<(usize, u64, u64)> = Vec::with_capacity(intervals.len());
+    for (ref_id, start, end) in intervals {
+        if start >= end {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && last.0 == ref_id
+            && start <= last.2
+        {
+            if end > last.2 {
+                last.2 = end;
+            }
+        } else {
+            merged.push((ref_id, start, end));
+        }
+    }
+    merged
+}
+
+/// Returns `true` if `[rec_beg, rec_end)` on `ref_id` overlaps any interval in the sorted,
+/// disjoint list produced by [`merge_intervals`].
+#[inline]
+pub(crate) fn interval_overlaps(
+    intervals: &[(usize, u64, u64)],
+    ref_id: usize,
+    rec_beg: u64,
+    rec_end: u64,
+) -> bool {
+    let idx = intervals.partition_point(|&(rid, _, end)| (rid, end) <= (ref_id, rec_beg));
+    intervals
+        .get(idx)
+        .is_some_and(|&(rid, start, _)| rid == ref_id && start < rec_end)
 }
 
 #[cfg(test)]
@@ -458,7 +543,9 @@ mod tests {
             Ok((99, 899))
         );
         assert_eq!(iv("c\t5\t9", &Config::BED), Ok((5, 9)));
-        assert_eq!(iv("c\t5\t5", &Config::BED), Ok((5, 6)));
+        assert_eq!(iv("c\t5\t5", &Config::BED), Ok((5, 5)));
+        assert_eq!(iv("c\t5\t3", &Config::BED), Ok((5, 5)));
+        assert_eq!(index_interval(b"c\t5\t5", &Config::BED), Ok((5, 6)));
         assert_eq!(iv("c\tx\tg\t5\t9", &Config::GFF), Ok((4, 9)));
         assert!(iv("c\tx\t9", &Config::BED).is_err());
         assert!(iv("c\t5", &Config::BED).is_err());

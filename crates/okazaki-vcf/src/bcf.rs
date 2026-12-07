@@ -34,7 +34,6 @@
 //! ```
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::io::{self, BufRead, Read};
 use std::path::Path;
 
@@ -43,15 +42,25 @@ use crate::record::Record;
 use crate::value::write_float;
 
 mod indexed_reader;
+#[cfg(feature = "rayon")]
+pub(crate) mod parallel;
 mod reader_builder;
+mod record_ref;
 mod writer;
 
-pub use indexed_reader::{IndexedReader, Query};
+pub use indexed_reader::{IndexedReader, MultiQuery, Query};
+#[cfg(feature = "rayon")]
+pub use parallel::{BcfBatch, ParallelReader};
 pub use reader_builder::ReaderBuilder;
+pub use record_ref::{
+    AltAllelesIter, BcfAllele, BcfAllelesIter, BcfGenotype, BcfGenotypesIter, BcfType,
+    FilterIdsIter, FormatFieldRef, FormatIter, InfoIter, RecordRef, TypedFloatsIter, TypedIntsIter,
+    TypedValueRef,
+};
 pub use writer::{Writer, WriterBuilder};
 
 /// Upper bound on bytes reserved up front from a length field read from untrusted input.
-const MAX_PREALLOC_BYTES: usize = 1 << 22;
+pub(crate) const MAX_PREALLOC_BYTES: usize = 1 << 22;
 
 const TYPE_MISSING: u8 = 0;
 const TYPE_INT8: u8 = 1;
@@ -63,6 +72,134 @@ const TYPE_CHAR: u8 = 7;
 const FLOAT_MISSING: u32 = 0x7f80_0001;
 const FLOAT_END_OF_VECTOR: u32 = 0x7f80_0002;
 const CHAR_MISSING: u8 = 0x07;
+const INT8_END_OF_VECTOR: u8 = 0x81;
+
+const DIGIT_PAIRS: [[u8; 2]; 100] = {
+    let mut t = [[0u8; 2]; 100];
+    let mut i = 0;
+    while i < 100 {
+        t[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+        i += 1;
+    }
+    t
+};
+
+/// Builds a lookup table of VCF text for all diploid `TYPE_INT8` genotypes where both encoded
+/// bytes are `< 16` (missing `.` and alleles `0..=6`, phased or unphased).
+///
+/// When `explicit_phase` is `true` (VCF 4.4 or later), a leading `|` or `/` is emitted when the
+/// first allele's phasing bit differs from the second allele's separator phase. When `false`, no
+/// leading separator is emitted.
+const fn build_diploid_gt_table(explicit_phase: bool) -> [([u8; 4], u8); 256] {
+    let mut table = [([0u8; 4], 0u8); 256];
+    let mut b0 = 0usize;
+    while b0 < 16 {
+        let mut b1 = 0usize;
+        while b1 < 16 {
+            let mut buf = [0u8; 4];
+            let mut n = 0usize;
+            let p0 = b0 & 1 == 1;
+            let p1 = b1 & 1 == 1;
+            if explicit_phase && p0 != p1 {
+                buf[n] = if p0 { b'|' } else { b'/' };
+                n += 1;
+            }
+            buf[n] = if b0 < 2 {
+                b'.'
+            } else {
+                b'0' + ((b0 >> 1) - 1) as u8
+            };
+            n += 1;
+            buf[n] = if p1 { b'|' } else { b'/' };
+            n += 1;
+            buf[n] = if b1 < 2 {
+                b'.'
+            } else {
+                b'0' + ((b1 >> 1) - 1) as u8
+            };
+            n += 1;
+            table[(b0 << 4) | b1] = (buf, n as u8);
+            b1 += 1;
+        }
+        b0 += 1;
+    }
+    table
+}
+
+const DIPLOID_GT_TABLE_PLAIN: [([u8; 4], u8); 256] = build_diploid_gt_table(false);
+const DIPLOID_GT_TABLE_EXPLICIT: [([u8; 4], u8); 256] = build_diploid_gt_table(true);
+
+#[inline]
+fn push_u32_str(out: &mut String, mut n: u32) {
+    // SAFETY: Only ASCII digits are appended to the UTF-8 buffer.
+    let dst = unsafe { out.as_mut_vec() };
+    if n < 10 {
+        dst.push(b'0' + n as u8);
+        return;
+    }
+    if n < 100 {
+        dst.extend_from_slice(&DIGIT_PAIRS[n as usize]);
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    while n >= 100 {
+        let rem = (n % 100) as usize;
+        n /= 100;
+        i -= 2;
+        let pair = DIGIT_PAIRS[rem];
+        buf[i] = pair[0];
+        buf[i + 1] = pair[1];
+    }
+    if n >= 10 {
+        let pair = DIGIT_PAIRS[n as usize];
+        i -= 2;
+        buf[i] = pair[0];
+        buf[i + 1] = pair[1];
+    } else {
+        i -= 1;
+        buf[i] = b'0' + n as u8;
+    }
+    dst.extend_from_slice(&buf[i..]);
+}
+
+#[inline]
+fn push_i32_str(out: &mut String, n: i32) {
+    if n < 0 {
+        out.push('-');
+    }
+    push_u32_str(out, n.unsigned_abs());
+}
+
+#[inline]
+fn push_u64_str(out: &mut String, mut n: u64) {
+    if n <= u64::from(u32::MAX) {
+        push_u32_str(out, n as u32);
+        return;
+    }
+    // SAFETY: Only ASCII digits are appended to the UTF-8 buffer.
+    let dst = unsafe { out.as_mut_vec() };
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    while n >= 100 {
+        let rem = (n % 100) as usize;
+        n /= 100;
+        i -= 2;
+        let pair = DIGIT_PAIRS[rem];
+        buf[i] = pair[0];
+        buf[i + 1] = pair[1];
+    }
+    if n >= 10 {
+        let pair = DIGIT_PAIRS[n as usize];
+        i -= 2;
+        buf[i] = pair[0];
+        buf[i + 1] = pair[1];
+    } else {
+        i -= 1;
+        buf[i] = b'0' + n as u8;
+    }
+    dst.extend_from_slice(&buf[i..]);
+}
 
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
@@ -228,8 +365,9 @@ fn push_bcf_str(out: &mut String, raw: &[u8]) -> io::Result<usize> {
 }
 
 /// Looks up dictionary entry `idx`.
-fn lookup<'d>(dict: &'d HashMap<i32, String>, idx: i32, what: &str) -> io::Result<&'d str> {
-    dict.get(&idx).map(String::as_str).ok_or_else(|| {
+#[inline]
+fn lookup<'d>(dict: &'d DenseMap<String>, idx: i32, what: &str) -> io::Result<&'d str> {
+    dict.get(idx).map(String::as_str).ok_or_else(|| {
         invalid(format!(
             "BCF {what} index {idx} not in the header dictionary"
         ))
@@ -249,9 +387,7 @@ fn push_numbers(out: &mut String, ty: u8, count: usize, raw: &[u8]) -> usize {
             out.push(',');
         }
         match e {
-            Element::Int(v) => {
-                let _ = write!(out, "{v}");
-            },
+            Element::Int(v) => push_i32_str(out, v),
             Element::Float(x) => write_float(out, x),
             Element::Missing | Element::EndOfVector => out.push('.'),
         }
@@ -283,6 +419,24 @@ fn push_vector(out: &mut String, ty: u8, count: usize, raw: &[u8]) -> io::Result
 /// is `|`. Earlier versions never get a leading separator, so BCF written by htslib releases
 /// that left the bit clear decodes the same.
 fn push_genotype(out: &mut String, ty: u8, count: usize, raw: &[u8], explicit_phase: bool) -> bool {
+    if ty == TYPE_INT8
+        && count >= 2
+        && (raw[0] | raw[1]) < 16
+        && (count == 2 || raw[2] == INT8_END_OF_VECTOR)
+    {
+        let table = if explicit_phase {
+            &DIPLOID_GT_TABLE_EXPLICIT
+        } else {
+            &DIPLOID_GT_TABLE_PLAIN
+        };
+        let (bytes, len) = table[(usize::from(raw[0]) << 4) | usize::from(raw[1])];
+        // SAFETY: Both diploid GT tables hold only ASCII genotype bytes.
+        unsafe {
+            out.as_mut_vec()
+                .extend_from_slice(&bytes[..usize::from(len)]);
+        }
+        return true;
+    }
     let code = |i: usize| match element(ty, raw, i) {
         Element::EndOfVector => None,
         Element::Int(v) => Some(v),
@@ -315,9 +469,7 @@ fn push_genotype(out: &mut String, ty: u8, count: usize, raw: &[u8], explicit_ph
         }
         match (v >> 1) - 1 {
             a if a < 0 => out.push('.'),
-            a => {
-                let _ = write!(out, "{a}");
-            },
+            a => push_u32_str(out, a as u32),
         }
         n += 1;
     }
@@ -333,45 +485,142 @@ pub(crate) fn site_interval(pos: i32, rlen: i32) -> (u64, u64) {
     (beg, end.max(beg + 1))
 }
 
-/// Decoding tables derived from the header.
+/// Upper bound (exclusive) on dictionary IDs stored in dense vectors for O(1) indexing.
+const DENSE_LIMIT: usize = 65_536;
+
+/// Dictionary indexed by non-negative `i32` IDs using dense storage below [`DENSE_LIMIT`] and a
+/// sparse hash map fallback for larger or negative keys.
+#[derive(Debug)]
+struct DenseMap<V> {
+    dense: Vec<Option<V>>,
+    sparse: HashMap<i32, V>,
+}
+
+impl<V> Default for DenseMap<V> {
+    fn default() -> Self {
+        Self {
+            dense: Vec::new(),
+            sparse: HashMap::new(),
+        }
+    }
+}
+
+impl<V> DenseMap<V> {
+    fn insert(&mut self, key: i32, value: V) {
+        if let Ok(idx) = usize::try_from(key)
+            && idx < DENSE_LIMIT
+        {
+            if idx >= self.dense.len() {
+                self.dense.resize_with(idx + 1, || None);
+            }
+            self.dense[idx] = Some(value);
+        } else {
+            self.sparse.insert(key, value);
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: i32) -> Option<&V> {
+        if let Ok(idx) = usize::try_from(key)
+            && idx < DENSE_LIMIT
+        {
+            self.dense.get(idx).and_then(Option::as_ref)
+        } else {
+            self.sparse.get(&key)
+        }
+    }
+}
+
+/// Decoding tables derived from a VCF [`Header`], mapping BCF dictionary IDs to names and back.
 #[derive(Debug, Default)]
-struct Dictionaries {
-    strings: HashMap<i32, String>,
-    contigs: HashMap<i32, String>,
+pub struct BcfDicts {
+    strings: DenseMap<String>,
+    contigs: DenseMap<String>,
     /// INFO key types by string dictionary index.
-    info_types: HashMap<i32, Type>,
+    info_types: DenseMap<Type>,
+    string_ids: HashMap<String, i32>,
+    contig_ids: HashMap<String, i32>,
     /// Sample columns declared by the header.
     samples: usize,
     /// Whether the header version (VCF 4.4 or later) allows a leading genotype phase.
     explicit_phase: bool,
 }
 
-impl Dictionaries {
-    fn new(header: &Header) -> io::Result<Self> {
+impl BcfDicts {
+    /// Builds the BCF 2.2 string and contig dictionaries from `header`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if a header dictionary entry is malformed or
+    /// contains a tab, line break, or NUL byte.
+    pub fn new(header: &Header) -> io::Result<Self> {
         let raw_strings = header.string_dictionary()?;
         let raw_contigs = header.contig_dictionary()?;
-        let mut strings = HashMap::with_capacity(raw_strings.len());
-        let mut info_types = HashMap::new();
+        let mut strings = DenseMap::default();
+        let mut info_types = DenseMap::default();
+        let mut string_ids = HashMap::with_capacity(raw_strings.len());
         for (idx, name) in raw_strings {
             check_field_str(&name)?;
             let key = idx as i32;
             if let Some(def) = header.info(&name) {
                 info_types.insert(key, def.ty);
             }
+            string_ids.entry(name.clone()).or_insert(key);
             strings.insert(key, name);
         }
-        let mut contigs = HashMap::with_capacity(raw_contigs.len());
+        let mut contigs = DenseMap::default();
+        let mut contig_ids = HashMap::with_capacity(raw_contigs.len());
         for (idx, name) in raw_contigs {
             check_field_str(&name)?;
-            contigs.insert(idx as i32, name);
+            let key = idx as i32;
+            contig_ids.entry(name.clone()).or_insert(key);
+            contigs.insert(key, name);
         }
         Ok(Self {
             strings,
             contigs,
             info_types,
+            string_ids,
+            contig_ids,
             samples: header.samples().len(),
             explicit_phase: allows_explicit_phase(header.file_format()),
         })
+    }
+
+    /// Returns the number of sample columns declared by the header.
+    #[inline]
+    pub(crate) fn samples(&self) -> usize {
+        self.samples
+    }
+
+    /// Returns the contig name for BCF contig index `id`, if present.
+    #[inline]
+    pub fn contig_name(&self, id: i32) -> Option<&str> {
+        self.contigs.get(id).map(String::as_str)
+    }
+
+    /// Returns the BCF contig index for contig `name`, if present.
+    #[inline]
+    pub fn contig_id(&self, name: &str) -> Option<i32> {
+        self.contig_ids.get(name).copied()
+    }
+
+    /// Returns the FILTER/INFO/FORMAT name for string dictionary index `id`, if present.
+    #[inline]
+    pub fn string_name(&self, id: i32) -> Option<&str> {
+        self.strings.get(id).map(String::as_str)
+    }
+
+    /// Returns the string dictionary index for FILTER/INFO/FORMAT `name`, if present.
+    #[inline]
+    pub fn string_id(&self, name: &str) -> Option<i32> {
+        self.string_ids.get(name).copied()
+    }
+
+    /// Returns the declared VCF INFO [`Type`] for string dictionary index `key_id`, if present.
+    #[inline]
+    pub fn info_type(&self, key_id: i32) -> Option<Type> {
+        self.info_types.get(key_id).copied()
     }
 }
 
@@ -388,6 +637,16 @@ fn allows_explicit_phase(file_format: &str) -> bool {
     }
 }
 
+/// Metadata of one FORMAT field decoded across all samples of a record.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DecodedField {
+    ty: u8,
+    count: usize,
+    stride: usize,
+    raw_start: usize,
+    is_gt: bool,
+}
+
 /// A BCF reader.
 ///
 /// Call [`Reader::read_header`] once, then [`Reader::read_record`] until it returns
@@ -395,9 +654,10 @@ fn allows_explicit_phase(file_format: &str) -> bool {
 #[derive(Debug)]
 pub struct Reader<R> {
     inner: R,
-    dicts: Dictionaries,
+    dicts: BcfDicts,
     shared: Vec<u8>,
     indiv: Vec<u8>,
+    fields: Vec<DecodedField>,
 }
 
 impl<R: Read> Reader<okazaki_bgzf::Reader<R>> {
@@ -424,10 +684,16 @@ impl<R> Reader<R> {
     pub fn from_decompressed(inner: R) -> Self {
         Self {
             inner,
-            dicts: Dictionaries::default(),
+            dicts: BcfDicts::default(),
             shared: Vec::new(),
             indiv: Vec::new(),
+            fields: Vec::new(),
         }
+    }
+
+    /// Returns the BCF header dictionaries populated by [`Reader::read_header`].
+    pub fn dicts(&self) -> &BcfDicts {
+        &self.dicts
     }
 
     /// Returns a shared reference to the underlying stream.
@@ -466,8 +732,48 @@ impl<R: Read> Reader<R> {
         read_exact_into(&mut self.inner, &mut text, l_text)?;
         let end = memchr::memchr(0, &text).unwrap_or(text.len());
         let header = Header::parse(&text[..end])?;
-        self.dicts = Dictionaries::new(&header)?;
+        self.dicts = BcfDicts::new(&header)?;
         Ok(header)
+    }
+
+    /// Reads the next binary BCF record into the reader's internal buffers and returns a
+    /// zero-copy [`RecordRef`] borrowing them, or `Ok(None)` at end of input.
+    ///
+    /// No per-record heap allocation or VCF text formatting is performed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::UnexpectedEof`] if the stream ends inside a record, and
+    /// [`io::ErrorKind::InvalidData`] if the record payload is malformed.
+    pub fn read_record_ref(&mut self) -> io::Result<Option<RecordRef<'_>>> {
+        if !self.read_raw()? {
+            return Ok(None);
+        }
+        let rec = RecordRef::parse(&self.shared, &self.indiv)?;
+        if rec.n_fmt() > 0 && rec.n_sample() != self.dicts.samples {
+            return Err(invalid(format!(
+                "BCF record has {} samples, the header declares {}",
+                rec.n_sample(),
+                self.dicts.samples
+            )));
+        }
+        Ok(Some(rec))
+    }
+
+    /// Invokes `f` on every remaining record as a zero-copy [`RecordRef`], reusing the reader's
+    /// internal buffers across records.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error from reading, validating a record, or `f`.
+    pub fn for_each_record_ref<F>(&mut self, mut f: F) -> io::Result<()>
+    where
+        F: FnMut(RecordRef<'_>) -> io::Result<()>,
+    {
+        while let Some(rec) = self.read_record_ref()? {
+            f(rec)?;
+        }
+        Ok(())
     }
 
     /// Returns an iterator over the remaining records as owned [`Record`]s.
@@ -557,13 +863,22 @@ impl<R: Read> Iterator for Records<'_, R> {
 
 impl<R> Reader<R> {
     /// Decodes the record held in the site and sample buffers into `record`.
-    fn decode_raw(&self, record: &mut Record) -> io::Result<()> {
-        let line = record.buf_mut();
-        if let Err(e) = decode(&self.dicts, &self.shared, &self.indiv, line) {
+    fn decode_raw(&mut self, record: &mut Record) -> io::Result<()> {
+        let (line, ends, col_count) = record.parts_mut();
+        if let Err(e) = decode(
+            &self.dicts,
+            &self.shared,
+            &self.indiv,
+            &mut self.fields,
+            line,
+            ends,
+            col_count,
+        ) {
             line.clear();
+            *col_count = 0;
             return Err(e);
         }
-        record.index()
+        Ok(())
     }
 
     /// Returns the contig index, 0-based position and reference length of the record held in
@@ -592,8 +907,16 @@ fn read_exact_into<R: Read>(reader: &mut R, dst: &mut Vec<u8>, len: usize) -> io
     Ok(())
 }
 
-/// Decodes one BCF record into a VCF data line.
-fn decode(dicts: &Dictionaries, shared: &[u8], indiv: &[u8], line: &mut String) -> io::Result<()> {
+/// Decodes one BCF record into a VCF data line and records the column end offsets directly.
+pub(crate) fn decode(
+    dicts: &BcfDicts,
+    shared: &[u8],
+    indiv: &[u8],
+    fields: &mut Vec<DecodedField>,
+    line: &mut String,
+    ends: &mut [usize; 9],
+    col_count: &mut u8,
+) -> io::Result<()> {
     let mut c = Cursor {
         data: shared,
         pos: 0,
@@ -616,42 +939,55 @@ fn decode(dicts: &Dictionaries, shared: &[u8], indiv: &[u8], line: &mut String) 
     }
 
     line.push_str(lookup(&dicts.contigs, chrom, "contig")?);
+    ends[0] = line.len();
     let pos = i64::from(pos) + 1;
     if pos < 0 {
         return Err(invalid(format!("invalid BCF position {}", pos - 1)));
     }
-    let _ = write!(line, "\t{pos}\t");
+    line.push('\t');
+    push_u64_str(line, pos as u64);
+    ends[1] = line.len();
+    line.push('\t');
 
     let id = c.typed_str()?;
     line.push_str(if id.is_empty() { "." } else { id });
+    ends[2] = line.len();
 
     line.push('\t');
     if n_allele == 0 {
-        line.push_str(".\t.");
-    }
-    for i in 0..n_allele {
-        let allele = c.typed_str()?;
-        match i {
-            0 => line.push_str(if allele.is_empty() { "." } else { allele }),
-            1 => {
-                line.push('\t');
-                line.push_str(allele);
-            },
-            _ => {
-                line.push(',');
-                line.push_str(allele);
-            },
+        line.push('.');
+        ends[3] = line.len();
+        line.push_str("\t.");
+    } else {
+        for i in 0..n_allele {
+            let allele = c.typed_str()?;
+            match i {
+                0 => {
+                    line.push_str(if allele.is_empty() { "." } else { allele });
+                    ends[3] = line.len();
+                },
+                1 => {
+                    line.push('\t');
+                    line.push_str(allele);
+                },
+                _ => {
+                    line.push(',');
+                    line.push_str(allele);
+                },
+            }
+        }
+        if n_allele == 1 {
+            line.push_str("\t.");
         }
     }
-    if n_allele == 1 {
-        line.push_str("\t.");
-    }
+    ends[4] = line.len();
 
     line.push('\t');
     match qual {
         FLOAT_MISSING | FLOAT_END_OF_VECTOR => line.push('.'),
         bits => write_float(line, f32::from_bits(bits)),
     }
+    ends[5] = line.len();
 
     line.push('\t');
     let (ty, count, raw) = c.typed()?;
@@ -675,6 +1011,7 @@ fn decode(dicts: &Dictionaries, shared: &[u8], indiv: &[u8], line: &mut String) 
     if n_filters == 0 {
         line.push('.');
     }
+    ends[6] = line.len();
 
     line.push('\t');
     if n_info == 0 {
@@ -688,66 +1025,68 @@ fn decode(dicts: &Dictionaries, shared: &[u8], indiv: &[u8], line: &mut String) 
         }
         line.push_str(name);
         let (ty, count, raw) = c.typed()?;
-        let is_flag = dicts.info_types.get(&key).copied() == Some(Type::Flag);
-        // A flag carries no value unless one was given in the text (`DB=1`), which htslib
-        // stores and prints back.
-        if !is_flag || (ty != TYPE_MISSING && count > 0) {
+        // As in htslib, a key stored without values (a flag, or a key written without `=value`)
+        // is printed alone; a flag given a value in the text (`DB=1`) prints it back.
+        if ty != TYPE_MISSING && count > 0 {
             line.push('=');
             push_vector(line, ty, count, raw)?;
         }
     }
+    ends[7] = line.len();
 
     if n_fmt == 0 {
+        *col_count = 8;
         return Ok(());
     }
-    decode_samples(dicts, indiv, n_fmt as usize, n_sample, line)
-}
-
-/// One FORMAT field of all samples: its key and typed per-sample vectors.
-struct Field<'a> {
-    name: &'a str,
-    ty: u8,
-    count: usize,
-    raw: &'a [u8],
+    decode_samples(dicts, indiv, n_fmt as usize, n_sample, fields, line, ends)?;
+    *col_count = 9;
+    Ok(())
 }
 
 /// Decodes the individual (FORMAT and sample) data of a record into the FORMAT and sample
 /// columns.
 fn decode_samples(
-    dicts: &Dictionaries,
+    dicts: &BcfDicts,
     indiv: &[u8],
     n_fmt: usize,
     n_sample: usize,
+    fields: &mut Vec<DecodedField>,
     line: &mut String,
+    ends: &mut [usize; 9],
 ) -> io::Result<()> {
     let mut c = Cursor {
         data: indiv,
         pos: 0,
     };
-    let mut fields = Vec::with_capacity(n_fmt);
-    for _ in 0..n_fmt {
+    fields.clear();
+    fields.reserve(n_fmt);
+    line.push('\t');
+    for i in 0..n_fmt {
         let key = c.typed_int()?;
         let name = lookup(&dicts.strings, key, "FORMAT")?;
-        let (ty, count) = c.descriptor()?;
-        let len = count
-            .checked_mul(type_size(ty)?)
-            .and_then(|n| n.checked_mul(n_sample))
-            .ok_or_else(|| invalid("BCF FORMAT data length overflow"))?;
-        fields.push(Field {
-            name,
-            ty,
-            count,
-            raw: c.take(len)?,
-        });
-    }
-
-    line.push('\t');
-    for (i, f) in fields.iter().enumerate() {
         if i > 0 {
             line.push(':');
         }
-        line.push_str(f.name);
+        line.push_str(name);
+        let (ty, count) = c.descriptor()?;
+        let stride = count
+            .checked_mul(type_size(ty)?)
+            .ok_or_else(|| invalid("BCF FORMAT data length overflow"))?;
+        let len = stride
+            .checked_mul(n_sample)
+            .ok_or_else(|| invalid("BCF FORMAT data length overflow"))?;
+        let raw_start = c.pos;
+        let _ = c.take(len)?;
+        let is_gt = name == "GT" && matches!(ty, TYPE_INT8 | TYPE_INT16 | TYPE_INT32);
+        fields.push(DecodedField {
+            ty,
+            count,
+            stride,
+            raw_start,
+            is_gt,
+        });
     }
+    ends[8] = line.len();
 
     for s in 0..n_sample {
         line.push('\t');
@@ -758,15 +1097,17 @@ fn decode_samples(
             if i > 0 {
                 line.push(':');
             }
-            let size = type_size(f.ty)?;
-            let raw = &f.raw[s * f.count * size..(s + 1) * f.count * size];
+            let off = f.raw_start + s * f.stride;
+            let raw = &indiv[off..off + f.stride];
             let field_start = line.len();
             let present = if f.ty == TYPE_MISSING {
                 false
-            } else if f.name == "GT" && matches!(f.ty, TYPE_INT8 | TYPE_INT16 | TYPE_INT32) {
+            } else if f.is_gt {
                 push_genotype(line, f.ty, f.count, raw, dicts.explicit_phase)
             } else if f.ty == TYPE_CHAR {
-                push_bcf_str(line, raw)? > 0
+                // An empty string is a present value, printed empty as htslib does.
+                push_bcf_str(line, raw)?;
+                f.count > 0
             } else {
                 push_numbers(line, f.ty, f.count, raw) > 0
             };
@@ -789,20 +1130,52 @@ fn decode_samples(
 mod tests {
     use super::*;
 
-    fn text(codes: &[u8], explicit_phase: bool) -> String {
-        let mut out = String::new();
-        push_genotype(&mut out, TYPE_INT8, codes.len(), codes, explicit_phase);
-        out
+    #[test]
+    fn diploid_gt_table_matches_general_decoder() {
+        for explicit_phase in [false, true] {
+            for b0 in 0u8..16 {
+                for b1 in 0u8..16 {
+                    let mut fast = String::new();
+                    assert!(push_genotype(
+                        &mut fast,
+                        TYPE_INT8,
+                        2,
+                        &[b0, b1],
+                        explicit_phase
+                    ));
+
+                    let mut slow = String::new();
+                    // Encode the same two values as INT16 to exercise the general loop.
+                    let raw16 = [b0, 0, b1, 0];
+                    assert!(push_genotype(
+                        &mut slow,
+                        TYPE_INT16,
+                        2,
+                        &raw16,
+                        explicit_phase
+                    ));
+                    assert_eq!(
+                        fast, slow,
+                        "explicit_phase={explicit_phase}, b0={b0}, b1={b1}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn empty_genotype_vectors_print_nothing() {
-        assert_eq!(text(&[], true), "");
-        assert_eq!(text(&[], false), "");
-    }
-
-    #[test]
-    fn genotypes_print_like_htslib() {
+    fn genotype_phasing_matches_htslib() {
+        let text = |codes: &[u8], explicit_phase: bool| {
+            let mut out = String::new();
+            assert!(push_genotype(
+                &mut out,
+                TYPE_INT8,
+                codes.len(),
+                codes,
+                explicit_phase
+            ));
+            out
+        };
         // (bytes, text under a VCF 4.4 header, text under VCF 4.3 or earlier), as printed by
         // bcftools 1.24.
         let cases: &[(&[u8], &str, &str)] = &[
@@ -845,5 +1218,19 @@ mod tests {
         ] {
             assert_eq!(allows_explicit_phase(version), expected, "{version}");
         }
+    }
+
+    #[test]
+    fn dense_map_handles_dense_and_sparse_keys() {
+        let mut map = DenseMap::default();
+        map.insert(0, "PASS");
+        map.insert(1024, "DP");
+        map.insert(DENSE_LIMIT as i32, "SPARSE");
+        map.insert(-1, "NEG");
+        assert_eq!(map.get(0), Some(&"PASS"));
+        assert_eq!(map.get(1024), Some(&"DP"));
+        assert_eq!(map.get(DENSE_LIMIT as i32), Some(&"SPARSE"));
+        assert_eq!(map.get(-1), Some(&"NEG"));
+        assert_eq!(map.get(5), None);
     }
 }

@@ -7,8 +7,12 @@ use crate::header::Header;
 use crate::record::Record;
 
 mod builder;
+#[cfg(feature = "rayon")]
+mod parallel;
 
 pub use builder::ReaderBuilder;
+#[cfg(feature = "rayon")]
+pub use parallel::{ParallelReader, RecordBatch};
 
 /// Reads a VCF header and then data lines from a [`BufRead`] stream.
 ///

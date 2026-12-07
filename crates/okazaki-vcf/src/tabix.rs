@@ -46,6 +46,7 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -57,7 +58,10 @@ use okazaki_csi::merge_chunks;
 pub use okazaki_csi::{BinningIndex, Chunk};
 
 use crate::header::Header;
-use crate::indexing::{FORMAT_SAM, FORMAT_VCF, ReferenceBuilder, ZERO_BASED, vcf_end, walk_lines};
+use crate::indexing::{
+    FORMAT_SAM, FORMAT_VCF, ReferenceBuilder, ZERO_BASED, column, interval_overlaps, line_interval,
+    merge_intervals, vcf_end, walk_lines,
+};
 use crate::reader::Reader as VcfReader;
 use crate::record::Record;
 
@@ -65,13 +69,13 @@ use crate::record::Record;
 const METADATA_BIN: u32 = 37_450;
 
 /// Positions are limited to the range of the six-level binning scheme.
-const MAX_POSITION: u64 = 1 << 29;
+pub(crate) const MAX_POSITION: u64 = 1 << 29;
 
 /// Width of one linear index window (`2^14` bases).
-const LINEAR_SHIFT: u8 = 14;
+pub(crate) const LINEAR_SHIFT: u8 = 14;
 
 /// Number of bin levels below the root.
-const DEPTH: u8 = 5;
+pub(crate) const DEPTH: u8 = 5;
 
 /// Upper bound on elements reserved up front from a count read from the index.
 const MAX_PREALLOC_ITEMS: usize = 4096;
@@ -328,6 +332,15 @@ impl Index {
             refs[rec.tid].push(rec.beg, rec.end, rec.start, rec.stop, LINEAR_SHIFT, DEPTH);
             Ok(())
         })?;
+        Ok(Self::from_builders(config, names, refs))
+    }
+
+    /// Finalizes a tabix [`Index`] from accumulated per-reference builders.
+    pub(crate) fn from_builders(
+        config: &Config,
+        names: Vec<String>,
+        refs: Vec<ReferenceBuilder>,
+    ) -> Self {
         let references = refs
             .into_iter()
             .map(|r| {
@@ -347,7 +360,7 @@ impl Index {
                 ReferenceIndex { bins, intervals }
             })
             .collect();
-        Ok(Self {
+        Self {
             format: config.format,
             col_seq: config.col_seq,
             col_beg: config.col_beg,
@@ -357,7 +370,7 @@ impl Index {
             names,
             references,
             unplaced_unmapped_count: Some(0),
-        })
+        }
     }
 
     /// Builds an index of the BGZF-compressed file at `path` (see [`Index::build`]).
@@ -687,6 +700,45 @@ impl<R: Read + Seek> IndexedReader<R> {
             done: false,
         })
     }
+
+    /// Returns the VCF records overlapping any region in `regions`, in file order and without
+    /// duplicates.
+    ///
+    /// Candidate BGZF chunks from all regions are merged into a single monotonically ordered
+    /// disjoint chunk list, so each record is read at most once even when a long variant spans
+    /// multiple queried regions or regions overlap. Sequences absent from the tabix index yield
+    /// no records.
+    ///
+    /// # Errors
+    ///
+    /// The query setup itself does not fail; the iterator yields an error if seeking or reading
+    /// fails, or a record is malformed.
+    pub fn query_regions(&mut self, regions: &[Region]) -> io::Result<MultiQuery<'_, R>> {
+        let mut ref_ids: HashMap<String, usize> = HashMap::new();
+        let mut raw_intervals = Vec::with_capacity(regions.len());
+        let mut raw_chunks = Vec::new();
+        for region in regions {
+            let Some(id) = self.index.reference_id(region.name()) else {
+                continue;
+            };
+            ref_ids.entry(region.name().to_owned()).or_insert(id);
+            let (start, end) = region.to_zero_based();
+            raw_intervals.push((id, start, end));
+            raw_chunks.extend(self.index.query_chunks(id, start, end));
+        }
+        let intervals = merge_intervals(raw_intervals);
+        let chunks = merge_chunks(raw_chunks);
+        Ok(MultiQuery {
+            reader: &mut self.reader,
+            ref_ids,
+            meta: self.index.meta,
+            intervals,
+            chunks,
+            next_chunk: 0,
+            chunk_end: None,
+            done: false,
+        })
+    }
 }
 
 /// Iterator over the records overlapping a region, returned by [`IndexedReader::query`].
@@ -704,6 +756,29 @@ pub struct Query<'a, R> {
     /// End of the chunk being read, or `None` before the next chunk is entered.
     chunk_end: Option<VirtualPosition>,
     done: bool,
+}
+
+impl<'a, R> Query<'a, R> {
+    pub(crate) fn new(
+        reader: &'a mut VcfReader<okazaki_bgzf::Reader<R>>,
+        chromosome: String,
+        meta: u8,
+        start: u64,
+        end: u64,
+        chunks: Vec<Chunk>,
+    ) -> Self {
+        Self {
+            reader,
+            chromosome,
+            meta,
+            start,
+            end,
+            chunks,
+            next_chunk: 0,
+            chunk_end: None,
+            done: false,
+        }
+    }
 }
 
 impl<R: Read + Seek> Query<'_, R> {
@@ -787,6 +862,525 @@ impl<R: Read + Seek> Iterator for Query<'_, R> {
                 self.done = true;
                 None
             },
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            },
+        }
+    }
+}
+
+/// Computes the 0-based half-open interval covered by a VCF [`Record`].
+pub(crate) fn vcf_record_interval(record: &Record) -> io::Result<(u64, u64)> {
+    Query::<io::Empty>::interval(record)
+}
+
+/// Iterator over the union of VCF records overlapping multiple regions, returned by
+/// [`IndexedReader::query_regions`].
+#[derive(Debug)]
+pub struct MultiQuery<'a, R> {
+    reader: &'a mut VcfReader<okazaki_bgzf::Reader<R>>,
+    ref_ids: HashMap<String, usize>,
+    meta: u8,
+    intervals: Vec<(usize, u64, u64)>,
+    chunks: Vec<Chunk>,
+    next_chunk: usize,
+    chunk_end: Option<VirtualPosition>,
+    done: bool,
+}
+
+impl<'a, R> MultiQuery<'a, R> {
+    pub(crate) fn new(
+        reader: &'a mut VcfReader<okazaki_bgzf::Reader<R>>,
+        ref_ids: HashMap<String, usize>,
+        meta: u8,
+        intervals: Vec<(usize, u64, u64)>,
+        chunks: Vec<Chunk>,
+    ) -> Self {
+        Self {
+            reader,
+            ref_ids,
+            meta,
+            intervals,
+            chunks,
+            next_chunk: 0,
+            chunk_end: None,
+            done: false,
+        }
+    }
+}
+
+impl<R: Read + Seek> MultiQuery<'_, R> {
+    fn next_line(&mut self, record: &mut Record) -> io::Result<bool> {
+        loop {
+            let end = match self.chunk_end {
+                Some(end) => end,
+                None => {
+                    let Some(chunk) = self.chunks.get(self.next_chunk).copied() else {
+                        return Ok(false);
+                    };
+                    self.next_chunk += 1;
+                    if chunk.start >= chunk.end {
+                        continue;
+                    }
+                    self.reader
+                        .get_mut()
+                        .seek_to_virtual_position(chunk.start)?;
+                    self.chunk_end = Some(chunk.end);
+                    chunk.end
+                },
+            };
+            if self.reader.get_ref().virtual_position() >= end {
+                self.chunk_end = None;
+                continue;
+            }
+            let buf = record.buf_mut();
+            if self.reader.get_mut().read_line(buf)? == 0 {
+                self.chunk_end = None;
+                continue;
+            }
+            let len = buf.trim_end_matches(['\n', '\r']).len();
+            buf.truncate(len);
+            if buf.is_empty() || (self.meta != 0 && buf.as_bytes()[0] == self.meta) {
+                continue;
+            }
+            record.index()?;
+            return Ok(true);
+        }
+    }
+
+    fn advance(&mut self) -> io::Result<Option<Record>> {
+        if self.intervals.is_empty() {
+            return Ok(None);
+        }
+        let mut record = Record::default();
+        while self.next_line(&mut record)? {
+            let Some(&ref_id) = self.ref_ids.get(record.chromosome()) else {
+                continue;
+            };
+            let (beg, end) = vcf_record_interval(&record)?;
+            if interval_overlaps(&self.intervals, ref_id, beg, end) {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl<R: Read + Seek> Iterator for MultiQuery<'_, R> {
+    type Item = io::Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        match self.advance() {
+            Ok(Some(record)) => Some(Ok(record)),
+            Ok(None) => {
+                self.done = true;
+                None
+            },
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            },
+        }
+    }
+}
+
+/// Reads lines overlapping genomic regions from any tabix-indexed BGZF file (BED, GFF3, GTF,
+/// VCF, or generic tab-delimited text).
+///
+/// Coordinate conventions (`0`-based half-open when `format & 0x10000 != 0`, `1`-based inclusive
+/// otherwise, and point intervals when `col_end == 0`), column indices, header prefix (`meta`),
+/// and leading skip count (`skip`) are taken from the `.tbi` [`Index`].
+#[derive(Debug)]
+pub struct GenericIndexedReader<R> {
+    reader: okazaki_bgzf::Reader<R>,
+    index: Index,
+}
+
+impl GenericIndexedReader<BufReader<File>> {
+    /// Opens a BGZF-compressed tab-delimited file and its tabix index at `<path>.tbi`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors listed for [`GenericIndexedReader::from_paths`].
+    pub fn from_path(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        let mut tbi = PathBuf::from(path).into_os_string();
+        tbi.push(".tbi");
+        Self::from_paths(path, tbi)
+    }
+
+    /// Opens a BGZF-compressed tab-delimited file and the tabix index at `tbi_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either file cannot be opened, and the errors listed for
+    /// [`Index::read`] and [`GenericIndexedReader::new`].
+    pub fn from_paths(path: impl AsRef<Path>, tbi_path: impl AsRef<Path>) -> io::Result<Self> {
+        let index = Index::read_from_path(tbi_path)?;
+        let file = BufReader::new(File::open(path)?);
+        Self::new(file, index)
+    }
+}
+
+impl<R> GenericIndexedReader<R> {
+    /// Creates a generic tabix-indexed reader over BGZF input `inner` and its tabix [`Index`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::Unsupported`] if the index is for SAM format, and
+    /// [`io::ErrorKind::InvalidData`] if `col_seq` or `col_beg` is not positive.
+    pub fn new(inner: R, index: Index) -> io::Result<Self> {
+        if index.format & 0xffff == FORMAT_SAM {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "generic tabix queries on SAM files are not supported",
+            ));
+        }
+        if index.col_seq <= 0 || index.col_beg <= 0 {
+            return Err(invalid(format!(
+                "invalid tabix column configuration: col_seq={}, col_beg={}",
+                index.col_seq, index.col_beg
+            )));
+        }
+        Ok(Self {
+            reader: okazaki_bgzf::Reader::new(inner),
+            index,
+        })
+    }
+
+    /// Returns the tabix [`Index`].
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+
+    /// Returns a shared reference to the underlying BGZF reader.
+    pub fn get_ref(&self) -> &okazaki_bgzf::Reader<R> {
+        &self.reader
+    }
+
+    /// Returns a mutable reference to the underlying BGZF reader.
+    pub fn get_mut(&mut self) -> &mut okazaki_bgzf::Reader<R> {
+        &mut self.reader
+    }
+
+    /// Consumes the reader and returns the underlying BGZF reader.
+    pub fn into_inner(self) -> okazaki_bgzf::Reader<R> {
+        self.reader
+    }
+}
+
+impl<R: Read + Seek> GenericIndexedReader<R> {
+    /// Seeks to the start of the BGZF stream and returns all leading header lines (the first
+    /// `index.skip` lines plus any subsequent leading lines starting with `index.meta`), stripped
+    /// of trailing line terminators.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from seeking or reading the BGZF stream.
+    pub fn header_lines(&mut self) -> io::Result<Vec<String>> {
+        self.reader.seek_to_virtual_position(VirtualPosition::MIN)?;
+        let skip = usize::try_from(self.index.skip.max(0)).unwrap_or(0);
+        let meta = self.index.meta;
+        let mut headers = Vec::new();
+        let mut line = String::new();
+        let mut line_no = 0usize;
+        loop {
+            line.clear();
+            if self.reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            line_no += 1;
+            let trimmed = line.trim_end_matches(['\n', '\r']).len();
+            line.truncate(trimmed);
+            if line_no <= skip {
+                headers.push(line.clone());
+                continue;
+            }
+            if meta != 0 && line.as_bytes().first() == Some(&meta) {
+                headers.push(line.clone());
+                continue;
+            }
+            break;
+        }
+        Ok(headers)
+    }
+
+    /// Returns an iterator over data lines overlapping `region`, in file order.
+    ///
+    /// Sequences missing from the tabix index yield no lines. Use
+    /// [`GenericQuery::read_line`] to reuse a single [`String`] buffer across lines.
+    ///
+    /// # Errors
+    ///
+    /// Query setup does not fail; the iterator yields errors if seeking, reading, or parsing a
+    /// line's coordinates fails.
+    pub fn query(&mut self, region: &Region) -> io::Result<GenericQuery<'_, R>> {
+        let (start, end) = region.to_zero_based();
+        let chunks = match self.index.reference_id(region.name()) {
+            Some(id) => self.index.query_chunks(id, start, end),
+            None => Vec::new(),
+        };
+        Ok(GenericQuery {
+            reader: &mut self.reader,
+            config: self.index.config(),
+            sequence: region.name().to_owned(),
+            start,
+            end,
+            chunks,
+            next_chunk: 0,
+            chunk_end: None,
+            done: false,
+        })
+    }
+
+    /// Returns an iterator over data lines overlapping any region in `regions`, in file order and
+    /// without duplicates.
+    ///
+    /// Overlapping, adjacent, duplicate, or out-of-order regions are merged into monotonically
+    /// ordered BGZF chunks, ensuring each line is yielded at most once even when a feature spans
+    /// multiple queried regions.
+    ///
+    /// # Errors
+    ///
+    /// Query setup does not fail; the iterator yields errors if seeking, reading, or parsing a
+    /// line's coordinates fails.
+    pub fn query_regions(&mut self, regions: &[Region]) -> io::Result<GenericMultiQuery<'_, R>> {
+        let mut ref_ids: HashMap<String, usize> = HashMap::new();
+        let mut raw_intervals = Vec::with_capacity(regions.len());
+        let mut raw_chunks = Vec::new();
+        for region in regions {
+            let Some(id) = self.index.reference_id(region.name()) else {
+                continue;
+            };
+            ref_ids.entry(region.name().to_owned()).or_insert(id);
+            let (start, end) = region.to_zero_based();
+            raw_intervals.push((id, start, end));
+            raw_chunks.extend(self.index.query_chunks(id, start, end));
+        }
+        let intervals = merge_intervals(raw_intervals);
+        let chunks = merge_chunks(raw_chunks);
+        Ok(GenericMultiQuery {
+            reader: &mut self.reader,
+            config: self.index.config(),
+            ref_ids,
+            intervals,
+            chunks,
+            next_chunk: 0,
+            chunk_end: None,
+            done: false,
+        })
+    }
+}
+
+/// Iterator over raw data lines overlapping a single region, returned by
+/// [`GenericIndexedReader::query`].
+#[derive(Debug)]
+pub struct GenericQuery<'a, R> {
+    reader: &'a mut okazaki_bgzf::Reader<R>,
+    config: Config,
+    sequence: String,
+    start: u64,
+    end: u64,
+    chunks: Vec<Chunk>,
+    next_chunk: usize,
+    chunk_end: Option<VirtualPosition>,
+    done: bool,
+}
+
+impl<R: Read + Seek> GenericQuery<'_, R> {
+    fn next_data_line(&mut self, buf: &mut String) -> io::Result<bool> {
+        loop {
+            let end = match self.chunk_end {
+                Some(end) => end,
+                None => {
+                    let Some(chunk) = self.chunks.get(self.next_chunk).copied() else {
+                        return Ok(false);
+                    };
+                    self.next_chunk += 1;
+                    if chunk.start >= chunk.end {
+                        continue;
+                    }
+                    self.reader.seek_to_virtual_position(chunk.start)?;
+                    self.chunk_end = Some(chunk.end);
+                    chunk.end
+                },
+            };
+            if self.reader.virtual_position() >= end {
+                self.chunk_end = None;
+                continue;
+            }
+            buf.clear();
+            if self.reader.read_line(buf)? == 0 {
+                self.chunk_end = None;
+                continue;
+            }
+            let len = buf.trim_end_matches(['\n', '\r']).len();
+            buf.truncate(len);
+            if buf.is_empty() || (self.config.meta != 0 && buf.as_bytes()[0] == self.config.meta) {
+                continue;
+            }
+            return Ok(true);
+        }
+    }
+
+    /// Reads the next matching data line into `buf` (stripped of line breaks), returning
+    /// `Ok(true)` if a matching line was read or `Ok(false)` when the query is exhausted.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error from seeking or reading, or [`io::ErrorKind::InvalidData`] if a line
+    /// lacks the configured sequence or coordinate columns.
+    pub fn read_line(&mut self, buf: &mut String) -> io::Result<bool> {
+        if self.done {
+            return Ok(false);
+        }
+        while self.next_data_line(buf)? {
+            let bytes = buf.as_bytes();
+            let seq = column(bytes, self.config.col_seq).ok_or_else(|| {
+                invalid(format!(
+                    "missing tabix sequence column {}",
+                    self.config.col_seq
+                ))
+            })?;
+            if seq != self.sequence.as_bytes() {
+                continue;
+            }
+            let (beg, end) = line_interval(bytes, &self.config).map_err(invalid)?;
+            if beg >= self.end {
+                self.done = true;
+                buf.clear();
+                return Ok(false);
+            }
+            if end > self.start {
+                return Ok(true);
+            }
+        }
+        self.done = true;
+        buf.clear();
+        Ok(false)
+    }
+}
+
+impl<R: Read + Seek> Iterator for GenericQuery<'_, R> {
+    type Item = io::Result<String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let mut line = String::new();
+        match self.read_line(&mut line) {
+            Ok(true) => Some(Ok(line)),
+            Ok(false) => None,
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            },
+        }
+    }
+}
+
+/// Iterator over raw data lines overlapping the union of multiple regions, returned by
+/// [`GenericIndexedReader::query_regions`].
+#[derive(Debug)]
+pub struct GenericMultiQuery<'a, R> {
+    reader: &'a mut okazaki_bgzf::Reader<R>,
+    config: Config,
+    ref_ids: HashMap<String, usize>,
+    intervals: Vec<(usize, u64, u64)>,
+    chunks: Vec<Chunk>,
+    next_chunk: usize,
+    chunk_end: Option<VirtualPosition>,
+    done: bool,
+}
+
+impl<R: Read + Seek> GenericMultiQuery<'_, R> {
+    fn next_data_line(&mut self, buf: &mut String) -> io::Result<bool> {
+        loop {
+            let end = match self.chunk_end {
+                Some(end) => end,
+                None => {
+                    let Some(chunk) = self.chunks.get(self.next_chunk).copied() else {
+                        return Ok(false);
+                    };
+                    self.next_chunk += 1;
+                    if chunk.start >= chunk.end {
+                        continue;
+                    }
+                    self.reader.seek_to_virtual_position(chunk.start)?;
+                    self.chunk_end = Some(chunk.end);
+                    chunk.end
+                },
+            };
+            if self.reader.virtual_position() >= end {
+                self.chunk_end = None;
+                continue;
+            }
+            buf.clear();
+            if self.reader.read_line(buf)? == 0 {
+                self.chunk_end = None;
+                continue;
+            }
+            let len = buf.trim_end_matches(['\n', '\r']).len();
+            buf.truncate(len);
+            if buf.is_empty() || (self.config.meta != 0 && buf.as_bytes()[0] == self.config.meta) {
+                continue;
+            }
+            return Ok(true);
+        }
+    }
+
+    /// Reads the next matching data line into `buf` (stripped of line breaks), returning
+    /// `Ok(true)` if a matching line was read or `Ok(false)` when exhausted.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error from seeking or reading, or [`io::ErrorKind::InvalidData`] if a line
+    /// lacks the configured sequence or coordinate columns.
+    pub fn read_line(&mut self, buf: &mut String) -> io::Result<bool> {
+        if self.done || self.intervals.is_empty() {
+            self.done = true;
+            return Ok(false);
+        }
+        while self.next_data_line(buf)? {
+            let bytes = buf.as_bytes();
+            let seq_bytes = column(bytes, self.config.col_seq).ok_or_else(|| {
+                invalid(format!(
+                    "missing tabix sequence column {}",
+                    self.config.col_seq
+                ))
+            })?;
+            let seq = std::str::from_utf8(seq_bytes)
+                .map_err(|_| invalid("sequence name is not UTF-8"))?;
+            let Some(&ref_id) = self.ref_ids.get(seq) else {
+                continue;
+            };
+            let (beg, end) = line_interval(bytes, &self.config).map_err(invalid)?;
+            if interval_overlaps(&self.intervals, ref_id, beg, end) {
+                return Ok(true);
+            }
+        }
+        self.done = true;
+        buf.clear();
+        Ok(false)
+    }
+}
+
+impl<R: Read + Seek> Iterator for GenericMultiQuery<'_, R> {
+    type Item = io::Result<String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let mut line = String::new();
+        match self.read_line(&mut line) {
+            Ok(true) => Some(Ok(line)),
+            Ok(false) => None,
             Err(e) => {
                 self.done = true;
                 Some(Err(e))

@@ -64,7 +64,25 @@ impl Genotype {
     /// Returns [`io::ErrorKind::InvalidData`] if `text` is empty, an allele is neither `.`
     /// nor a decimal index, or two separators are adjacent.
     pub fn parse(text: &str) -> io::Result<Self> {
-        let (explicit, body) = match text.as_bytes().first() {
+        let bytes = text.as_bytes();
+        if bytes.len() == 3 && matches!(bytes[1], b'/' | b'|') {
+            let parse_allele = |b: u8| match b {
+                b'.' => Some(None),
+                b'0'..=b'9' => Some(Some(usize::from(b - b'0'))),
+                _ => None,
+            };
+            if let (Some(a0), Some(a1)) = (parse_allele(bytes[0]), parse_allele(bytes[2])) {
+                let phasing = if bytes[1] == b'|' {
+                    Phasing::Phased
+                } else {
+                    Phasing::Unphased
+                };
+                return Ok(Self {
+                    alleles: vec![Allele { index: a0, phasing }, Allele { index: a1, phasing }],
+                });
+            }
+        }
+        let (explicit, body) = match bytes.first() {
             Some(b'|') => (Some(Phasing::Phased), &text[1..]),
             Some(b'/') => (Some(Phasing::Unphased), &text[1..]),
             _ => (None, text),
@@ -128,7 +146,8 @@ impl FromStr for Genotype {
 }
 
 /// Writes the `GT` text. The first allele's phasing is written as a prefix only when it
-/// differs from the phasing the other alleles imply.
+/// differs from the phasing the other alleles imply, so `/0/1` is written `0/1` and a haploid
+/// `|.` is written `.`.
 impl fmt::Display for Genotype {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let sep = |p: Phasing| if p == Phasing::Phased { '|' } else { '/' };
@@ -201,5 +220,10 @@ mod tests {
         }
         // An explicit prefix that matches the implied phasing is not repeated.
         assert_eq!(Genotype::parse("/0/1").unwrap().to_string(), "0/1");
+        assert_eq!(
+            Genotype::parse("|.").unwrap(),
+            Genotype::parse(".").unwrap()
+        );
+        assert_eq!(Genotype::parse("|.").unwrap().to_string(), ".");
     }
 }

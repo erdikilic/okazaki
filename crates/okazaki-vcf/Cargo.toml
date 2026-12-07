@@ -13,15 +13,19 @@ keywords = ["bioinformatics", "vcf", "bcf", "tabix", "variants"]
 categories = ["science::bioinformatics", "parser-implementations"]
 
 [features]
+default = ["rayon"]
+rayon = ["dep:rayon", "dep:crossbeam-channel", "okazaki-bgzf/rayon"]
 async = ["dep:async-compression", "dep:tokio", "okazaki-bgzf/async"]
 
 [dependencies]
 async-compression = { workspace = true, optional = true, features = ["gzip"] }
+crossbeam-channel = { workspace = true, optional = true }
 flate2.workspace = true
 memchr.workspace = true
 okazaki-bgzf.workspace = true
 okazaki-core.workspace = true
 okazaki-csi.workspace = true
+rayon = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["fs", "io-util"] }
 
 [dev-dependencies]

@@ -139,7 +139,6 @@ fn rejects_records_the_header_cannot_encode() {
         ("c0\t1\t.\tA\t.\t.\tq10\t.", io::ErrorKind::InvalidInput),
         ("c0\t1\t.\tA\t.\t.\tDP\t.", io::ErrorKind::InvalidInput),
         ("c0\t1\t.\tA\t.\t.\t.\tXX=1", io::ErrorKind::InvalidInput),
-        ("c0\t1\t.\tA\t.\t.\t.\tDP", io::ErrorKind::InvalidData),
         ("c0\t1\t.\tA\t.\t.\t.\tDP=x", io::ErrorKind::InvalidData),
         (
             "c0\t1\t.\tA\t.\t.\t.\tDP=-2147483641",
@@ -169,6 +168,10 @@ fn rejects_records_the_header_cannot_encode() {
     }
     writer
         .write_record(&record("c0\t1\t.\tA\t.\t.\t.\tDP=3;FL\tGT\t0"))
+        .unwrap();
+    // A key without a value is stored with no values, as htslib stores it.
+    writer
+        .write_record(&record("c0\t1\t.\tA\t.\t.\t.\tDP;FL\tGT\t0"))
         .unwrap();
 }
 
@@ -354,4 +357,48 @@ fn header_and_flag_handling_match_htslib() {
     let rec = &raw[9 + header_len..];
     // l_shared, l_indiv, CHROM, POS, then rlen.
     assert_eq!(i32::from_le_bytes(rec[16..20].try_into().unwrap()), 11);
+}
+
+/// INFO keys written without a value and empty FORMAT strings, read and written as bcftools 1.24
+/// handles them. `data/empty_values.bcf` is `bcftools view -Ob` of `VCF`.
+#[test]
+fn info_keys_without_values_and_empty_strings_match_bcftools() {
+    const VCF: &str = concat!(
+        "##fileformat=VCFv4.3\n",
+        "##contig=<ID=chr1,length=1000>\n",
+        "##INFO=<ID=S,Number=1,Type=String,Description=\"x\">\n",
+        "##INFO=<ID=N,Number=1,Type=Integer,Description=\"x\">\n",
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"x\">\n",
+        "##FORMAT=<ID=FS,Number=1,Type=String,Description=\"x\">\n",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\n",
+        "chr1\t10\t.\tA\tG\t.\t.\tS;N\tGT:FS\t0/1:\t./.:ab\n",
+        "chr1\t11\t.\tA\tG\t.\t.\tS=\tGT\t0/1\t1/1\n",
+    );
+    // `bcftools view -H empty_values.bcf`.
+    let expected = [
+        "chr1\t10\t.\tA\tG\t.\t.\tS;N\tGT:FS\t0/1:\t./.:ab",
+        "chr1\t11\t.\tA\tG\t.\t.\tS\tGT\t0/1\t1/1",
+    ];
+    let lines = |records: Vec<Record>| -> Vec<String> {
+        records.iter().map(|r| r.as_str().to_owned()).collect()
+    };
+    let (_, theirs) = bcf_records(include_bytes!("data/empty_values.bcf"));
+    assert_eq!(lines(theirs), expected);
+
+    let (header, records) = okazaki_records(VCF.as_bytes());
+    let mut writer = bcf::Writer::from_uncompressed(Vec::new());
+    writer.write_header(&header).unwrap();
+    for record in &records {
+        writer.write_record(record).unwrap();
+    }
+    let raw = writer.into_inner();
+    // The INFO keys are stored with no values: `11 01 00 11 02 00`, as bcftools stores them.
+    assert!(
+        raw.windows(6)
+            .any(|w| w == [0x11, 0x01, 0x00, 0x11, 0x02, 0x00])
+    );
+    let mut reader = bcf::Reader::from_decompressed(raw.as_slice());
+    reader.read_header().unwrap();
+    let ours: Vec<Record> = reader.records().collect::<io::Result<_>>().unwrap();
+    assert_eq!(lines(ours), expected);
 }

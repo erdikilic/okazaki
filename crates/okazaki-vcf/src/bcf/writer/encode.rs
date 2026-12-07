@@ -5,11 +5,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 
 use super::typed::{
-    Element, GT_MISSING, int_type, parse_floats, parse_genotype, parse_ints, put_descriptor,
-    put_element, put_typed_int, put_typed_ints, put_typed_str,
+    Element, GT_MISSING, INT8_END_OF_VECTOR, INT8_MISSING, INT16_END_OF_VECTOR, INT16_MISSING,
+    INT32_END_OF_VECTOR, INT32_MISSING, int_type, parse_floats, parse_genotype, parse_ints,
+    put_descriptor, put_element, put_typed_int, put_typed_ints, put_typed_str,
 };
 use super::{invalid_data, invalid_input};
-use crate::bcf::{FLOAT_MISSING, TYPE_CHAR, TYPE_FLOAT, TYPE_MISSING};
+use crate::bcf::{
+    FLOAT_END_OF_VECTOR, FLOAT_MISSING, TYPE_CHAR, TYPE_FLOAT, TYPE_INT8, TYPE_INT16, TYPE_INT32,
+    TYPE_MISSING,
+};
 use crate::header::{Header, Type};
 use crate::indexing::{is_reference_block, svlen_on_ref};
 use crate::record::Record;
@@ -82,8 +86,12 @@ pub(super) struct Scratch {
     /// Per-sample `(start, len)` ranges into `ints`, `floats` or `gts`; `None` for a sample that
     /// omits the field.
     spans: Vec<Option<(usize, usize)>>,
-    /// Sample columns of the record being encoded, split at `:`.
-    fields: Vec<Vec<(usize, usize)>>,
+    /// Per sample, the byte range of the sample text not yet split into fields, or `None` once
+    /// every field of the sample has been taken.
+    sample_rest: Vec<Option<(usize, usize)>>,
+    /// Per sample, the `(start, end)` byte range of the current FORMAT field, or `None` for a
+    /// sample that omits it.
+    field_row: Vec<Option<(usize, usize)>>,
 }
 
 impl Dictionaries {
@@ -223,8 +231,8 @@ pub(super) fn encode_shared(
     out.extend_from_slice(&(u32::from(n_allele) << 16 | u32::from(n_info)).to_le_bytes());
     out.extend_from_slice(&(u32::from(n_fmt) << 24 | dicts.n_samples as u32).to_le_bytes());
 
-    let ids: Vec<&str> = record.ids().collect();
-    put_typed_str(out, ids.join(";").as_bytes())?;
+    let id = record.id_str();
+    put_typed_str(out, if id == "." { b"" } else { id.as_bytes() })?;
     put_typed_str(out, record.reference_bases().as_bytes())?;
     for alt in record.alternate_bases() {
         put_typed_str(out, alt.as_bytes())?;
@@ -249,27 +257,26 @@ pub(super) fn encode_shared(
             .get(key)
             .ok_or_else(|| invalid_input(format!("INFO {key} is not defined in the VCF header")))?;
         put_typed_int(out, def.idx);
-        encode_info_value(key, def.ty, text, out, scratch)?;
+        encode_info_value(def.ty, text, out, scratch)?;
     }
     Ok(())
 }
 
 /// Encodes the typed value of one INFO field.
 fn encode_info_value(
-    key: &str,
     ty: Type,
     text: Option<&str>,
     out: &mut Vec<u8>,
     scratch: &mut Scratch,
 ) -> io::Result<()> {
+    // A key without `=value` is stored with no values whatever its type, as htslib stores it.
+    let Some(text) = text else {
+        return put_descriptor(out, TYPE_MISSING, 0);
+    };
     if ty == Type::Flag {
         // htslib keeps a value given to a flag (`DB=1`) as a character vector.
-        return match text {
-            Some(v) => put_typed_str(out, v.as_bytes()),
-            None => put_descriptor(out, TYPE_MISSING, 0),
-        };
+        return put_typed_str(out, text.as_bytes());
     }
-    let text = text.ok_or_else(|| invalid_data(format!("INFO {key} has no value")))?;
     match ty {
         Type::Integer => {
             scratch.ints.clear();
@@ -315,36 +322,49 @@ pub(super) fn encode_indiv(
         return Ok(());
     }
 
-    // Field boundaries of every sample, as byte ranges into the sample text.
-    let texts: Vec<&str> = samples.iter().map(|s| s.as_str()).collect();
-    scratch.fields.resize_with(texts.len(), Vec::new);
-    for (fields, text) in scratch.fields.iter_mut().zip(&texts) {
-        fields.clear();
-        let mut start = 0;
-        for part in text.split(':') {
-            fields.push((start, part.len()));
-            start += part.len() + 1;
-        }
+    // Byte ranges into `rest`, split one FORMAT field at a time, so the scratch memory grows with
+    // the number of samples and not with the number of FORMAT keys times samples.
+    let rest = samples.rest();
+    let rest_bytes = rest.as_bytes();
+    let n_samples = dicts.n_samples;
+    scratch.sample_rest.clear();
+    let mut sample_start = 0usize;
+    for _ in 0..n_samples {
+        let sample_end = memchr::memchr(b'\t', &rest_bytes[sample_start..])
+            .map_or(rest_bytes.len(), |rel| sample_start + rel);
+        scratch.sample_rest.push(Some((sample_start, sample_end)));
+        sample_start = (sample_end + 1).min(rest_bytes.len());
     }
 
-    for (i, key) in keys.enumerate() {
+    for key in keys {
         let def = dicts.formats.get(key).ok_or_else(|| {
             invalid_input(format!("FORMAT {key} is not defined in the VCF header"))
         })?;
         put_typed_int(out, def.idx);
-        let field = |s: usize| {
-            scratch.fields[s]
-                .get(i)
-                .map(|&(start, len)| &texts[s][start..start + len])
-        };
-        let values: Vec<Option<&str>> = (0..texts.len()).map(field).collect();
+        scratch.field_row.clear();
+        for sample in &mut scratch.sample_rest {
+            let field = sample.map(|(start, end)| {
+                let f_end =
+                    memchr::memchr(b':', &rest_bytes[start..end]).map_or(end, |rel| start + rel);
+                *sample = (f_end < end).then_some((f_end + 1, end));
+                (start, f_end)
+            });
+            scratch.field_row.push(field);
+        }
+        let row = &scratch.field_row;
         if key == "GT" {
-            encode_genotypes(&values, out, scratch)?;
+            encode_genotypes(rest, row, out, &mut scratch.gts, &mut scratch.spans)?;
         } else {
             match def.ty {
-                Type::Integer => encode_sample_ints(&values, out, scratch)?,
-                Type::Float => encode_sample_floats(&values, out, scratch)?,
-                Type::String | Type::Character => encode_sample_strings(&values, out)?,
+                Type::Integer => {
+                    encode_sample_ints(rest, row, out, &mut scratch.ints, &mut scratch.spans)?;
+                },
+                Type::Float => {
+                    encode_sample_floats(rest, row, out, &mut scratch.floats, &mut scratch.spans)?;
+                },
+                Type::String | Type::Character => {
+                    encode_sample_strings(rest, row, out)?;
+                },
                 Type::Flag => {
                     // htslib rejects FORMAT flags in records too; it accepts them only in the
                     // header.
@@ -376,126 +396,258 @@ fn put_sample_vectors(
         .unwrap_or(0)
         .max(1);
     put_descriptor(out, ty, width)?;
-    for span in spans {
-        let Some((start, len)) = *span else {
-            put_element(out, ty, missing);
-            for _ in 1..width {
-                put_element(out, ty, Element::EndOfVector);
+    let total_elems = spans.len() * width;
+    match ty {
+        TYPE_INT8 => {
+            out.reserve(total_elems);
+            let miss_b = match missing {
+                Element::Int(v) => v as i8 as u8,
+                _ => INT8_MISSING,
+            };
+            for span in spans {
+                let Some((start, len)) = *span else {
+                    out.push(miss_b);
+                    out.resize(out.len() + width - 1, INT8_END_OF_VECTOR);
+                    continue;
+                };
+                for j in 0..len {
+                    out.push(match get(start + j) {
+                        Element::Int(v) => v as i8 as u8,
+                        Element::Missing | Element::Float(_) => INT8_MISSING,
+                    });
+                }
+                if len < width {
+                    out.resize(out.len() + width - len, INT8_END_OF_VECTOR);
+                }
             }
-            continue;
-        };
-        for j in 0..width {
-            put_element(
-                out,
-                ty,
-                if j < len {
-                    get(start + j)
-                } else {
-                    Element::EndOfVector
-                },
-            );
-        }
+        },
+        TYPE_INT16 => {
+            out.reserve(total_elems * 2);
+            let miss_b = match missing {
+                Element::Int(v) => v as i16,
+                _ => INT16_MISSING,
+            }
+            .to_le_bytes();
+            let eov_b = INT16_END_OF_VECTOR.to_le_bytes();
+            for span in spans {
+                let Some((start, len)) = *span else {
+                    out.extend_from_slice(&miss_b);
+                    for _ in 1..width {
+                        out.extend_from_slice(&eov_b);
+                    }
+                    continue;
+                };
+                for j in 0..len {
+                    let v = match get(start + j) {
+                        Element::Int(v) => v as i16,
+                        Element::Missing | Element::Float(_) => INT16_MISSING,
+                    };
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                for _ in len..width {
+                    out.extend_from_slice(&eov_b);
+                }
+            }
+        },
+        TYPE_INT32 => {
+            out.reserve(total_elems * 4);
+            let miss_b = match missing {
+                Element::Int(v) => v,
+                _ => INT32_MISSING,
+            }
+            .to_le_bytes();
+            let eov_b = INT32_END_OF_VECTOR.to_le_bytes();
+            for span in spans {
+                let Some((start, len)) = *span else {
+                    out.extend_from_slice(&miss_b);
+                    for _ in 1..width {
+                        out.extend_from_slice(&eov_b);
+                    }
+                    continue;
+                };
+                for j in 0..len {
+                    let v = match get(start + j) {
+                        Element::Int(v) => v,
+                        Element::Missing | Element::Float(_) => INT32_MISSING,
+                    };
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                for _ in len..width {
+                    out.extend_from_slice(&eov_b);
+                }
+            }
+        },
+        _ => {
+            out.reserve(total_elems * 4);
+            let miss_b = FLOAT_MISSING.to_le_bytes();
+            let eov_b = FLOAT_END_OF_VECTOR.to_le_bytes();
+            for span in spans {
+                let Some((start, len)) = *span else {
+                    out.extend_from_slice(&miss_b);
+                    for _ in 1..width {
+                        out.extend_from_slice(&eov_b);
+                    }
+                    continue;
+                };
+                for j in 0..len {
+                    let bits = match get(start + j) {
+                        Element::Float(x) => x.to_bits(),
+                        Element::Int(_) | Element::Missing => FLOAT_MISSING,
+                    };
+                    out.extend_from_slice(&bits.to_le_bytes());
+                }
+                for _ in len..width {
+                    out.extend_from_slice(&eov_b);
+                }
+            }
+        },
     }
     Ok(())
 }
 
 fn encode_genotypes(
-    values: &[Option<&str>],
+    rest: &str,
+    row: &[Option<(usize, usize)>],
     out: &mut Vec<u8>,
-    scratch: &mut Scratch,
+    gts: &mut Vec<i32>,
+    spans: &mut Vec<Option<(usize, usize)>>,
 ) -> io::Result<()> {
-    scratch.gts.clear();
-    scratch.spans.clear();
-    for v in values {
-        scratch.spans.push(match v {
-            Some(text) => {
-                let start = scratch.gts.len();
-                parse_genotype(text, &mut scratch.gts)?;
-                Some((start, scratch.gts.len() - start))
+    gts.clear();
+    spans.clear();
+    for range in row {
+        spans.push(match *range {
+            Some((s, e)) => {
+                let start = gts.len();
+                parse_genotype(&rest[s..e], gts)?;
+                Some((start, gts.len() - start))
             },
             None => None,
         });
     }
-    let max = scratch.gts.iter().copied().max().unwrap_or(0);
-    let gts = &scratch.gts;
+    let max = gts.iter().copied().max().unwrap_or(0);
     put_sample_vectors(
         out,
         int_type(0, max),
-        &scratch.spans,
+        spans,
         Element::Int(GT_MISSING),
         |j| Element::Int(gts[j]),
     )
 }
 
 fn encode_sample_ints(
-    values: &[Option<&str>],
+    rest: &str,
+    row: &[Option<(usize, usize)>],
     out: &mut Vec<u8>,
-    scratch: &mut Scratch,
+    ints: &mut Vec<Option<i32>>,
+    spans: &mut Vec<Option<(usize, usize)>>,
 ) -> io::Result<()> {
-    scratch.ints.clear();
-    scratch.spans.clear();
-    for v in values {
-        scratch.spans.push(match v {
-            Some(text) => {
-                let start = scratch.ints.len();
-                parse_ints(text, &mut scratch.ints)?;
-                Some((start, scratch.ints.len() - start))
+    ints.clear();
+    spans.clear();
+    for range in row {
+        spans.push(match *range {
+            Some((s, e)) => {
+                let start = ints.len();
+                parse_ints(&rest[s..e], ints)?;
+                Some((start, ints.len() - start))
             },
             None => None,
         });
     }
-    let (min, max) = scratch
-        .ints
+    let (min, max) = ints
         .iter()
         .flatten()
         .fold((0, 0), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-    let ints = &scratch.ints;
-    put_sample_vectors(
-        out,
-        int_type(min, max),
-        &scratch.spans,
-        Element::Missing,
-        |j| ints[j].map_or(Element::Missing, Element::Int),
-    )
+    put_sample_vectors(out, int_type(min, max), spans, Element::Missing, |j| {
+        ints[j].map_or(Element::Missing, Element::Int)
+    })
 }
 
 fn encode_sample_floats(
-    values: &[Option<&str>],
+    rest: &str,
+    row: &[Option<(usize, usize)>],
     out: &mut Vec<u8>,
-    scratch: &mut Scratch,
+    floats: &mut Vec<Option<f32>>,
+    spans: &mut Vec<Option<(usize, usize)>>,
 ) -> io::Result<()> {
-    scratch.floats.clear();
-    scratch.spans.clear();
-    for v in values {
-        scratch.spans.push(match v {
-            Some(text) => {
-                let start = scratch.floats.len();
-                parse_floats(text, &mut scratch.floats)?;
-                Some((start, scratch.floats.len() - start))
+    floats.clear();
+    spans.clear();
+    for range in row {
+        spans.push(match *range {
+            Some((s, e)) => {
+                let start = floats.len();
+                parse_floats(&rest[s..e], floats)?;
+                Some((start, floats.len() - start))
             },
             None => None,
         });
     }
-    let floats = &scratch.floats;
-    put_sample_vectors(out, TYPE_FLOAT, &scratch.spans, Element::Missing, |j| {
+    put_sample_vectors(out, TYPE_FLOAT, spans, Element::Missing, |j| {
         floats[j].map_or(Element::Missing, Element::Float)
     })
 }
 
 /// Writes a string FORMAT field: each sample's text, NUL-padded to the longest, and `.` for a
 /// sample that omits the field.
-fn encode_sample_strings(values: &[Option<&str>], out: &mut Vec<u8>) -> io::Result<()> {
-    let width = values
+fn encode_sample_strings(
+    rest: &str,
+    row: &[Option<(usize, usize)>],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let width = row
         .iter()
-        .map(|v| v.map_or(1, str::len))
+        .map(|r| r.map_or(1, |(s, e)| e - s))
         .max()
         .unwrap_or(0)
         .max(1);
     put_descriptor(out, TYPE_CHAR, width)?;
-    for v in values {
-        let s = v.unwrap_or(".").as_bytes();
+    out.reserve(row.len() * width);
+    let rest_bytes = rest.as_bytes();
+    for range in row {
+        let s = match *range {
+            Some((s, e)) => &rest_bytes[s..e],
+            None => b".",
+        };
         out.extend_from_slice(s);
         out.resize(out.len() + width - s.len(), 0);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Splitting the sample columns needs scratch memory per sample, not per FORMAT key and
+    /// sample: a record whose samples omit all of many FORMAT keys stays cheap to encode.
+    #[test]
+    fn sample_scratch_grows_with_samples_not_keys() {
+        let (n_keys, n_samples) = (100, 1_000);
+        let mut text = String::from("##fileformat=VCFv4.3\n##contig=<ID=c>\n");
+        for k in 0..n_keys {
+            text += &format!("##FORMAT=<ID=F{k},Number=1,Type=Integer,Description=\"x\">\n");
+        }
+        text += "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT";
+        for s in 0..n_samples {
+            text += &format!("\ts{s}");
+        }
+        text.push('\n');
+        let header = Header::parse(text.as_bytes()).unwrap();
+        let keys: Vec<String> = (0..n_keys).map(|k| format!("F{k}")).collect();
+        let mut line = format!("c\t1\t.\tA\tC\t.\t.\t.\t{}", keys.join(":"));
+        line += &"\t.".repeat(n_samples - 1);
+        line += "\t1:2";
+        let record = Record::parse(&line).unwrap();
+
+        let dicts = Dictionaries::new(&header).unwrap();
+        let mut scratch = Scratch::default();
+        let mut out = Vec::new();
+        encode_indiv(&dicts, &record, &mut out, &mut scratch).unwrap();
+        assert!(scratch.sample_rest.capacity() < 2 * n_samples);
+        assert!(scratch.field_row.capacity() < 2 * n_samples);
+        // Each key: typed key, int8 descriptor, one byte per sample.
+        assert_eq!(out.len(), n_keys * (2 + 1 + n_samples));
+        // The last sample holds F0=1, F1=2; every other value is missing.
+        assert_eq!(out[2 + n_samples], 1);
+        assert_eq!(out[2 + 1 + n_samples + 2 + n_samples], 2);
+    }
 }

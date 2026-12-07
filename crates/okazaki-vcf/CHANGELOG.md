@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.0 - 2026-12-07
+
+### Added
+
+  * Zero-copy BCF records: `bcf::RecordRef`, `read_record_ref`, `for_each_record_ref`.
+  * `ParallelReader` and `bcf::ParallelReader` (feature `rayon`, default); batches carry a
+    `sequence` number.
+  * `IndexedReader` for `.tbi` or `.csi`; `tabix::GenericIndexedReader`; `bed`, `gff`, `paf`.
+  * `.tbi` while writing (`WriterBuilder::set_index`, `Writer::finish_with_index`).
+  * `query_regions` on all indexed readers; async `BcfReader`, `TabixIndexedReader`.
+
+### Changed
+
+  * Breaking: `WriterBuilder::build_from_writer` returns `io::Result` and rejects an index
+    with plain output or worker threads.
+  * BCF INFO keys without a value and empty FORMAT strings print as bcftools prints them.
+  * New default feature `rayon`.
+
+### Performance
+
+  * Faster BCF decoding and encoding, and positioned reads for BGZF files.
+
 ## 0.1.2 - 2026-12-07
 
 ### Fixed

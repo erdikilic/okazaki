@@ -133,10 +133,20 @@ pub(crate) fn write_float(out: &mut String, x: f32) {
     }
 }
 
+fn fmt_float(f: &mut fmt::Formatter<'_>, x: f32) -> fmt::Result {
+    if x.is_nan() {
+        f.write_str("NaN")
+    } else if x.is_infinite() {
+        f.write_str(if x > 0.0 { "Inf" } else { "-Inf" })
+    } else {
+        write!(f, "{x}")
+    }
+}
+
 fn write_list<T>(
     f: &mut fmt::Formatter<'_>,
     items: &[Option<T>],
-    w: impl Fn(&T) -> String,
+    w: impl Fn(&mut fmt::Formatter<'_>, &T) -> fmt::Result,
 ) -> fmt::Result {
     if items.is_empty() {
         return f.write_str(".");
@@ -146,17 +156,11 @@ fn write_list<T>(
             f.write_str(",")?;
         }
         match item {
-            Some(v) => f.write_str(&w(v))?,
+            Some(v) => w(f, v)?,
             None => f.write_str(".")?,
         }
     }
     Ok(())
-}
-
-fn float_text(x: f32) -> String {
-    let mut s = String::new();
-    write_float(&mut s, x);
-    s
 }
 
 /// Writes the value as VCF text. A flag writes nothing (the key alone marks it).
@@ -164,14 +168,14 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Integer(n) => write!(f, "{n}"),
-            Self::Float(x) => f.write_str(&float_text(*x)),
+            Self::Float(x) => fmt_float(f, *x),
             Self::Flag => Ok(()),
             Self::Character(c) => write!(f, "{c}"),
             Self::String(s) => f.write_str(s),
-            Self::Array(Array::Integer(v)) => write_list(f, v, i32::to_string),
-            Self::Array(Array::Float(v)) => write_list(f, v, |x| float_text(*x)),
-            Self::Array(Array::Character(v)) => write_list(f, v, char::to_string),
-            Self::Array(Array::String(v)) => write_list(f, v, String::clone),
+            Self::Array(Array::Integer(v)) => write_list(f, v, |f, n| write!(f, "{n}")),
+            Self::Array(Array::Float(v)) => write_list(f, v, |f, x| fmt_float(f, *x)),
+            Self::Array(Array::Character(v)) => write_list(f, v, |f, c| write!(f, "{c}")),
+            Self::Array(Array::String(v)) => write_list(f, v, |f, s| f.write_str(s)),
         }
     }
 }

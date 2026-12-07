@@ -21,11 +21,19 @@ const MAX_FIXED: usize = 9;
 
 /// A VCF data line, stored as text; columns are located when the line is read and parsed
 /// when accessed.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, Eq)]
 pub struct Record {
     line: String,
     /// End offsets of the first up to nine columns (CHROM .. FORMAT).
-    ends: Vec<usize>,
+    ends: [usize; MAX_FIXED],
+    /// Number of populated entries in `ends` (0, 8, or 9).
+    col_count: u8,
+}
+
+impl PartialEq for Record {
+    fn eq(&self, other: &Self) -> bool {
+        self.line == other.line
+    }
 }
 
 impl fmt::Debug for Record {
@@ -48,30 +56,50 @@ impl Record {
         Ok(record)
     }
 
+    /// Constructs a record from a pre-indexed line and fixed column end offsets.
+    pub(crate) fn from_parts(line: String, ends: [usize; MAX_FIXED], col_count: u8) -> Self {
+        Self {
+            line,
+            ends,
+            col_count,
+        }
+    }
+
     /// Clears the record and returns its line buffer, for readers that fill it in place.
     /// [`Self::index`] must be called afterwards; until then the record has no columns.
     pub(crate) fn buf_mut(&mut self) -> &mut String {
-        self.ends.clear();
+        self.col_count = 0;
         self.line.clear();
         &mut self.line
     }
 
+    /// Clears the record and returns mutable references to its line buffer and column index so
+    /// decoders can populate column boundaries directly while formatting.
+    pub(crate) fn parts_mut(&mut self) -> (&mut String, &mut [usize; MAX_FIXED], &mut u8) {
+        self.col_count = 0;
+        self.line.clear();
+        (&mut self.line, &mut self.ends, &mut self.col_count)
+    }
+
     /// Locates the column boundaries of the current line.
     pub(crate) fn index(&mut self) -> io::Result<()> {
-        self.ends.clear();
+        let mut count = 0usize;
         for tab in memchr_iter(b'\t', self.line.as_bytes()).take(MAX_FIXED) {
-            self.ends.push(tab);
+            self.ends[count] = tab;
+            count += 1;
         }
-        if self.ends.len() < MAX_FIXED {
-            self.ends.push(self.line.len());
+        if count < MAX_FIXED {
+            self.ends[count] = self.line.len();
+            count += 1;
         }
-        if self.ends.len() < 8 {
+        if count < 8 {
             let line = std::mem::take(&mut self.line);
-            self.ends.clear();
+            self.col_count = 0;
             return Err(invalid(format!(
                 "VCF record has fewer than 8 columns: {line}"
             )));
         }
+        self.col_count = count as u8;
         Ok(())
     }
 
@@ -82,12 +110,20 @@ impl Record {
 
     /// Returns column `i`, or `""` when the record has no such column, as for a default record
     /// or after a failed read.
+    #[inline]
     fn column(&self, i: usize) -> &str {
-        let Some(&end) = self.ends.get(i) else {
+        if i >= usize::from(self.col_count) {
             return "";
-        };
+        }
+        let end = self.ends[i];
         let start = if i == 0 { 0 } else { self.ends[i - 1] + 1 };
         &self.line[start..end]
+    }
+
+    /// Raw ID column text (`"."` when missing).
+    #[inline]
+    pub(crate) fn id_str(&self) -> &str {
+        self.column(2)
     }
 
     /// Chromosome (CHROM).
@@ -173,12 +209,13 @@ impl Record {
     }
 
     fn format_str(&self) -> Option<&str> {
-        (self.ends.len() == MAX_FIXED).then(|| self.column(8))
+        (usize::from(self.col_count) == MAX_FIXED).then(|| self.column(8))
     }
 
     /// Sample columns.
     pub fn samples(&self) -> Samples<'_> {
-        let has_samples = self.ends.len() == MAX_FIXED && self.ends[8] < self.line.len();
+        let has_samples =
+            usize::from(self.col_count) == MAX_FIXED && self.ends[8] < self.line.len();
         let rest = if has_samples {
             &self.line[self.ends[8] + 1..]
         } else {
@@ -203,6 +240,46 @@ fn list(s: &str, sep: char) -> impl Iterator<Item = &str> {
     (s != ".").then(|| s.split(sep)).into_iter().flatten()
 }
 
+/// Splits an ASCII-delimited string using `memchr`.
+struct ByteSplit<'a> {
+    rest: Option<&'a str>,
+    delim: u8,
+}
+
+impl<'a> ByteSplit<'a> {
+    #[inline]
+    fn new(s: &'a str, delim: u8) -> Self {
+        Self {
+            rest: Some(s),
+            delim,
+        }
+    }
+
+    #[inline]
+    fn empty(delim: u8) -> Self {
+        Self { rest: None, delim }
+    }
+}
+
+impl<'a> Iterator for ByteSplit<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a str> {
+        let s = self.rest?;
+        match memchr::memchr(self.delim, s.as_bytes()) {
+            Some(i) => {
+                self.rest = Some(&s[i + 1..]);
+                Some(&s[..i])
+            },
+            None => {
+                self.rest = None;
+                Some(s)
+            },
+        }
+    }
+}
+
 /// The INFO column of a [`Record`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Info<'a>(&'a str);
@@ -215,8 +292,13 @@ impl<'a> Info<'a> {
 
     /// Fields as `(key, value)`, the value `None` for a flag (a key without `=`).
     pub fn iter(&self) -> impl Iterator<Item = (&'a str, Option<&'a str>)> + 'a {
-        list(self.0, ';').map(|field| match field.split_once('=') {
-            Some((k, v)) => (k, Some(v)),
+        let fields = if self.0 == "." {
+            ByteSplit::empty(b';')
+        } else {
+            ByteSplit::new(self.0, b';')
+        };
+        fields.map(|field| match memchr::memchr(b'=', field.as_bytes()) {
+            Some(i) => (&field[..i], Some(&field[i + 1..])),
             None => (field, None),
         })
     }
@@ -236,6 +318,12 @@ pub struct Samples<'a> {
 }
 
 impl<'a> Samples<'a> {
+    /// Raw tab-separated sample columns text, empty when the record has no samples.
+    #[inline]
+    pub(crate) fn rest(&self) -> &'a str {
+        self.rest
+    }
+
     /// Number of sample columns.
     pub fn len(&self) -> usize {
         if !self.has_samples {
@@ -250,14 +338,23 @@ impl<'a> Samples<'a> {
         !self.has_samples
     }
 
+    /// Returns the 0-based index of `key` in FORMAT, or `None` if FORMAT lacks it.
+    pub fn field_index(&self, key: &str) -> Option<usize> {
+        if self.format.is_empty() || self.format == "." {
+            return None;
+        }
+        ByteSplit::new(self.format, b':').position(|k| k == key)
+    }
+
     /// Iterates over the samples in column order.
     pub fn iter(&self) -> impl Iterator<Item = Sample<'a>> + 'a {
         let format = self.format;
-        self.has_samples
-            .then(|| self.rest.split('\t'))
-            .into_iter()
-            .flatten()
-            .map(move |raw| Sample { format, raw })
+        let parts = if self.has_samples {
+            ByteSplit::new(self.rest, b'\t')
+        } else {
+            ByteSplit::empty(b'\t')
+        };
+        parts.map(move |raw| Sample { format, raw })
     }
 
     /// Returns the sample at 0-based column index `i`.
@@ -281,14 +378,25 @@ impl<'a> Sample<'a> {
 
     /// Field texts in FORMAT order; trailing fields may be omitted.
     pub fn values(&self) -> impl Iterator<Item = &'a str> + 'a {
-        self.raw.split(':')
+        ByteSplit::new(self.raw, b':')
+    }
+
+    /// Returns the text of the field at 0-based FORMAT index `index`, or `None` if the sample
+    /// omits the trailing field.
+    #[inline]
+    pub fn get_at(&self, index: usize) -> Option<&'a str> {
+        if index == 0 {
+            let end = memchr::memchr(b':', self.raw.as_bytes()).unwrap_or(self.raw.len());
+            return Some(&self.raw[..end]);
+        }
+        ByteSplit::new(self.raw, b':').nth(index)
     }
 
     /// Returns the text of field `key`, or `None` if FORMAT lacks the key or the sample omits
     /// the trailing field.
     pub fn get(&self, key: &str) -> Option<&'a str> {
-        let i = self.format.split(':').position(|k| k == key)?;
-        self.raw.split(':').nth(i)
+        let i = ByteSplit::new(self.format, b':').position(|k| k == key)?;
+        self.get_at(i)
     }
 
     /// Parses the genotype field (`GT`).
@@ -300,7 +408,12 @@ impl<'a> Sample<'a> {
     ///
     /// Returns the errors listed for [`Genotype::parse`].
     pub fn genotype(&self) -> io::Result<Option<Genotype>> {
-        self.get("GT").map(Genotype::parse).transpose()
+        let text = if self.format == "GT" || self.format.starts_with("GT:") {
+            self.get_at(0)
+        } else {
+            self.get("GT")
+        };
+        text.map(Genotype::parse).transpose()
     }
 
     /// Parses field `key` using its header definition.
@@ -538,6 +651,7 @@ impl RecordBuilder {
         use fmt::Write as _;
         let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidInput, what.to_owned());
         let mut line = String::new();
+        let mut ends = [0usize; MAX_FIXED];
         let push_list = |line: &mut String, items: &[String], sep: char| {
             if items.is_empty() {
                 line.push('.');
@@ -554,26 +668,35 @@ impl RecordBuilder {
         } else {
             &self.chromosome
         });
-        let _ = write!(line, "\t{}\t", self.position);
+        ends[0] = line.len();
+        line.push('\t');
+        let _ = write!(line, "{}", self.position);
+        ends[1] = line.len();
+        line.push('\t');
         push_list(&mut line, &self.ids, ';');
+        ends[2] = line.len();
         line.push('\t');
         line.push_str(if self.reference_bases.is_empty() {
             "."
         } else {
             &self.reference_bases
         });
+        ends[3] = line.len();
         line.push('\t');
         push_list(&mut line, &self.alternate_bases, ',');
+        ends[4] = line.len();
         line.push('\t');
         match self.quality_score {
             Some(q) => write_float(&mut line, q),
             None => line.push('.'),
         }
+        ends[5] = line.len();
         line.push('\t');
         match &self.filters {
             Some(f) => push_list(&mut line, f, ';'),
             None => line.push('.'),
         }
+        ends[6] = line.len();
         line.push('\t');
         if self.info.is_empty() {
             line.push('.');
@@ -591,7 +714,8 @@ impl RecordBuilder {
                 None => line.push_str("=."),
             }
         }
-        if !self.format.is_empty() || !self.samples.is_empty() {
+        ends[7] = line.len();
+        let col_count = if !self.format.is_empty() || !self.samples.is_empty() {
             if self.format.is_empty() {
                 return Err(bad("VCF samples without FORMAT keys"));
             }
@@ -600,6 +724,7 @@ impl RecordBuilder {
             }
             line.push('\t');
             push_list(&mut line, &self.format, ':');
+            ends[8] = line.len();
             for sample in &self.samples {
                 if sample.len() > self.format.len() {
                     return Err(bad("VCF sample has more values than FORMAT keys"));
@@ -620,13 +745,66 @@ impl RecordBuilder {
                     }
                 }
             }
-        }
-        if line.contains(['\n', '\r', '\0'])
-            || line.matches('\t').count()
+            9
+        } else {
+            8
+        };
+        let bytes = line.as_bytes();
+        if memchr::memchr3(b'\n', b'\r', 0, bytes).is_some()
+            || memchr_iter(b'\t', bytes).count()
                 != 7 + usize::from(!self.format.is_empty()) + self.samples.len()
         {
             return Err(bad("VCF field contains a tab, line break or NUL byte"));
         }
-        Record::parse(&line)
+        Ok(Record::from_parts(line, ends, col_count))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samples_field_index_and_get_at() {
+        let rec =
+            Record::parse("chr1\t10\t.\tA\tG\t.\tPASS\tDP=5\tGT:GQ:DP\t0/1:99:12\t1|1:42").unwrap();
+        let samples = rec.samples();
+        assert_eq!(samples.field_index("GT"), Some(0));
+        assert_eq!(samples.field_index("GQ"), Some(1));
+        assert_eq!(samples.field_index("DP"), Some(2));
+        assert_eq!(samples.field_index("AD"), None);
+
+        let s0 = samples.get(0).unwrap();
+        assert_eq!(s0.get_at(0), Some("0/1"));
+        assert_eq!(s0.get_at(1), Some("99"));
+        assert_eq!(s0.get_at(2), Some("12"));
+        assert_eq!(s0.get_at(3), None);
+        assert_eq!(s0.genotype().unwrap().unwrap().to_string(), "0/1");
+
+        let s1 = samples.get(1).unwrap();
+        assert_eq!(s1.get_at(0), Some("1|1"));
+        assert_eq!(s1.get_at(1), Some("42"));
+        assert_eq!(s1.get_at(2), None);
+        assert_eq!(s1.genotype().unwrap().unwrap().to_string(), "1|1");
+    }
+
+    #[test]
+    fn builder_indices_match_parse() {
+        let built = RecordBuilder::new()
+            .set_chromosome("chr2")
+            .set_position(42)
+            .set_ids(["rs1", "rs2"])
+            .set_reference_bases("AC")
+            .set_alternate_bases(["A", "AT"])
+            .set_quality_score(Some(12.5))
+            .set_filters(["PASS"])
+            .push_info("DP", Some(Value::Integer(8)))
+            .set_format(["GT", "GQ"])
+            .push_sample([Some(Value::String("0/1".into())), Some(Value::Integer(50))])
+            .build()
+            .unwrap();
+        let parsed = Record::parse(built.as_str()).unwrap();
+        assert_eq!(built.ends, parsed.ends);
+        assert_eq!(built.col_count, parsed.col_count);
     }
 }

@@ -87,8 +87,8 @@ fn invalid_data(msg: impl Into<String>) -> io::Error {
 pub struct Writer<W> {
     inner: W,
     dicts: Option<Dictionaries>,
-    shared: Vec<u8>,
-    indiv: Vec<u8>,
+    /// Framed BCF record buffer: `[l_shared: u32, l_indiv: u32, shared..., indiv...]`.
+    record_buf: Vec<u8>,
     scratch: Scratch,
     indexing: Option<Box<Indexing<W>>>,
 }
@@ -191,13 +191,16 @@ impl<W: Write> Writer<AnyWriter<W>> {
 
     /// Writes the remaining data and the BGZF end-of-file marker, and returns the underlying sink
     /// with the CSI index built while writing (see [`WriterBuilder::set_index`]), as
-    /// [`csi::build_from_bcf`] would build it from the file.
+    /// [`csi::build_from_bcf`] would build it from the file. If indexing was not
+    /// enabled or [`write_record`](Self::write_record) failed to index a record, call
+    /// [`finish`](Self::finish) instead to keep the output.
     ///
     /// # Errors
     ///
     /// Returns [`io::ErrorKind::InvalidInput`] if the writer was built without an index;
     /// [`io::ErrorKind::InvalidData`] if a record could not be indexed (unsorted records, or a
-    /// record ending at or beyond 2^35); and the errors of [`finish`](Self::finish).
+    /// record ending at or beyond 2^35); and the errors of [`finish`](Self::finish). The output is
+    /// dropped with the error.
     pub fn finish_with_index(self) -> io::Result<(W, csi::Index)> {
         let (Some(indexing), AnyWriter::Single(mut bgzf)) = (self.indexing, self.inner) else {
             return Err(invalid_input(
@@ -231,8 +234,7 @@ impl<W> Writer<W> {
         Self {
             inner,
             dicts: None,
-            shared: Vec::new(),
-            indiv: Vec::new(),
+            record_buf: Vec::new(),
             scratch: Scratch::default(),
             indexing: None,
         }
@@ -309,33 +311,29 @@ impl<W: Write> Writer<W> {
             .dicts
             .as_ref()
             .ok_or_else(|| invalid_input("BCF header must be written before records"))?;
-        self.shared.clear();
-        self.indiv.clear();
-        encode_shared(dicts, record, &mut self.shared, &mut self.scratch)?;
-        encode_indiv(dicts, record, &mut self.indiv, &mut self.scratch)?;
-        let l_shared = u32::try_from(self.shared.len())
+        self.record_buf.clear();
+        self.record_buf.resize(8, 0);
+        encode_shared(dicts, record, &mut self.record_buf, &mut self.scratch)?;
+        let shared_len = self.record_buf.len() - 8;
+        encode_indiv(dicts, record, &mut self.record_buf, &mut self.scratch)?;
+        let indiv_len = self.record_buf.len() - 8 - shared_len;
+        let l_shared = u32::try_from(shared_len)
             .map_err(|_| invalid_input("BCF record site data exceeds 4 GiB"))?;
-        let l_indiv = u32::try_from(self.indiv.len())
+        let l_indiv = u32::try_from(indiv_len)
             .map_err(|_| invalid_input("BCF record sample data exceeds 4 GiB"))?;
+        self.record_buf[0..4].copy_from_slice(&l_shared.to_le_bytes());
+        self.record_buf[4..8].copy_from_slice(&l_indiv.to_le_bytes());
         let Some(indexing) = self.indexing.as_deref_mut() else {
-            self.inner.write_all(&l_shared.to_le_bytes())?;
-            self.inner.write_all(&l_indiv.to_le_bytes())?;
-            self.inner.write_all(&self.shared)?;
-            return self.inner.write_all(&self.indiv);
+            return self.inner.write_all(&self.record_buf);
         };
         let start = (indexing.position)(&self.inner);
-        let written = self
-            .inner
-            .write_all(&l_shared.to_le_bytes())
-            .and_then(|()| self.inner.write_all(&l_indiv.to_le_bytes()))
-            .and_then(|()| self.inner.write_all(&self.shared))
-            .and_then(|()| self.inner.write_all(&self.indiv));
+        let written = self.inner.write_all(&self.record_buf);
         if written.is_err() {
             indexing.incomplete = true;
         }
         written?;
         let stop = (indexing.position)(&self.inner);
-        indexing.add(&self.shared, start, stop)
+        indexing.add(&self.record_buf[8..8 + shared_len], start, stop)
     }
 
     /// Flushes the underlying sink.

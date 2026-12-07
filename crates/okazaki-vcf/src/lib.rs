@@ -18,17 +18,25 @@
 //!   typed `GT` values.
 //! - [`RecordBuilder`]: formats a new record from typed values, or a modified copy of a record.
 //! - [`Value`], [`Array`]: typed INFO and FORMAT values.
-//! - [`bcf::Reader`], [`bcf::Writer`]: BCF 2.2 reader and writer, BGZF-compressed or uncompressed;
-//!   [`bcf::ReaderBuilder`] and [`bcf::WriterBuilder`] configure them, and the writer builder
-//!   builds a CSI index while writing.
-//! - [`bcf::IndexedReader`]: region queries on BGZF-compressed BCF with a CSI index.
+//! - [`bcf::Reader`], [`bcf::Writer`], [`bcf::RecordRef`]: BCF 2.2 reader, zero-copy binary record
+//!   view, and writer, BGZF-compressed or uncompressed; [`bcf::ReaderBuilder`] and
+//!   [`bcf::WriterBuilder`] configure them, and the writer builder builds a CSI index while
+//!   writing.
+//! - [`bcf::IndexedReader`]: single- and multi-region queries on BGZF-compressed BCF with a CSI
+//!   index.
+//! - [`IndexedReader`]: unified single- and multi-region queries on BGZF-compressed VCF text with
+//!   either a `.tbi` or `.csi` index.
 //! - [`tabix`]: `.tbi` indexes: building (for VCF, BED, GFF and other tab-delimited files),
-//!   reading, writing, and region queries on BGZF-compressed VCF.
+//!   reading, writing, VCF queries ([`tabix::IndexedReader`]), and generic tab-delimited queries
+//!   ([`tabix::GenericIndexedReader`]).
 //! - [`csi`]: building CSI indexes of BGZF-compressed VCF and BCF; the index type comes from
 //!   `okazaki-csi`.
+//! - [`bed`], [`gff`], [`paf`]: lightweight zero-copy parsers and writers for BED, GFF3/GTF, and
+//!   minimap2 PAF files.
 //! - [`Region`]: the 1-based inclusive region taken by the queries, from `okazaki-core`.
 //!
-//! Region queries on VCF text use tabix indexes; VCF text with a CSI index cannot be queried.
+//! With the `rayon` feature (enabled by default), [`ParallelReader`] and [`bcf::ParallelReader`]
+//! decompress and parse VCF and BCF records in parallel batches on a Rayon thread pool.
 //!
 //! # Threads
 //!
@@ -195,17 +203,25 @@
 //!
 //! # Feature flags
 //!
-//! - `async`: enables the `async` module, an asynchronous VCF reader and writer on Tokio for plain,
-//!   BGZF and gzip text.
+//! - `rayon` (default): enables [`ParallelReader`], [`RecordBatch`], [`bcf::ParallelReader`], and
+//!   [`bcf::BcfBatch`] for parallel VCF and BCF scanning.
+//! - `async`: enables the `async` module, providing asynchronous Tokio readers and writers for VCF
+//!   text (plain, BGZF, and gzip), BCF 2.2, and tabix-indexed VCF region queries.
 
 #[cfg(feature = "async")]
 pub mod r#async;
+#[cfg(feature = "rayon")]
+mod batch_error;
 pub mod bcf;
+pub mod bed;
 mod compression;
 pub mod csi;
 mod genotype;
+pub mod gff;
 pub mod header;
+mod indexed_reader;
 mod indexing;
+pub mod paf;
 mod reader;
 pub mod record;
 pub mod tabix;
@@ -217,8 +233,12 @@ pub use genotype::{Allele, Genotype, Phasing};
 pub use header::{
     Contig, FilterDef, FormatDef, Header, HeaderRecord, HeaderValue, InfoDef, Number, Type,
 };
+pub use indexed_reader::{IndexedReader, VcfIndex};
 pub use okazaki_core::Region;
+#[cfg(feature = "rayon")]
+pub use reader::{ParallelReader, RecordBatch};
 pub use reader::{Reader, ReaderBuilder, Records};
 pub use record::{Info, Record, RecordBuilder, Sample, Samples};
+pub use tabix::{MultiQuery, Query};
 pub use value::{Array, Value};
 pub use writer::{Writer, WriterBuilder};

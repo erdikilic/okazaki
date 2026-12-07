@@ -1,6 +1,5 @@
 //! [`ReaderBuilder`]: compression and BGZF decompression threads of a BCF [`Reader`].
 
-use std::fs::File;
 use std::io::{self, BufRead, Read};
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -83,7 +82,9 @@ impl ReaderBuilder {
         self,
         path: impl AsRef<Path>,
     ) -> io::Result<Reader<Box<dyn BufRead + Send>>> {
-        self.build_from_reader(File::open(path)?)
+        self.settings
+            .decoder_from_path(path.as_ref())
+            .map(Reader::from_decompressed)
     }
 
     /// Builds a reader over `reader`, such as a file, `stdin` or a pipe. The bytes read to

@@ -362,9 +362,10 @@ fn decodes_hand_built_bcf_with_idx_dictionaries() {
     let header = reader.read_header().unwrap();
     let mut record = Record::default();
     assert!(reader.read_record(&mut record).unwrap());
+    // Sample `b` holds an empty NM string, which bcftools prints empty.
     assert_eq!(
         record.as_str(),
-        "c1\t10\t.\tA\tT\t.\tlowq\tDP=300;XS=1,2,3,4,5,6,7,8,9,10,11,12,13,14,.;FL\tGT:NM\t0|1:ab\t1"
+        "c1\t10\t.\tA\tT\t.\tlowq\tDP=300;XS=1,2,3,4,5,6,7,8,9,10,11,12,13,14,.;FL\tGT:NM\t0|1:ab\t1:"
     );
     assert_eq!(record.info_value(&header, "FL").unwrap(), Some(Value::Flag));
     assert!(!reader.read_record(&mut record).unwrap());

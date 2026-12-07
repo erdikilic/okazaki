@@ -19,7 +19,7 @@ fn records(n: u64) -> Vec<Record> {
 }
 
 fn write_vcf(builder: WriterBuilder, n: u64) -> Vec<u8> {
-    let mut writer = builder.build_from_writer(Vec::new());
+    let mut writer = builder.build_from_writer(Vec::new()).unwrap();
     writer
         .write_header(&Header::parse(HEADER).unwrap())
         .unwrap();

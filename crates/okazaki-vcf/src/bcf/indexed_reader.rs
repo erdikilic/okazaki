@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 
 use okazaki_bgzf::VirtualPosition;
 use okazaki_core::Region;
-use okazaki_csi::Chunk;
+use okazaki_csi::{Chunk, merge_chunks};
 
 use super::Reader;
 use crate::csi;
 use crate::header::Header;
+use crate::indexing::{interval_overlaps, merge_intervals};
 use crate::record::Record;
 
 /// Reads BGZF-compressed BCF records overlapping a region, using a CSI index.
@@ -169,6 +170,50 @@ impl<R: Read + Seek> IndexedReader<R> {
             done: false,
         })
     }
+
+    /// Returns the BCF records overlapping any region in `regions`, in file order and without
+    /// duplicates.
+    ///
+    /// Candidate BGZF chunks from all regions are sorted and merged into a monotonically ordered
+    /// disjoint list so each record is read at most once even when a long variant spans multiple
+    /// queried regions or regions overlap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if [`read_header`](Self::read_header) has not been
+    /// called or any region names a contig missing from the BCF header. The iterator yields errors
+    /// if seeking, reading, or decoding fails.
+    pub fn query_regions(&mut self, regions: &[Region]) -> io::Result<MultiQuery<'_, R>> {
+        let contigs = self.contigs.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the BCF header has not been read (call IndexedReader::read_header first)",
+            )
+        })?;
+        let mut raw_intervals = Vec::with_capacity(regions.len());
+        let mut raw_chunks = Vec::new();
+        for region in regions {
+            let tid = *contigs.get(region.name()).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("contig {} is not in the BCF header", region.name()),
+                )
+            })?;
+            let (start, end) = region.to_zero_based();
+            raw_intervals.push((tid, start, end));
+            raw_chunks.extend(self.index.query_chunks(tid, start, end));
+        }
+        let intervals = merge_intervals(raw_intervals);
+        let chunks = merge_chunks(raw_chunks);
+        Ok(MultiQuery {
+            reader: &mut self.reader,
+            intervals,
+            chunks,
+            next_chunk: 0,
+            chunk_end: None,
+            done: false,
+        })
+    }
 }
 
 /// Iterator over the records overlapping a region, returned by [`IndexedReader::query`].
@@ -237,6 +282,90 @@ impl<R: Read + Seek> Query<'_, R> {
 }
 
 impl<R: Read + Seek> Iterator for Query<'_, R> {
+    type Item = io::Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        match self.advance() {
+            Ok(Some(record)) => Some(Ok(record)),
+            Ok(None) => {
+                self.done = true;
+                None
+            },
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            },
+        }
+    }
+}
+
+/// Iterator over the union of BCF records overlapping multiple regions, returned by
+/// [`IndexedReader::query_regions`].
+#[derive(Debug)]
+pub struct MultiQuery<'a, R> {
+    reader: &'a mut Reader<okazaki_bgzf::Reader<R>>,
+    intervals: Vec<(usize, u64, u64)>,
+    chunks: Vec<Chunk>,
+    next_chunk: usize,
+    chunk_end: Option<VirtualPosition>,
+    done: bool,
+}
+
+impl<R: Read + Seek> MultiQuery<'_, R> {
+    fn next_raw(&mut self) -> io::Result<bool> {
+        loop {
+            let end = match self.chunk_end {
+                Some(end) => end,
+                None => {
+                    let Some(chunk) = self.chunks.get(self.next_chunk).copied() else {
+                        return Ok(false);
+                    };
+                    self.next_chunk += 1;
+                    if chunk.start >= chunk.end {
+                        continue;
+                    }
+                    self.reader.inner.seek_to_virtual_position(chunk.start)?;
+                    self.chunk_end = Some(chunk.end);
+                    chunk.end
+                },
+            };
+            if self.reader.inner.virtual_position() < end && self.reader.read_raw()? {
+                return Ok(true);
+            }
+            self.chunk_end = None;
+        }
+    }
+
+    fn advance(&mut self) -> io::Result<Option<Record>> {
+        if self.intervals.is_empty() {
+            return Ok(None);
+        }
+        while self.next_raw()? {
+            let (chrom, pos, rlen) = self.reader.raw_site()?;
+            let Ok(tid) = usize::try_from(chrom) else {
+                continue;
+            };
+            if pos < -1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid BCF position {pos}"),
+                ));
+            }
+            let (beg, end) = crate::bcf::site_interval(pos, rlen);
+            if interval_overlaps(&self.intervals, tid, beg, end) {
+                let mut record = Record::default();
+                self.reader.decode_raw(&mut record)?;
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl<R: Read + Seek> Iterator for MultiQuery<'_, R> {
     type Item = io::Result<Record>;
 
     fn next(&mut self) -> Option<Self::Item> {

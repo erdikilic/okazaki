@@ -672,8 +672,8 @@ impl Header {
 
     /// Builds the BCF contig dictionary from the contig lines, honouring `IDX` fields.
     ///
-    /// Explicit `IDX` entries are validated and placed first; unindexed contigs are then assigned
-    /// to the next free slot from 0 upwards.
+    /// Contigs are numbered in header order as htslib does: an explicit `IDX` is validated and
+    /// used, and a contig without one takes the index after the highest assigned so far.
     pub(crate) fn contig_dictionary(&self) -> io::Result<BTreeMap<usize, String>> {
         let entries = self.records.iter().filter_map(|r| {
             (r.key() == "contig")

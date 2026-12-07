@@ -1,7 +1,8 @@
 //! [`Compression`] of VCF and BCF files, and the decoders the reader builders put in front of
 //! the parsers.
 
-use std::io::{self, BufRead, BufReader, Cursor, Read};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::path::Path;
 
@@ -32,7 +33,7 @@ impl Compression {
 const MAGIC_LEN: usize = 64;
 
 /// Buffer size of the readers over the input and over decoded gzip.
-const BUF_BYTES: usize = 1 << 16;
+const BUF_BYTES: usize = 256 * 1024;
 
 /// Settings shared by the VCF and BCF reader builders.
 #[derive(Debug, Clone)]
@@ -53,6 +54,22 @@ impl Default for DecoderSettings {
 }
 
 impl DecoderSettings {
+    /// Opens `path` and returns a decoder over it. For seekable files, compression detection
+    /// rewinds the [`File`] and passes it unwrapped so BGZF multithreaded readers can use
+    /// positioned reads (`pread`).
+    pub(crate) fn decoder_from_path(&self, path: &Path) -> io::Result<Box<dyn BufRead + Send>> {
+        let mut file = File::open(path)?;
+        let Some(compression) = self.compression else {
+            let magic = read_magic(&mut file)?;
+            let detected = detect_compression(&magic);
+            if file.seek(SeekFrom::Start(0)).is_ok() {
+                return Ok(self.wrap_reader(file, detected));
+            }
+            return Ok(self.wrap_reader(Cursor::new(magic).chain(file), detected));
+        };
+        Ok(self.wrap_reader(file, Some(compression)))
+    }
+
     /// Returns a decoder over `reader`: BGZF (on the calling thread, or on `worker_count`
     /// threads), other gzip, or none. Without a set compression, it is detected from up to the
     /// first 64 bytes, which are passed on to the decoder, so `reader` need not be seekable.
@@ -60,22 +77,20 @@ impl DecoderSettings {
         &self,
         mut reader: R,
     ) -> io::Result<Box<dyn BufRead + Send>> {
-        let (magic, compression) = match self.compression {
-            Some(compression) => (Vec::new(), Some(compression)),
-            None => {
-                let magic = read_magic(&mut reader)?;
-                let detected = if okazaki_bgzf::is_bgzf(&magic) {
-                    Some(Compression::Bgzf)
-                } else if magic.starts_with(&[0x1f, 0x8b]) {
-                    None
-                } else {
-                    Some(Compression::Plain)
-                };
-                (magic, detected)
-            },
-        };
-        let stream = Cursor::new(magic).chain(reader);
-        Ok(match compression {
+        if let Some(compression) = self.compression {
+            return Ok(self.wrap_reader(reader, Some(compression)));
+        }
+        let magic = read_magic(&mut reader)?;
+        let detected = detect_compression(&magic);
+        Ok(self.wrap_reader(Cursor::new(magic).chain(reader), detected))
+    }
+
+    fn wrap_reader<R: Read + Send + 'static>(
+        &self,
+        stream: R,
+        compression: Option<Compression>,
+    ) -> Box<dyn BufRead + Send> {
+        match compression {
             Some(Compression::Bgzf) => match self.worker_count {
                 Some(workers) => Box::new(
                     okazaki_bgzf::ReaderBuilder::new()
@@ -96,7 +111,17 @@ impl DecoderSettings {
                 let decoder = MultiGzDecoder::new(BufReader::with_capacity(BUF_BYTES, stream));
                 Box::new(BufReader::with_capacity(BUF_BYTES, decoder))
             },
-        })
+        }
+    }
+}
+
+fn detect_compression(magic: &[u8]) -> Option<Compression> {
+    if okazaki_bgzf::is_bgzf(magic) {
+        Some(Compression::Bgzf)
+    } else if magic.starts_with(&[0x1f, 0x8b]) {
+        None
+    } else {
+        Some(Compression::Plain)
     }
 }
 

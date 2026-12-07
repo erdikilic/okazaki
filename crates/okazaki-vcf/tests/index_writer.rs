@@ -931,3 +931,117 @@ fn bcf_writer_rlen_matches_bcftools() {
         assert!(query(&mut reader, end + 1).is_empty(), "{chrom}:{pos}");
     }
 }
+
+/// Checks a query path against the record extents of `extents.vcf`: `query` receives the regions
+/// and returns the POS of the records found. Each record is found from its last covered position
+/// `ends[i]` (alone, and all records from one multi-region query) and not from the next position.
+fn assert_extents(what: &str, ends: &[u64], mut query: impl FnMut(&[Region]) -> Vec<u64>) {
+    let (_, records) = okazaki_records(EXTENTS_VCF);
+    let positions: Vec<u64> = records.iter().map(|r| r.position().unwrap()).collect();
+    let at = |offset: u64| -> Vec<Region> {
+        records
+            .iter()
+            .zip(ends)
+            .map(|(r, &end)| reg(r.chromosome(), end + offset, end + offset))
+            .collect()
+    };
+    let (last, past) = (at(0), at(1));
+    for (i, &pos) in positions.iter().enumerate() {
+        let msg = format!(
+            "{what}: {}:{pos} ends at {}",
+            records[i].chromosome(),
+            ends[i]
+        );
+        assert_eq!(query(&last[i..=i]), [pos], "{msg}");
+        assert!(query(&past[i..=i]).is_empty(), "{msg}");
+    }
+    assert_eq!(query(&last), positions, "{what}: all regions");
+    assert!(query(&past).is_empty(), "{what}: all regions past the ends");
+}
+
+/// Runs `query` for one region and `query_regions` for several.
+macro_rules! query_positions {
+    ($reader:expr, $regions:expr, $pos:expr) => {{
+        let regions: &[Region] = $regions;
+        if let [region] = regions {
+            $reader
+                .query(region)
+                .unwrap()
+                .map(|r| $pos(r.unwrap()))
+                .collect::<Vec<u64>>()
+        } else {
+            $reader
+                .query_regions(regions)
+                .unwrap()
+                .map(|r| $pos(r.unwrap()))
+                .collect::<Vec<u64>>()
+        }
+    }};
+}
+
+#[test]
+fn every_query_path_uses_htslib_record_extents() {
+    let record_pos = |r: Record| r.position().unwrap();
+    let line_pos = |line: String| line.split('\t').nth(1).unwrap().parse::<u64>().unwrap();
+    let htslib_tbi = || Index::read(EXTENTS_TBI).unwrap();
+    let gz = || io::Cursor::new(EXTENTS_VCF_GZ);
+
+    let mut reader = IndexedReader::new(gz(), htslib_tbi()).unwrap();
+    assert_extents("tabix reader", &TABIX_ENDS, |r| {
+        query_positions!(reader, r, record_pos)
+    });
+
+    let mut reader = okazaki_vcf::IndexedReader::with_tabix(gz(), htslib_tbi()).unwrap();
+    assert_extents("indexed reader, tbi", &TABIX_ENDS, |r| {
+        query_positions!(reader, r, record_pos)
+    });
+
+    let csi = okazaki_vcf::csi::build_from_vcf(okazaki_bgzf::Reader::new(EXTENTS_VCF_GZ)).unwrap();
+    let mut reader = okazaki_vcf::IndexedReader::with_csi(gz(), csi).unwrap();
+    assert_extents("indexed reader, csi", &TABIX_ENDS, |r| {
+        query_positions!(reader, r, record_pos)
+    });
+
+    let mut reader = okazaki_vcf::tabix::GenericIndexedReader::new(gz(), htslib_tbi()).unwrap();
+    assert_extents("generic reader", &TABIX_ENDS, |r| {
+        query_positions!(reader, r, line_pos)
+    });
+
+    // Index built while writing.
+    let (header, records) = okazaki_records(EXTENTS_VCF);
+    let mut writer = okazaki_vcf::WriterBuilder::new()
+        .set_index(true)
+        .build_from_writer(Vec::new())
+        .unwrap();
+    writer.write_header(&header).unwrap();
+    for record in &records {
+        writer.write_record(record).unwrap();
+    }
+    let (data, tbi) = writer.finish_with_index().unwrap();
+    let mut reader = IndexedReader::new(io::Cursor::new(data), tbi).unwrap();
+    assert_extents("index built while writing", &TABIX_ENDS, |r| {
+        query_positions!(reader, r, record_pos)
+    });
+
+    // BCF with the CSI index built while writing.
+    let mut writer = bcf::WriterBuilder::new()
+        .set_index(true)
+        .build_from_writer(Vec::new())
+        .unwrap();
+    writer.write_header(&header).unwrap();
+    for record in &records {
+        writer.write_record(record).unwrap();
+    }
+    let (data, csi) = writer.finish_with_index().unwrap();
+    assert_eq!(bcf_rlens(&data), BCFTOOLS_RLENS);
+    let bcf_ends: Vec<u64> = records
+        .iter()
+        .zip(BCFTOOLS_RLENS)
+        .map(|(r, rlen)| r.position().unwrap() + rlen as u64 - 1)
+        .collect();
+    let mut reader = bcf::IndexedReader::new(io::Cursor::new(data), csi).unwrap();
+    reader.read_header().unwrap();
+    assert_extents("bcf reader", &bcf_ends, |r| {
+        query_positions!(reader, r, record_pos)
+    });
+}

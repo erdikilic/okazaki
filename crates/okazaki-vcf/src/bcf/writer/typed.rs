@@ -4,9 +4,7 @@
 use std::io;
 
 use super::{invalid_data, invalid_input};
-use crate::bcf::{
-    FLOAT_END_OF_VECTOR, FLOAT_MISSING, TYPE_CHAR, TYPE_INT8, TYPE_INT16, TYPE_INT32,
-};
+use crate::bcf::{FLOAT_MISSING, TYPE_CHAR, TYPE_INT8, TYPE_INT16, TYPE_INT32};
 use crate::value::parse_float;
 
 /// Smallest value that each integer type stores; lower values are reserved for the missing and
@@ -15,12 +13,12 @@ const INT8_MIN: i32 = i8::MIN as i32 + 8;
 const INT16_MIN: i32 = i16::MIN as i32 + 8;
 const INT32_MIN: i32 = i32::MIN + 8;
 
-const INT8_MISSING: u8 = 0x80;
-const INT8_END_OF_VECTOR: u8 = 0x81;
-const INT16_MISSING: i16 = i16::MIN;
-const INT16_END_OF_VECTOR: i16 = i16::MIN + 1;
-const INT32_MISSING: i32 = i32::MIN;
-const INT32_END_OF_VECTOR: i32 = i32::MIN + 1;
+pub(super) const INT8_MISSING: u8 = 0x80;
+pub(super) const INT8_END_OF_VECTOR: u8 = 0x81;
+pub(super) const INT16_MISSING: i16 = i16::MIN;
+pub(super) const INT16_END_OF_VECTOR: i16 = i16::MIN + 1;
+pub(super) const INT32_MISSING: i32 = i32::MIN;
+pub(super) const INT32_END_OF_VECTOR: i32 = i32::MIN + 1;
 
 /// Allele code of a missing genotype allele.
 pub(super) const GT_MISSING: i32 = 0;
@@ -42,7 +40,6 @@ pub(super) enum Element {
     Int(i32),
     Float(f32),
     Missing,
-    EndOfVector,
 }
 
 /// Appends `e` as an element of numeric type `ty`. Integer elements must lie in the range of
@@ -52,13 +49,11 @@ pub(super) fn put_element(out: &mut Vec<u8>, ty: u8, e: Element) {
         TYPE_INT8 => out.push(match e {
             Element::Int(v) => v as i8 as u8,
             Element::Missing | Element::Float(_) => INT8_MISSING,
-            Element::EndOfVector => INT8_END_OF_VECTOR,
         }),
         TYPE_INT16 => out.extend_from_slice(
             &match e {
                 Element::Int(v) => v as i16,
                 Element::Missing | Element::Float(_) => INT16_MISSING,
-                Element::EndOfVector => INT16_END_OF_VECTOR,
             }
             .to_le_bytes(),
         ),
@@ -66,7 +61,6 @@ pub(super) fn put_element(out: &mut Vec<u8>, ty: u8, e: Element) {
             &match e {
                 Element::Int(v) => v,
                 Element::Missing | Element::Float(_) => INT32_MISSING,
-                Element::EndOfVector => INT32_END_OF_VECTOR,
             }
             .to_le_bytes(),
         ),
@@ -74,7 +68,6 @@ pub(super) fn put_element(out: &mut Vec<u8>, ty: u8, e: Element) {
             &match e {
                 Element::Float(x) => x.to_bits(),
                 Element::Int(_) | Element::Missing => FLOAT_MISSING,
-                Element::EndOfVector => FLOAT_END_OF_VECTOR,
             }
             .to_le_bytes(),
         ),
@@ -118,14 +111,55 @@ pub(super) fn put_typed_ints(out: &mut Vec<u8>, values: &[Option<i32>]) -> io::R
         .fold((0, 0), |(lo, hi), &v| (lo.min(v), hi.max(v)));
     let ty = int_type(min, max);
     put_descriptor(out, ty, values.len())?;
-    for v in values {
-        put_element(out, ty, v.map_or(Element::Missing, Element::Int));
+    match ty {
+        TYPE_INT8 => {
+            out.reserve(values.len());
+            for &v in values {
+                out.push(v.map_or(INT8_MISSING, |x| x as i8 as u8));
+            }
+        },
+        TYPE_INT16 => {
+            out.reserve(values.len() * 2);
+            for &v in values {
+                out.extend_from_slice(&v.map_or(INT16_MISSING, |x| x as i16).to_le_bytes());
+            }
+        },
+        _ => {
+            out.reserve(values.len() * 4);
+            for &v in values {
+                out.extend_from_slice(&v.unwrap_or(INT32_MISSING).to_le_bytes());
+            }
+        },
     }
     Ok(())
 }
 
 /// Parses a VCF Integer that BCF can store: at least `-2^31 + 8`.
+#[inline]
 pub(super) fn parse_int(s: &str) -> io::Result<i32> {
+    let bytes = s.as_bytes();
+    if !bytes.is_empty() && bytes.len() <= 9 {
+        let (neg, digits) = if bytes[0] == b'-' {
+            (true, &bytes[1..])
+        } else {
+            (false, bytes)
+        };
+        if !digits.is_empty() {
+            let mut acc = 0i32;
+            let mut ok = true;
+            for &b in digits {
+                let d = b.wrapping_sub(b'0');
+                if d > 9 {
+                    ok = false;
+                    break;
+                }
+                acc = acc * 10 + i32::from(d);
+            }
+            if ok {
+                return Ok(if neg { -acc } else { acc });
+            }
+        }
+    }
     match s.parse::<i32>() {
         Ok(v) if v >= INT32_MIN => Ok(v),
         Ok(v) => Err(invalid_data(format!(
@@ -137,6 +171,14 @@ pub(super) fn parse_int(s: &str) -> io::Result<i32> {
 
 /// Parses comma-separated integers, `.` marking a missing element.
 pub(super) fn parse_ints(text: &str, out: &mut Vec<Option<i32>>) -> io::Result<()> {
+    if memchr::memchr(b',', text.as_bytes()).is_none() {
+        out.push(if text == "." {
+            None
+        } else {
+            Some(parse_int(text)?)
+        });
+        return Ok(());
+    }
     for part in text.split(',') {
         out.push(if part == "." {
             None
@@ -149,6 +191,14 @@ pub(super) fn parse_ints(text: &str, out: &mut Vec<Option<i32>>) -> io::Result<(
 
 /// Parses comma-separated floats, `.` marking a missing element.
 pub(super) fn parse_floats(text: &str, out: &mut Vec<Option<f32>>) -> io::Result<()> {
+    if memchr::memchr(b',', text.as_bytes()).is_none() {
+        out.push(if text == "." {
+            None
+        } else {
+            Some(parse_float(text)?)
+        });
+        return Ok(());
+    }
     for part in text.split(',') {
         out.push(if part == "." {
             None
@@ -167,12 +217,26 @@ pub(super) fn parse_floats(text: &str, out: &mut Vec<Option<f32>>) -> io::Result
 /// whose separators are all `|`. So `0|1` encodes as `03 05` and `0` as `03`. The value `.` alone
 /// is a single missing allele.
 pub(super) fn parse_genotype(text: &str, out: &mut Vec<i32>) -> io::Result<()> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 3 && matches!(bytes[1], b'/' | b'|') {
+        let code = |b: u8| match b {
+            b'.' => Some(GT_MISSING),
+            b'0'..=b'9' => Some((i32::from(b - b'0') + 1) << 1),
+            _ => None,
+        };
+        if let (Some(c0), Some(c1)) = (code(bytes[0]), code(bytes[2])) {
+            let phased = i32::from(bytes[1] == b'|');
+            out.push(c0 | phased);
+            out.push(c1 | phased);
+            return Ok(());
+        }
+    }
     let bad = || invalid_data(format!("invalid VCF genotype: {text}"));
     if text == "." {
         out.push(GT_MISSING);
         return Ok(());
     }
-    let (explicit, body) = match text.as_bytes().first() {
+    let (explicit, body) = match bytes.first() {
         Some(b'|') => (Some(true), &text[1..]),
         Some(b'/') => (Some(false), &text[1..]),
         _ => (None, text),
