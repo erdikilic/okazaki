@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1 - 2026-12-07
+
+### Fixed
+
+  * Binning and index reading reject invalid `min_shift`/`depth`, overflowing coordinates and
+    oversized counts.
+  * `Indexer` stores references sparsely, so large reference IDs no longer allocate densely.
+
 ## 0.1.0 - 2026-12-02
 
 Initial release.

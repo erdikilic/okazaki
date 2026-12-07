@@ -16,9 +16,57 @@ use crate::{Bin, Chunk, Index, Metadata, ReferenceIndex};
 struct ReferenceBuilder {
     /// Chunks by bin; consecutive records of a bin share one chunk.
     bins: BTreeMap<u32, Vec<Chunk>>,
-    /// Virtual position of the first record overlapping each `2^min_shift`-base window.
-    windows: Vec<Option<VirtualPosition>>,
+    /// Disjoint inclusive `2^min_shift`-base window intervals mapped from start window to
+    /// `(end_window, first_chunk_start)`.
+    windows: BTreeMap<u64, (u64, VirtualPosition)>,
     metadata: Option<Metadata>,
+}
+
+impl ReferenceBuilder {
+    fn record_windows(&mut self, first: u64, last: u64, pos: VirtualPosition) {
+        let mut cursor = first;
+        if let Some((_, &(end, _))) = self.windows.range(..=first).next_back()
+            && end >= first
+        {
+            if end >= last {
+                return;
+            }
+            cursor = end + 1;
+        }
+        if self.windows.range(cursor..=last).next().is_none() {
+            self.windows.insert(cursor, (last, pos));
+            return;
+        }
+        let mut gaps = Vec::new();
+        let mut covered_to_end = false;
+        for (&start, &(end, _)) in self.windows.range(cursor..=last) {
+            if cursor < start {
+                gaps.push((cursor, start - 1));
+            }
+            if end >= last {
+                covered_to_end = true;
+                break;
+            }
+            cursor = end + 1;
+        }
+        if !covered_to_end && cursor <= last {
+            gaps.push((cursor, last));
+        }
+        for (start, end) in gaps {
+            self.windows.insert(start, (end, pos));
+        }
+    }
+
+    fn window_offset(
+        windows: &BTreeMap<u64, (u64, VirtualPosition)>,
+        window: u64,
+        fallback: VirtualPosition,
+    ) -> VirtualPosition {
+        windows
+            .range(..=window)
+            .next_back()
+            .map_or(fallback, |(_, &(_, pos))| pos)
+    }
 }
 
 /// Builds a CSI [`Index`] from records added in file order.
@@ -37,7 +85,8 @@ pub struct Indexer {
     min_shift: u8,
     depth: u8,
     max_depth: u8,
-    references: Vec<ReferenceBuilder>,
+    /// Builders by reference ID, kept sparse so that a large ID costs nothing until `build`.
+    references: BTreeMap<usize, ReferenceBuilder>,
     unplaced_unmapped_count: u64,
 }
 
@@ -54,7 +103,7 @@ impl Indexer {
             min_shift,
             depth,
             max_depth: depth,
-            references: Vec::new(),
+            references: BTreeMap::new(),
             unplaced_unmapped_count: 0,
         })
     }
@@ -81,8 +130,9 @@ impl Indexer {
     ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::InvalidData`] if the interval ends beyond the coordinate range
-    /// of the largest allowed depth.
+    /// Returns [`io::ErrorKind::InvalidInput`] if `reference_id` exceeds the CSI reference count
+    /// limit (`i32::MAX`), or [`io::ErrorKind::InvalidData`] if the interval ends beyond the
+    /// coordinate range of the largest allowed depth. Neither error mutates the indexer.
     pub fn add_record(
         &mut self,
         reference_id: usize,
@@ -90,31 +140,38 @@ impl Indexer {
         mapped: bool,
         chunk: Chunk,
     ) -> io::Result<()> {
+        if reference_id >= i32::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("reference ID {reference_id} exceeds the CSI limit"),
+            ));
+        }
         let interval = interval.map(|(beg, end)| (beg, end.max(beg.saturating_add(1))));
+        let mut target_depth = self.depth;
         if let Some((beg, end)) = interval {
-            while end > max_position(self.min_shift, self.depth) {
-                if self.depth >= self.max_depth
-                    || check_parameters(self.min_shift, self.depth + 1).is_err()
+            while end > max_position(self.min_shift, target_depth) {
+                let next_depth = target_depth.saturating_add(1);
+                if target_depth >= self.max_depth
+                    || check_parameters(self.min_shift, next_depth).is_err()
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
                             "record [{beg}, {end}) on reference {reference_id} exceeds the CSI \
                              coordinate limit of {} for min_shift={}, depth={}",
-                            max_position(self.min_shift, self.depth),
+                            max_position(self.min_shift, target_depth),
                             self.min_shift,
-                            self.depth
+                            target_depth
                         ),
                     ));
                 }
-                self.deepen();
+                target_depth = next_depth;
             }
         }
-        if self.references.len() <= reference_id {
-            self.references
-                .resize_with(reference_id + 1, ReferenceBuilder::default);
+        while self.depth < target_depth {
+            self.deepen();
         }
-        let reference = &mut self.references[reference_id];
+        let reference = self.references.entry(reference_id).or_default();
         let meta = reference.metadata.get_or_insert(Metadata {
             start: chunk.start,
             end: chunk.end,
@@ -132,16 +189,9 @@ impl Indexer {
         };
         let bin = reg2bin(beg, end, self.min_shift, self.depth);
         push_chunk(reference.bins.entry(bin).or_default(), chunk);
-        // Window indices are below `max_position >> min_shift`, which the format crates keep
-        // within their coordinate range.
-        let first = (beg >> self.min_shift) as usize;
-        let last = ((end - 1) >> self.min_shift) as usize;
-        if reference.windows.len() <= last {
-            reference.windows.resize(last + 1, None);
-        }
-        for w in &mut reference.windows[first..=last] {
-            w.get_or_insert(chunk.start);
-        }
+        let first = beg >> self.min_shift;
+        let last = (end - 1) >> self.min_shift;
+        reference.record_windows(first, last, chunk.start);
         Ok(())
     }
 
@@ -153,7 +203,7 @@ impl Indexer {
     /// Indexes built from a file, by htslib and by the format crates, use the start of the next
     /// block, which a writer passes here as `to` after flushing.
     pub fn replace_end(&mut self, from: VirtualPosition, to: VirtualPosition) {
-        for reference in &mut self.references {
+        for reference in self.references.values_mut() {
             if let Some(meta) = reference.metadata.as_mut()
                 && meta.end == from
             {
@@ -175,7 +225,7 @@ impl Indexer {
     /// Adds one level to the hierarchy. A bin keeps its genomic span and moves one level down:
     /// its offset within the level is unchanged.
     fn deepen(&mut self) {
-        for reference in &mut self.references {
+        for reference in self.references.values_mut() {
             reference.bins = std::mem::take(&mut reference.bins)
                 .into_iter()
                 .map(|(bin, chunks)| {
@@ -191,42 +241,40 @@ impl Indexer {
     /// Completes the index with at least `reference_count` references and empty auxiliary data.
     pub fn build(self, reference_count: usize) -> Index {
         let depth = self.depth;
-        let mut references: Vec<ReferenceIndex> = self
+        let count = self
             .references
-            .into_iter()
-            .map(|r| {
-                let Some(metadata) = r.metadata else {
-                    return ReferenceIndex::default();
-                };
-                let mut prev = metadata.start;
-                let windows: Vec<VirtualPosition> = r
-                    .windows
-                    .iter()
-                    .map(|w| {
-                        prev = w.unwrap_or(prev);
-                        prev
-                    })
-                    .collect();
-                let bins = r
-                    .bins
-                    .into_iter()
-                    .map(|(bin, chunks)| {
-                        let loffset = usize::try_from(bin_first_window(bin, depth))
-                            .ok()
-                            .and_then(|w| windows.get(w).copied())
-                            .unwrap_or(metadata.start);
-                        (bin, Bin { loffset, chunks })
-                    })
-                    .collect();
-                ReferenceIndex {
-                    bins,
-                    metadata: Some(metadata),
-                }
-            })
-            .collect();
-        if references.len() < reference_count {
-            references.resize_with(reference_count, ReferenceIndex::default);
+            .last_key_value()
+            .map_or(0, |(&id, _)| id + 1)
+            .max(reference_count);
+        let mut references: Vec<ReferenceIndex> = Vec::with_capacity(count);
+        for (id, r) in self.references {
+            references.resize_with(id, ReferenceIndex::default);
+            let ReferenceBuilder {
+                bins,
+                windows,
+                metadata,
+            } = r;
+            let Some(metadata) = metadata else {
+                references.push(ReferenceIndex::default());
+                continue;
+            };
+            let bins = bins
+                .into_iter()
+                .map(|(bin, chunks)| {
+                    let loffset = ReferenceBuilder::window_offset(
+                        &windows,
+                        bin_first_window(bin, depth),
+                        metadata.start,
+                    );
+                    (bin, Bin { loffset, chunks })
+                })
+                .collect();
+            references.push(ReferenceIndex {
+                bins,
+                metadata: Some(metadata),
+            });
         }
+        references.resize_with(count, ReferenceIndex::default);
         Index {
             min_shift: self.min_shift,
             depth,
@@ -264,7 +312,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(indexer.depth(), 6);
-        let bins: Vec<u32> = indexer.references[0].bins.keys().copied().collect();
+        let bins: Vec<u32> = indexer.references[&0].bins.keys().copied().collect();
         let mut expected: Vec<u32> = intervals
             .iter()
             .chain([&(1 << 29, (1 << 29) + 1)])
@@ -279,6 +327,7 @@ mod tests {
                 .add_record(0, Some((1 << 35, (1 << 35) + 1)), true, chunk)
                 .is_err()
         );
+        assert_eq!(indexer.depth(), 6);
         indexer
             .add_record(0, Some(((1 << 35) - 1, 1 << 35)), true, chunk)
             .unwrap();
@@ -294,6 +343,19 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(Indexer::new(14, 11).is_err());
+    }
+
+    #[test]
+    fn large_reference_ids_are_stored_sparsely() {
+        let mut indexer = Indexer::new(14, 5).unwrap();
+        let chunk = Chunk {
+            start: vp(0),
+            end: vp(10),
+        };
+        indexer
+            .add_record(2_000_000_000, Some((0, 10)), true, chunk)
+            .unwrap();
+        assert_eq!(indexer.references.len(), 1);
     }
 
     #[test]
@@ -335,5 +397,121 @@ mod tests {
             index.query_chunks(1, 40_000, 40_001),
             [Chunk::new(vp(30), vp(40))]
         );
+    }
+
+    #[test]
+    fn sparse_high_coordinates_use_sparse_windows() {
+        let mut indexer = Indexer::new(14, 10).unwrap();
+        let high = (1u64 << 43) + 123;
+        indexer
+            .add_record(0, Some((10, 20)), true, Chunk::new(vp(10), vp(20)))
+            .unwrap();
+        indexer
+            .add_record(0, Some((high, high + 50)), true, Chunk::new(vp(20), vp(30)))
+            .unwrap();
+        let index = indexer.build(1);
+        assert_eq!(
+            index.query_chunks(0, high, high + 1),
+            [Chunk::new(vp(20), vp(30))]
+        );
+        let high_bin = reg2bin(high, high + 50, 14, 10);
+        assert_eq!(index.references[0].bins[&high_bin].loffset, vp(20));
+
+        let mut fine = Indexer::new(0, 10).unwrap();
+        let span = 1u64 << 29;
+        fine.add_record(0, Some((0, span)), true, Chunk::new(vp(5), vp(15)))
+            .unwrap();
+        fine.add_record(
+            0,
+            Some((span + 100, span + 101)),
+            true,
+            Chunk::new(vp(15), vp(25)),
+        )
+        .unwrap();
+        let fine_index = fine.build(1);
+        let bin = reg2bin(span + 100, span + 101, 0, 10);
+        assert_eq!(fine_index.references[0].bins[&bin].loffset, vp(15));
+        assert_eq!(
+            fine_index.query_chunks(0, span + 100, span + 101),
+            [Chunk::new(vp(15), vp(25))]
+        );
+    }
+
+    #[test]
+    fn sparse_windows_match_dense_linear_offsets() {
+        let min_shift = 4u8;
+        let depth = 5u8;
+        let records = [
+            (None, Chunk::new(vp(1), vp(2))),
+            (Some((64, 128)), Chunk::new(vp(10), vp(20))),
+            (Some((32, 160)), Chunk::new(vp(20), vp(30))),
+            (Some((400, 410)), Chunk::new(vp(30), vp(40))),
+            (Some((80, 90)), Chunk::new(vp(40), vp(50))),
+            (Some((200, 600)), Chunk::new(vp(50), vp(60))),
+        ];
+        let mut indexer = Indexer::new(min_shift, depth).unwrap();
+        let mut dense: Vec<Option<VirtualPosition>> = Vec::new();
+        for &(iv, chunk) in &records {
+            indexer.add_record(0, iv, true, chunk).unwrap();
+            if let Some((beg, end)) = iv {
+                let first = (beg >> min_shift) as usize;
+                let last = ((end - 1) >> min_shift) as usize;
+                if dense.len() <= last {
+                    dense.resize(last + 1, None);
+                }
+                for w in &mut dense[first..=last] {
+                    w.get_or_insert(chunk.start);
+                }
+            }
+        }
+        let mut prev = vp(1);
+        let filled: Vec<VirtualPosition> = dense
+            .iter()
+            .map(|w| {
+                prev = w.unwrap_or(prev);
+                prev
+            })
+            .collect();
+        let index = indexer.build(1);
+        for (&bin, b) in &index.references[0].bins {
+            let w = bin_first_window(bin, depth) as usize;
+            let expected = filled.get(w).copied().unwrap_or(vp(1));
+            assert_eq!(b.loffset, expected, "bin {bin}, window {w}");
+        }
+    }
+
+    #[test]
+    fn rejects_out_of_range_reference_id() {
+        let mut indexer = Indexer::new(14, 5).unwrap().set_max_depth(7);
+        let chunk = Chunk::new(vp(0), vp(10));
+        for bad_ref in [i32::MAX as usize, usize::MAX] {
+            let err = indexer
+                .add_record(bad_ref, Some((1 << 29, (1 << 29) + 1)), true, chunk)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(indexer.depth(), 5);
+        assert!(indexer.references.is_empty());
+    }
+
+    #[test]
+    fn rejected_out_of_range_record_does_not_mutate_indexer() {
+        let mut indexer = Indexer::new(14, 5).unwrap().set_max_depth(7);
+        indexer
+            .add_record(0, Some((100, 200)), true, Chunk::new(vp(0), vp(10)))
+            .unwrap();
+        let bins_before = indexer.references[&0].bins.clone();
+        let err = indexer
+            .add_record(
+                0,
+                Some((1 << 35, (1 << 35) + 1)),
+                true,
+                Chunk::new(vp(10), vp(20)),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(indexer.depth(), 5);
+        assert_eq!(indexer.references[&0].bins, bins_before);
+        assert_eq!(indexer.references[&0].metadata.unwrap().end, vp(10));
     }
 }

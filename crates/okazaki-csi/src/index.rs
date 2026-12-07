@@ -8,8 +8,8 @@ use std::path::Path;
 use okazaki_bgzf::{Reader as BgzfReader, VirtualPosition, Writer as BgzfWriter};
 
 use crate::binning::{
-    DEFAULT_DEPTH, DEFAULT_MIN_SHIFT, check_parameters, for_each_level_range, level_first_bin,
-    max_position, metadata_bin,
+    DEFAULT_DEPTH, DEFAULT_MIN_SHIFT, bin_count, check_parameters, for_each_level_range,
+    level_first_bin, max_position, metadata_bin,
 };
 use crate::{BinningIndex, Chunk, merge_chunks};
 
@@ -99,6 +99,26 @@ fn read_vpos<R: Read>(r: &mut R) -> io::Result<VirtualPosition> {
     read_u64(r).map(VirtualPosition::from_raw)
 }
 
+fn read_optional_u64<R: Read>(r: &mut R) -> io::Result<Option<u64>> {
+    let mut buf = [0u8; 8];
+    let mut filled = 0;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..]) {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated CSI unplaced record count",
+                ));
+            },
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(u64::from_le_bytes(buf)))
+}
+
 /// Reads a signed 32-bit count or parameter and rejects negative values.
 fn read_count<R: Read>(r: &mut R, what: &str) -> io::Result<usize> {
     let n = i32::from_le_bytes(read_array::<4, _>(r)?);
@@ -158,10 +178,11 @@ impl Index {
     /// # Errors
     ///
     /// Returns [`io::ErrorKind::InvalidData`] if the magic number is not `CSI\x01`, a count is
-    /// negative, or `min_shift` and `depth` are outside the supported limits (see
-    /// [`binning::check_parameters`](crate::binning::check_parameters));
-    /// [`io::ErrorKind::UnexpectedEof`] if the stream ends inside the index body; and any BGZF
-    /// decoding error.
+    /// negative, `min_shift` and `depth` are outside the supported limits (see
+    /// [`binning::check_parameters`](crate::binning::check_parameters)), a bin ID is duplicated
+    /// or out of range, or a metadata pseudo-bin does not have exactly two chunks;
+    /// [`io::ErrorKind::UnexpectedEof`] if the stream ends inside the index body or inside a
+    /// partial trailing unplaced-record count; and any BGZF decoding error.
     pub fn read<R: Read>(mut reader: R) -> io::Result<Self> {
         let magic = read_array::<4, _>(&mut reader)?;
         if &magic == CSI_MAGIC {
@@ -183,6 +204,7 @@ impl Index {
             )));
         };
         check_parameters(min_shift, depth).map_err(|e| invalid(e.to_string()))?;
+        let max_bins = bin_count(depth);
         let meta_bin = metadata_bin(depth);
 
         let l_aux = read_count(reader, "auxiliary data length")?;
@@ -207,7 +229,16 @@ impl Index {
                 for _ in 0..n_chunk {
                     chunks.push(Chunk::new(read_vpos(reader)?, read_vpos(reader)?));
                 }
-                if bin == meta_bin && chunks.len() == 2 {
+                if bin == meta_bin {
+                    if chunks.len() != 2 {
+                        return Err(invalid(format!(
+                            "CSI metadata bin {bin} has {} chunks (expected 2)",
+                            chunks.len()
+                        )));
+                    }
+                    if reference.metadata.is_some() {
+                        return Err(invalid(format!("duplicate CSI metadata bin {bin}")));
+                    }
                     reference.metadata = Some(Metadata {
                         start: chunks[0].start,
                         end: chunks[0].end,
@@ -215,18 +246,24 @@ impl Index {
                         unmapped_record_count: chunks[1].end.as_raw(),
                     });
                 } else {
-                    reference.bins.insert(bin, Bin { loffset, chunks });
+                    if bin >= max_bins {
+                        return Err(invalid(format!(
+                            "CSI bin ID {bin} is out of range for depth {depth}"
+                        )));
+                    }
+                    if reference
+                        .bins
+                        .insert(bin, Bin { loffset, chunks })
+                        .is_some()
+                    {
+                        return Err(invalid(format!("duplicate CSI bin ID {bin}")));
+                    }
                 }
             }
             references.push(reference);
         }
 
-        let mut tail = [0u8; 8];
-        let unplaced_unmapped_count = match reader.read_exact(&mut tail) {
-            Ok(()) => Some(u64::from_le_bytes(tail)),
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => None,
-            Err(e) => return Err(e),
-        };
+        let unplaced_unmapped_count = read_optional_u64(reader)?;
 
         Ok(Self {
             min_shift,
@@ -259,10 +296,32 @@ impl Index {
     /// # Errors
     ///
     /// Returns [`io::ErrorKind::InvalidInput`] if `min_shift` and `depth` are outside the
-    /// supported limits or a count does not fit in a signed 32-bit integer, and any error
-    /// reported by `writer`.
+    /// supported limits, a reference contains the metadata pseudo-bin or an out-of-range bin ID
+    /// in [`ReferenceIndex::bins`], or a count does not fit in a signed 32-bit integer, and any
+    /// error reported by `writer`.
     pub fn write<W: Write>(&self, writer: W) -> io::Result<()> {
         check_parameters(self.min_shift, self.depth)?;
+        let max_bins = bin_count(self.depth);
+        let meta_bin = metadata_bin(self.depth);
+        for r in &self.references {
+            if r.bins.contains_key(&meta_bin) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "CSI reference contains metadata bin {meta_bin} in bins; \
+                         use ReferenceIndex::metadata instead"
+                    ),
+                ));
+            }
+            if let Some(&bin) = r.bins.keys().next_back()
+                && bin >= max_bins
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("CSI bin ID {bin} is out of range for depth {}", self.depth),
+                ));
+            }
+        }
         let mut w = BgzfWriter::new(BufWriter::new(writer));
         w.write_all(CSI_MAGIC)?;
         w.write_all(&i32::from(self.min_shift).to_le_bytes())?;
@@ -271,7 +330,6 @@ impl Index {
         w.write_all(&self.aux)?;
         w.write_all(&count_bytes(self.references.len(), "references")?)?;
 
-        let meta_bin = metadata_bin(self.depth);
         for r in &self.references {
             let n_bin = r.bins.len() + usize::from(r.metadata.is_some());
             w.write_all(&count_bytes(n_bin, "bins")?)?;
@@ -459,5 +517,153 @@ mod tests {
         );
         assert!(index.query_chunks(0, 0, 1).is_empty());
         assert_eq!(index.max_position(), 0);
+    }
+
+    type RawBin<'a> = (u32, u64, &'a [(u64, u64)]);
+
+    fn raw_single_ref(bins: &[RawBin<'_>], tail: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(CSI_MAGIC);
+        out.extend_from_slice(&i32::from(DEFAULT_MIN_SHIFT).to_le_bytes());
+        out.extend_from_slice(&i32::from(DEFAULT_DEPTH).to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&1i32.to_le_bytes());
+        out.extend_from_slice(&(bins.len() as i32).to_le_bytes());
+        for &(bin, loffset, chunks) in bins {
+            out.extend_from_slice(&bin.to_le_bytes());
+            out.extend_from_slice(&loffset.to_le_bytes());
+            out.extend_from_slice(&(chunks.len() as i32).to_le_bytes());
+            for &(start, end) in chunks {
+                out.extend_from_slice(&start.to_le_bytes());
+                out.extend_from_slice(&end.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(tail);
+        out
+    }
+
+    struct InterruptingReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        interrupt_next: bool,
+    }
+
+    impl Read for InterruptingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.interrupt_next = !self.interrupt_next;
+            if self.interrupt_next {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            if self.pos >= self.data.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            buf[0] = self.data[self.pos];
+            self.pos += 1;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn rejects_partial_trailing_unplaced_count() {
+        for partial_len in 1..8 {
+            let raw = raw_single_ref(&[], &vec![0u8; partial_len]);
+            let err = Index::read(raw.as_slice()).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::UnexpectedEof,
+                "len={partial_len}"
+            );
+        }
+
+        let no_tail = raw_single_ref(&[], &[]);
+        let reader = InterruptingReader {
+            data: &no_tail,
+            pos: 0,
+            interrupt_next: false,
+        };
+        assert_eq!(Index::read(reader).unwrap().unplaced_unmapped_count, None);
+
+        let with_tail = raw_single_ref(&[], &42u64.to_le_bytes());
+        let reader = InterruptingReader {
+            data: &with_tail,
+            pos: 0,
+            interrupt_next: false,
+        };
+        assert_eq!(
+            Index::read(reader).unwrap().unplaced_unmapped_count,
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_malformed_and_out_of_range_bins() {
+        let meta_bin = metadata_bin(DEFAULT_DEPTH);
+
+        let dup_regular = raw_single_ref(&[(4681, 0, &[(1, 2)]), (4681, 0, &[(3, 4)])], &[]);
+        assert_eq!(
+            Index::read(dup_regular.as_slice()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let dup_meta = raw_single_ref(
+            &[
+                (meta_bin, 0, &[(1, 2), (3, 4)]),
+                (meta_bin, 0, &[(5, 6), (7, 8)]),
+            ],
+            &[],
+        );
+        assert_eq!(
+            Index::read(dup_meta.as_slice()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        for bad_chunks in [&[][..], &[(1, 2)][..], &[(1, 2), (3, 4), (5, 6)][..]] {
+            let raw = raw_single_ref(&[(meta_bin, 0, bad_chunks)], &[]);
+            assert_eq!(
+                Index::read(raw.as_slice()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+
+        for bad_bin in [bin_count(DEFAULT_DEPTH), meta_bin + 1, u32::MAX] {
+            let raw = raw_single_ref(&[(bad_bin, 0, &[(1, 2)])], &[]);
+            assert_eq!(
+                Index::read(raw.as_slice()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn write_rejects_metadata_and_out_of_range_bins() {
+        let meta_bin = metadata_bin(DEFAULT_DEPTH);
+
+        let mut with_meta_in_bins = sample();
+        with_meta_in_bins.references[0]
+            .bins
+            .insert(meta_bin, Bin::default());
+        assert_eq!(
+            with_meta_in_bins.write(Vec::new()).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let mut without_metadata_field = sample();
+        without_metadata_field.references[0].metadata = None;
+        without_metadata_field.references[0]
+            .bins
+            .insert(meta_bin, Bin::default());
+        assert_eq!(
+            without_metadata_field.write(Vec::new()).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let mut out_of_range = sample();
+        out_of_range.references[0]
+            .bins
+            .insert(bin_count(DEFAULT_DEPTH), Bin::default());
+        assert_eq!(
+            out_of_range.write(Vec::new()).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }

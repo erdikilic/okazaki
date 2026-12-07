@@ -37,23 +37,26 @@ pub fn check_parameters(min_shift: u8, depth: u8) -> io::Result<()> {
     Ok(())
 }
 
-/// ID of the first bin on `level` (the root is level 0).
+/// ID of the first bin on `level` (the root is level 0), saturating at `u32::MAX`.
 #[inline]
 pub(crate) fn level_first_bin(level: u8) -> u32 {
-    (((1u64 << (3 * u32::from(level))) - 1) / 7) as u32
+    1u64.checked_shl(3 * u32::from(level))
+        .and_then(|n| u32::try_from((n - 1) / 7).ok())
+        .unwrap_or(u32::MAX)
 }
 
-/// Returns the number of regular bins for `depth`: `((1 << 3 * (depth + 1)) - 1) / 7`.
+/// Returns the number of regular bins for `depth`: `((1 << 3 * (depth + 1)) - 1) / 7`,
+/// saturating at `u32::MAX` when `depth > `[`MAX_DEPTH`].
 ///
 /// Valid bin IDs are `0..bin_count(depth)`.
 pub fn bin_count(depth: u8) -> u32 {
-    level_first_bin(depth + 1)
+    level_first_bin(depth.saturating_add(1))
 }
 
 /// Returns the ID of the metadata pseudo-bin for `depth`: [`bin_count`]` + 1` (37450 for the
-/// BAI depth of 5).
+/// BAI depth of 5), saturating at `u32::MAX` when `depth > `[`MAX_DEPTH`].
 pub fn metadata_bin(depth: u8) -> u32 {
-    bin_count(depth) + 1
+    bin_count(depth).saturating_add(1)
 }
 
 /// Returns the exclusive upper bound on coordinates addressable with `min_shift` and `depth`:
@@ -64,10 +67,11 @@ pub fn max_position(min_shift: u8, depth: u8) -> u64 {
 }
 
 /// Returns the smallest depth whose coordinate range, with bins of `2^min_shift` bases at the
-/// lowest level, covers `length` bases.
+/// lowest level, covers `length` bases, capped by [`MAX_DEPTH`] and [`MAX_TOTAL_SHIFT`].
 pub fn depth_for_length(min_shift: u8, length: u64) -> u8 {
     let mut depth = 0u8;
-    while u32::from(min_shift) + 3 * u32::from(depth) < 63
+    while depth < MAX_DEPTH
+        && u32::from(min_shift) + 3 * (u32::from(depth) + 1) <= MAX_TOTAL_SHIFT
         && max_position(min_shift, depth) < length
     {
         depth += 1;
@@ -77,7 +81,13 @@ pub fn depth_for_length(min_shift: u8, length: u64) -> u8 {
 
 /// Computes the smallest bin containing `[beg, end)`. An empty interval is treated as the
 /// single position `beg`.
+///
+/// Returns `0` if `min_shift` and `depth` are outside the limits of [`check_parameters`] or
+/// if `beg` is at or beyond [`max_position`]`(min_shift, depth)`.
 pub fn reg2bin(beg: u64, end: u64, min_shift: u8, depth: u8) -> u32 {
+    if check_parameters(min_shift, depth).is_err() || beg >= max_position(min_shift, depth) {
+        return 0;
+    }
     let end = end.saturating_sub(1).max(beg);
     let mut shift = u32::from(min_shift);
     for level in (1..=depth).rev() {
@@ -91,8 +101,8 @@ pub fn reg2bin(beg: u64, end: u64, min_shift: u8, depth: u8) -> u32 {
 
 /// Computes all bins overlapping `[beg, end)`, level by level starting with bin `0`.
 ///
-/// Returns an empty vector when `beg >= end`; `end` is clamped to
-/// [`max_position`]`(min_shift, depth)`.
+/// Returns an empty vector when `beg >= end` or when `min_shift` and `depth` are outside the
+/// limits of [`check_parameters`]; `end` is clamped to [`max_position`]`(min_shift, depth)`.
 pub fn reg2bins(beg: u64, end: u64, min_shift: u8, depth: u8) -> Vec<u32> {
     let mut bins = Vec::new();
     for_each_level_range(beg, end, min_shift, depth, |first, last| {
@@ -110,6 +120,9 @@ pub(crate) fn for_each_level_range(
     depth: u8,
     mut f: impl FnMut(u32, u32),
 ) {
+    if check_parameters(min_shift, depth).is_err() {
+        return;
+    }
     let end = end.min(max_position(min_shift, depth));
     if beg >= end {
         return;
@@ -199,5 +212,46 @@ mod tests {
         assert!(check_parameters(14, MAX_DEPTH + 1).is_err());
         assert!(check_parameters(40, 8).is_err());
         assert_eq!(max_position(62, 0), 1 << 62);
+    }
+
+    #[test]
+    fn depth_for_length_respects_parameter_limits() {
+        assert_eq!(depth_for_length(0, u64::MAX), MAX_DEPTH);
+        assert_eq!(depth_for_length(14, u64::MAX), MAX_DEPTH);
+        assert_eq!(depth_for_length(40, u64::MAX), 7);
+        assert_eq!(depth_for_length(62, u64::MAX), 0);
+        assert_eq!(depth_for_length(63, u64::MAX), 0);
+        for min_shift in 0..=62 {
+            let depth = depth_for_length(min_shift, u64::MAX);
+            assert!(check_parameters(min_shift, depth).is_ok());
+        }
+    }
+
+    #[test]
+    fn reg2bin_handles_out_of_range_and_invalid_parameters() {
+        let max = max_position(14, 5);
+        assert_eq!(reg2bin(max, max + 1, 14, 5), 0);
+        assert_eq!(reg2bin(max + (1 << 14), max + (1 << 14) + 1, 14, 5), 0);
+        assert_eq!(reg2bin(max - 1, max + 1, 14, 5), 0);
+        assert_eq!(reg2bin(u64::MAX, u64::MAX, 14, 5), 0);
+        assert_eq!(reg2bin(0, 1, 14, MAX_DEPTH + 1), 0);
+        assert_eq!(reg2bin(0, 1, 14, u8::MAX), 0);
+        assert_eq!(reg2bin(0, 1, 60, 5), 0);
+        assert_ne!(
+            reg2bin(max + (1 << 14), max + (1 << 14) + 1, 14, 5),
+            metadata_bin(5)
+        );
+    }
+
+    #[test]
+    fn invalid_parameters_do_not_overflow_bin_queries() {
+        assert_eq!(bin_count(MAX_DEPTH + 1), u32::MAX);
+        assert_eq!(bin_count(22), u32::MAX);
+        assert_eq!(bin_count(u8::MAX), u32::MAX);
+        assert_eq!(metadata_bin(u8::MAX), u32::MAX);
+        assert!(reg2bins(0, 100, 14, MAX_DEPTH + 1).is_empty());
+        assert!(reg2bins(0, 100, 14, 22).is_empty());
+        assert!(reg2bins(0, 100, 14, u8::MAX).is_empty());
+        assert!(reg2bins(0, 100, 60, 5).is_empty());
     }
 }
