@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.0 - 2026-12-07
+
+### Added
+
+  * `gzi::IndexedReader`: `Read`, `BufRead` and `Seek` over BGZF with a `.gzi` index.
+  * `parallel_gz::DeliveryMode::Auto` and `ParallelGzConfig::set_redecode_threshold`.
+  * `gz::ThreadedReader` implements `BufRead`.
+
+### Changed
+
+  * `parallel_gz` defaults to `DeliveryMode::Auto`: it samples the first 64 KiB and picks
+    `Redecode` or `Resolve`. It runs in parallel from 2 threads (was 3).
+  * With `Redecode`, `symbol_memory_bytes` also bounds the output of delivered chunks.
+  * `gzi::Index::build` skips empty blocks, so indexes match `bgzip -i`.
+  * `gz::Reader` reports corrupt data and CRC/size mismatches as `InvalidData`.
+
+### Performance
+
+  * Faster parallel gzip decoding, and faster BGZF reading and writing.
+
 ## 0.1.1 - 2026-12-07
 
 ### Changed

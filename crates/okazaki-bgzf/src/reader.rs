@@ -38,26 +38,9 @@ pub(crate) fn read_frame_into_slice<R: Read>(
     }
 
     // Fast-path canonical 18-byte header, or read extended XLEN if needed.
-    let info = if dst[0] == 0x1f
-        && dst[1] == 0x8b
-        && dst[2] == 0x08
-        && dst[3] == 0x04
-        && dst[10] == 0x06
-        && dst[11] == 0x00
-        && dst[12] == b'B'
-        && dst[13] == b'C'
-        && dst[14] == 0x02
-        && dst[15] == 0x00
-    {
-        let block_size = usize::from(u16::from_le_bytes([dst[16], dst[17]])) + 1;
-        if block_size < BGZF_HEADER_SIZE + BGZF_TRAILER_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid BGZF BSIZE",
-            ));
-        }
+    let info = if let Some(res) = crate::format::parse_canonical_header_bsize(dst) {
         crate::format::HeaderInfo {
-            block_size,
+            block_size: res?,
             cdata_offset: BGZF_HEADER_SIZE,
         }
     } else {
@@ -216,6 +199,35 @@ impl<R> Reader<R> {
             VirtualPosition::new(self.next_cpos, 0).unwrap_or(VirtualPosition::MAX)
         }
     }
+
+    /// Returns `(data_pos, data_len)` when a valid inflated block is currently buffered.
+    #[inline]
+    pub(crate) fn buffered_window(&self) -> Option<(usize, usize)> {
+        if self.data_len > 0 && self.failed.is_none() {
+            Some((self.data_pos, self.data_len))
+        } else {
+            None
+        }
+    }
+
+    /// Moves the read cursor inside the currently buffered block.
+    #[inline]
+    pub(crate) fn set_data_pos(&mut self, pos: usize) {
+        debug_assert!(pos <= self.data_len);
+        self.data_pos = pos;
+    }
+
+    /// Number of unread bytes currently buffered in `data_buf`.
+    #[inline]
+    pub(crate) fn available(&self) -> usize {
+        self.data_len - self.data_pos
+    }
+
+    /// Returns `true` if the reader is in a failed state after a read or seek error.
+    #[inline]
+    pub(crate) fn is_failed(&self) -> bool {
+        self.failed.is_some()
+    }
 }
 
 impl<R: Read> Reader<R> {
@@ -337,6 +349,21 @@ impl<R: Read> Read for Reader<R> {
             return Ok(());
         }
         while !buf.is_empty() {
+            if self.data_pos >= self.data_len && buf.len() >= BGZF_MAX_ISIZE {
+                match self.next_block_into(Some(buf))? {
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF while reading BGZF stream",
+                        ));
+                    },
+                    Some(0) => continue,
+                    Some(isize) => {
+                        buf = &mut buf[isize..];
+                        continue;
+                    },
+                }
+            }
             let src = self.fill_buf()?;
             if src.is_empty() {
                 return Err(io::Error::new(
@@ -397,5 +424,21 @@ impl<R: Read + Seek> Reader<R> {
             self.data_pos = upos;
         }
         Ok(pos)
+    }
+
+    /// Reads the frame header and trailer of the BGZF block at compressed offset `cpos` without
+    /// inflating it, returning `Ok(Some((block_size, isize)))` or `Ok(None)` at EOF.
+    ///
+    /// Restores the underlying stream to compressed offset 0 before returning on success.
+    pub(crate) fn inspect_block_at(&mut self, cpos: u64) -> io::Result<Option<(usize, usize)>> {
+        self.inner.seek(SeekFrom::Start(cpos))?;
+        let Some((block_size, _)) = read_frame_into_slice(&mut self.inner, &mut self.raw_buf)?
+        else {
+            self.inner.seek(SeekFrom::Start(0))?;
+            return Ok(None);
+        };
+        let (_, isize) = parse_trailer(&self.raw_buf[..block_size])?;
+        self.inner.seek(SeekFrom::Start(0))?;
+        Ok(Some((block_size, isize)))
     }
 }

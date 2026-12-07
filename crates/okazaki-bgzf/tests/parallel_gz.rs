@@ -15,7 +15,11 @@ use okazaki_bgzf::parallel_gz::{
     decompress_file_parallel_with_config,
 };
 
-const MODES: [DeliveryMode; 2] = [DeliveryMode::Resolve, DeliveryMode::Redecode];
+const MODES: [DeliveryMode; 3] = [
+    DeliveryMode::Resolve,
+    DeliveryMode::Redecode,
+    DeliveryMode::Auto,
+];
 
 /// Asserts that two decodes of the same file agree: the same result or error, and the same
 /// output.
@@ -33,8 +37,10 @@ fn assert_same_outcome(a: &io::Result<bool>, a_out: &[u8], b: &io::Result<bool>,
     }
 }
 
+/// Small chunks, in `Resolve` unless a test sets another mode: the default `Auto` would pick
+/// `Redecode` for some test data and leave `Resolve` without coverage.
 fn small_config() -> ParallelGzConfig {
-    let mut cfg = ParallelGzConfig::default();
+    let mut cfg = ParallelGzConfig::default().set_delivery_mode(DeliveryMode::Resolve);
     cfg = cfg.set_min_parallel_bytes(0);
     cfg = cfg.set_chunk_compressed_bytes(256 << 10);
     cfg = cfg.set_min_chunk_bytes(64 << 10);
@@ -303,6 +309,48 @@ fn zero_padding_after_last_member_is_accepted() {
     assert!(run.result.unwrap());
 }
 
+/// A member followed by bytes that the file ends in: the parallel decoder reports the same
+/// error kind as the sequential `gz::Reader`, `UnexpectedEof` for fewer bytes than a gzip header
+/// needs (both read the 10-byte fixed header before checking it) or a header cut short inside
+/// an optional field, and `InvalidData` for other bytes.
+#[test]
+fn bytes_after_last_member_error_like_sequential_reader() {
+    let raw = fastq_text(81, 6 << 20);
+    let member = gz_member(&raw, 6);
+    let tails: [(&str, &[u8], io::ErrorKind); 6] = [
+        ("magic", &[0x1f], io::ErrorKind::UnexpectedEof),
+        (
+            "fixed_header",
+            &[0x1f, 0x8b, 0x08, 0, 0],
+            io::ErrorKind::UnexpectedEof,
+        ),
+        ("short_garbage", &[0x1f, 0x8c], io::ErrorKind::UnexpectedEof),
+        (
+            "name",
+            &[0x1f, 0x8b, 0x08, 0x08, 0, 0, 0, 0, 0, 0xff, b'n'],
+            io::ErrorKind::UnexpectedEof,
+        ),
+        ("garbage", b"not a gzip member", io::ErrorKind::InvalidData),
+        (
+            "reserved_flags",
+            &[0x1f, 0x8b, 0x08, 0xe0, 0, 0, 0, 0, 0, 0xff, 0, 0],
+            io::ErrorKind::InvalidData,
+        ),
+    ];
+    for (name, tail, kind) in tails {
+        let file = [member.as_slice(), tail].concat();
+        let path = tmp_file(&format!("tail_{name}.gz"), &file);
+        let mut sequential =
+            okazaki_bgzf::gz::Reader::new(io::BufReader::new(std::fs::File::open(&path).unwrap()));
+        let seq_err = io::Read::read_to_end(&mut sequential, &mut Vec::new()).unwrap_err();
+        assert_eq!(seq_err.kind(), kind, "{name}: sequential {seq_err}");
+        let (r, _) = run_buffered(&path, 4, &small_config());
+        let err = r.unwrap_err();
+        assert_eq!(err.kind(), kind, "{name}: parallel {err}");
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 #[test]
 fn trailing_garbage_after_last_member_is_an_error() {
     let raw = fastq_text(4, 2 << 20);
@@ -504,12 +552,12 @@ fn run_heavy_data_decodes_with_bounded_markers() {
 }
 
 /// The coordinating thread may itself be a worker of the pool, even of the smallest pool
-/// decoded in parallel (three threads).
+/// decoded in parallel (two threads).
 #[test]
 fn decode_from_inside_the_pool() {
     let raw = fastq_text(80, 6 << 20);
     let path = tmp_file("inside_pool.gz", &gz_member(&raw, 6));
-    for (threads, mode) in [3, 4].into_iter().flat_map(|t| MODES.map(|m| (t, m))) {
+    for (threads, mode) in [2, 3, 4].into_iter().flat_map(|t| MODES.map(|m| (t, m))) {
         let pool = pool(threads);
         let inner = Arc::clone(&pool);
         let cfg = small_config().set_delivery_mode(mode);
@@ -536,7 +584,7 @@ fn reader_decodes_in_parallel_or_falls_back_to_sequential() {
 
     for mode in MODES {
         let cfg = small_config().set_delivery_mode(mode);
-        for (threads, parallel) in [(4, true), (2, false)] {
+        for (threads, parallel) in [(4, true), (2, true), (1, false)] {
             let mut reader = okazaki_bgzf::parallel_gz::Reader::from_path_with_config(
                 &path,
                 &pool(threads),
@@ -579,7 +627,7 @@ fn reader_used_concurrently_from_inside_its_own_pool_does_not_deadlock() {
     let (tx, rx) = std::sync::mpsc::channel();
     let expected_len = raw.len();
     std::thread::spawn(move || {
-        for threads in [2usize, 3] {
+        for threads in [1usize, 2, 3] {
             let pool = pool(threads);
             let cfg = small_config();
             let results: Vec<(bool, usize)> = pool.install(|| {
@@ -609,7 +657,7 @@ fn reader_used_concurrently_from_inside_its_own_pool_does_not_deadlock() {
             });
             for (parallel, len) in results {
                 assert_eq!(len, expected_len);
-                assert_eq!(parallel, threads >= 3);
+                assert_eq!(parallel, threads >= 2);
             }
         }
         let _ = tx.send(());

@@ -124,8 +124,16 @@ impl<R: Read + Send + 'static> Read for MultithreadedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let src = self.fill_buf()?;
         let n = src.len().min(buf.len());
+        let drained = n == src.len();
         buf[..n].copy_from_slice(&src[..n]);
         self.consume(n);
+        if drained && self.has_batch {
+            self.has_batch = false;
+            self.pos = 0;
+            if let Some(prev) = self.inner.current.take() {
+                self.inner.recycle(prev);
+            }
+        }
         Ok(n)
     }
 

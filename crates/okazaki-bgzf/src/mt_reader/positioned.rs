@@ -53,15 +53,18 @@ use super::batch_reader::{BatchReader, Engine};
 use super::framer::{Frame, frame_block, truncated_block};
 use crate::codec::Decoder;
 use crate::format::{
-    BGZF_MAX_BLOCK_SIZE, BGZF_MAX_ISIZE, BGZF_TRAILER_SIZE, missing_eof_block, parse_trailer,
+    BGZF_HEADER_SIZE, BGZF_MAX_BLOCK_SIZE, BGZF_MAX_ISIZE, BGZF_TRAILER_SIZE, missing_eof_block,
+    parse_trailer,
 };
 use crate::spawn_named;
 
 /// Bytes past the end of a job's owned range that can belong to the last block it owns.
 const LOOKAHEAD: usize = BGZF_MAX_BLOCK_SIZE;
-/// Bytes read past the end of the owned range up front; the rest of a last block reaching
-/// further is read when its header shows its size.
-const INITIAL_LOOKAHEAD: usize = 4 << 10;
+/// Startup probe size read once from the start of the file to estimate compression ratio and
+/// average compressed block size without inflating.
+const PROBE_BYTES: usize = 128 << 10;
+/// Fallback average compressed block size when the startup probe contains no complete data block.
+const INITIAL_AVG_BLOCK_CSIZE: usize = BGZF_MAX_BLOCK_SIZE / 2;
 /// Alignment, and smallest size, of range sizes chosen from the compression ratio.
 const RANGE_ALIGN: u64 = 4 << 10;
 /// Largest compressed range size.
@@ -127,6 +130,41 @@ pub(super) struct PositionedFile {
     base: u64,
     /// Length of the file past `base` when the reader was built.
     len: u64,
+    /// Estimated inflated-to-compressed ratio from the startup probe.
+    initial_ratio: f64,
+    /// Estimated average compressed block size in bytes from the startup probe.
+    initial_avg_block_csize: usize,
+}
+
+/// Walks complete BGZF headers and trailers in `buf` without inflating to estimate the initial
+/// compression ratio and average compressed block size.
+fn sample_bgzf_probe(buf: &[u8]) -> (f64, usize) {
+    let mut pos = 0usize;
+    let mut total_csize = 0u64;
+    let mut total_isize = 0u64;
+    let mut data_blocks = 0usize;
+    while pos < buf.len() {
+        match frame_block(&buf[pos..]) {
+            Ok(Frame::Complete { len, .. }) => {
+                let Ok((_, isize)) = parse_trailer(&buf[pos..pos + len]) else {
+                    break;
+                };
+                if isize > 0 {
+                    total_csize += len as u64;
+                    total_isize += isize as u64;
+                    data_blocks += 1;
+                }
+                pos += len;
+            },
+            Ok(Frame::NeedMore(_)) | Err(_) => break,
+        }
+    }
+    if data_blocks == 0 || total_csize == 0 {
+        return (INITIAL_RATIO, INITIAL_AVG_BLOCK_CSIZE);
+    }
+    let ratio = (total_isize as f64 / total_csize as f64).clamp(0.01, 1024.0);
+    let avg_csize = ((total_csize as usize) / data_blocks).clamp(1, BGZF_MAX_BLOCK_SIZE);
+    (ratio, avg_csize)
 }
 
 impl PositionedFile {
@@ -140,15 +178,21 @@ impl PositionedFile {
         }
         let mut handle = file;
         let base = handle.stream_position().ok()?;
+        let len = meta.len().saturating_sub(base);
         let source = Source::new(file.try_clone().ok()?);
-        let probed = source.read_at(&mut [0u8; 1], base);
+        let probe_len = (PROBE_BYTES as u64).min(len.max(1)) as usize;
+        let mut probe_buf = vec![0u8; probe_len];
+        let probed = source.read_at(&mut probe_buf, base);
         #[cfg(windows)]
         handle.seek(io::SeekFrom::Start(base)).ok()?;
-        probed.ok()?;
+        let n = probed.ok()?;
+        let (initial_ratio, initial_avg_block_csize) = sample_bgzf_probe(&probe_buf[..n]);
         Some(Self {
             source,
             base,
-            len: meta.len().saturating_sub(base),
+            len,
+            initial_ratio,
+            initial_avg_block_csize,
         })
     }
 }
@@ -186,6 +230,8 @@ struct Job {
     own_end: u64,
     /// End of the range the job belongs to.
     end: u64,
+    /// Bytes past `own_end` fetched in the initial positioned read to cover the trailing block.
+    initial_lookahead: usize,
 }
 
 /// How a job's framing ended.
@@ -313,12 +359,13 @@ fn read_range(
         known,
         own_end,
         end,
+        initial_lookahead,
     } = *job;
     let Scratch { buf, decoder } = scratch;
     let owned = usize::try_from(own_end - start).unwrap_or(usize::MAX);
     let max_want = owned.saturating_add(LOOKAHEAD);
     let offset = shared.base + start;
-    let want = owned.saturating_add(INITIAL_LOOKAHEAD);
+    let want = owned.saturating_add(initial_lookahead).min(max_want);
     let (mut filled, mut eof) = match read_window(&shared.source, offset, 0, want, buf) {
         Ok(r) => r,
         Err(e) => return (known.then_some(start), start, Next::Error(e)),
@@ -357,8 +404,15 @@ fn read_range(
             Err(e) => break Next::Error(e),
             Ok(Frame::NeedMore(_)) if eof => break Next::Error(truncated_block()),
             Ok(Frame::NeedMore(need)) => {
+                // When the header itself is incomplete, expand to a full block so the header and
+                // its body arrive together in one follow-up read.
+                let expand = if need <= BGZF_HEADER_SIZE {
+                    BGZF_MAX_BLOCK_SIZE
+                } else {
+                    need
+                };
                 // A block starting before `own_end` ends within `max_want`.
-                let want = pos.saturating_add(need).min(max_want);
+                let want = pos.saturating_add(expand).min(max_want);
                 if want <= filled {
                     break Next::Continue(abs);
                 }
@@ -411,6 +465,7 @@ struct JobSpec {
     known: bool,
     own_end: u64,
     end: u64,
+    initial_lookahead: usize,
 }
 
 fn clear_batch(slot: &mut BatchSlot) {
@@ -428,6 +483,7 @@ fn execute(shared: &Shared, job: Job, scratch: &mut Scratch) -> Outcome {
         known,
         own_end,
         end,
+        initial_lookahead,
     } = job;
     clear_batch(&mut slot);
     if shared.aborted.load(Ordering::Relaxed) {
@@ -444,6 +500,7 @@ fn execute(shared: &Shared, job: Job, scratch: &mut Scratch) -> Outcome {
         known,
         own_end,
         end,
+        initial_lookahead,
     };
     let res = catch_unwind(AssertUnwindSafe(|| {
         read_range(shared, &mut slot, &spec, scratch)
@@ -505,6 +562,8 @@ pub(super) struct Positioned<R> {
     job_rx: Receiver<Job>,
     /// Whether the coordinator runs queued jobs while it waits on a thread outside the pool.
     help: bool,
+    /// Number of dedicated workers or pool threads executing queued jobs.
+    runners: usize,
     /// Buffers of the jobs the coordinator runs.
     scratch: Option<Scratch>,
     /// Result channel of the pool tasks.
@@ -513,6 +572,12 @@ pub(super) struct Positioned<R> {
     done_rx: Receiver<Outcome>,
     recycle_rx: Receiver<BatchSlot>,
     free: Vec<BatchSlot>,
+    /// Total batch slots allocated so far, capped at `max_slots`.
+    created_slots: usize,
+    max_slots: usize,
+    slot_capacity: usize,
+    slot_blocks_per_batch: usize,
+    scanner: ScannerCell,
     entries: VecDeque<Entry>,
     next_id: u64,
     /// Start of the next range to create.
@@ -531,6 +596,8 @@ pub(super) struct Positioned<R> {
     target_inflated: f64,
     /// Moving average of inflated bytes per compressed byte.
     ratio: f64,
+    /// Moving average of compressed bytes per data block.
+    avg_block_csize: f64,
     require_eof_block: bool,
     #[cfg(feature = "rayon")]
     help_pool: Option<Arc<rayon::ThreadPool>>,
@@ -545,9 +612,9 @@ impl<R> BatchReader<R> {
     ) -> Self {
         let threads = config.workers.max(1);
         let blocks_per_batch = config.blocks_per_batch.max(1);
-        // Two entries per thread keep every thread busy while results wait for the consumer in
-        // stream order; the extra entries cover continuations and the head's own job.
-        let window = 2 * threads + 4;
+        // Enough entries ahead of the consumer to keep every thread busy while results wait in
+        // stream order, without multiplying memory footprint at high thread counts.
+        let window = (threads + threads / 2 + 4).max(8);
         #[cfg(feature = "rayon")]
         let pool = config.pool;
         #[cfg(feature = "rayon")]
@@ -558,17 +625,13 @@ impl<R> BatchReader<R> {
         // the batch the consumer holds, and one for a continuation; with a pool, one more per
         // thread for consumers holding `OwnedBatch`es on the pool.
         let slots = window + 3 + held_by_pool;
-        // Ranges are sized for `target` inflated bytes, a full batch of the streaming engine. A
-        // batch buffer holds half as much again, so a range whose blocks inflate to more than
-        // the observed ratio predicts rarely needs a continuation job; the buffer still takes
-        // less memory than a streaming one with its compressed bytes.
+        // Ranges are sized for `target` inflated bytes, plus two full blocks of headroom so
+        // slight ratio overshoot fits without spawning a continuation job.
         let target = blocks_per_batch * BGZF_MAX_ISIZE;
-        let capacity = target + target / 2;
-        let free = (0..slots)
-            .map(|_| BatchSlot::without_raw(capacity, blocks_per_batch, &scanner))
-            .collect();
+        let capacity = target + 2 * BGZF_MAX_ISIZE;
+        let free = Vec::with_capacity(slots);
         let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<BatchSlot>(slots);
-        let (done_tx, done_rx) = crossbeam_channel::unbounded::<Outcome>();
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<Outcome>(slots);
 
         let shared = Arc::new(Shared {
             source: file.source,
@@ -578,7 +641,7 @@ impl<R> BatchReader<R> {
             aborted: AtomicBool::new(false),
         });
 
-        let (job_tx, job_rx) = crossbeam_channel::unbounded::<Job>();
+        let (job_tx, job_rx) = crossbeam_channel::bounded::<Job>(slots);
         #[cfg(feature = "rayon")]
         let (exec, runners) = match &pool {
             Some(pool) => (Exec::Rayon(Arc::clone(pool)), pool.current_num_threads()),
@@ -586,9 +649,10 @@ impl<R> BatchReader<R> {
         };
         #[cfg(not(feature = "rayon"))]
         let (exec, runners) = (spawn_workers(threads, &shared, &job_rx, &done_tx), threads);
-        // A coordinator outside the pool runs jobs only on a CPU the runners leave free, so it
-        // never competes with them for a CPU.
-        let help = runners < std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        // A coordinator outside the pool helps run queued jobs only when workers leave CPUs free
+        // and the machine is not at high SMT saturation.
+        let avail_cpus = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let help = runners < avail_cpus && !(avail_cpus >= 16 && runners >= avail_cpus / 2);
 
         let mut engine = Positioned {
             inner: Some(inner),
@@ -597,12 +661,18 @@ impl<R> BatchReader<R> {
             job_tx: Some(job_tx),
             job_rx,
             help,
+            runners,
             scratch: None,
             #[cfg(feature = "rayon")]
             done_tx,
             done_rx,
             recycle_rx,
             free,
+            created_slots: 0,
+            max_slots: slots,
+            slot_capacity: capacity,
+            slot_blocks_per_batch: blocks_per_batch,
+            scanner: Arc::clone(&scanner),
             entries: VecDeque::with_capacity(window + 1),
             next_id: 0,
             next_range: 0,
@@ -614,7 +684,8 @@ impl<R> BatchReader<R> {
             window,
             range_bytes: config.range_bytes.map(|b| b.clamp(1, MAX_RANGE)),
             target_inflated: target as f64,
-            ratio: INITIAL_RATIO,
+            ratio: file.initial_ratio,
+            avg_block_csize: file.initial_avg_block_csize as f64,
             require_eof_block: config.require_eof_block,
             #[cfg(feature = "rayon")]
             help_pool: pool.clone(),
@@ -660,6 +731,30 @@ fn spawn_workers(
 }
 
 impl<R> Positioned<R> {
+    /// Returns a batch buffer directly to the coordinator's free list on the consumer thread.
+    #[inline]
+    pub(super) fn recycle_slot(&mut self, slot: BatchSlot) {
+        self.free.push(slot);
+    }
+
+    #[inline]
+    fn available_slots(&self) -> usize {
+        self.free.len() + (self.max_slots - self.created_slots)
+    }
+
+    fn take_slot(&mut self) -> BatchSlot {
+        if let Some(slot) = self.free.pop() {
+            return slot;
+        }
+        debug_assert!(self.created_slots < self.max_slots);
+        self.created_slots += 1;
+        BatchSlot::without_raw(
+            self.slot_capacity,
+            self.slot_blocks_per_batch,
+            &self.scanner,
+        )
+    }
+
     /// Returns the next batch in stream order, which can be empty, `Ok(None)` at the end of the
     /// input, or the first error in stream order.
     pub(super) fn next_slot(&mut self) -> io::Result<Option<BatchSlot>> {
@@ -717,6 +812,18 @@ impl<R> Positioned<R> {
         }
         if let Some(claimed) = claimed {
             self.observe_ratio(end_pos - claimed, slot.inflated.data_len);
+        }
+        let mut data_blocks = 0usize;
+        let mut csum = 0usize;
+        for b in &slot.inflated.blocks {
+            if b.data_len > 0 {
+                data_blocks += 1;
+                csum += b.compressed_size as usize;
+            }
+        }
+        if data_blocks > 0 {
+            let avg = (csum as f64 / data_blocks as f64).clamp(1.0, BGZF_MAX_BLOCK_SIZE as f64);
+            self.avg_block_csize += 0.25 * (avg - self.avg_block_csize);
         }
         match next {
             Next::RangeEnd => {},
@@ -823,21 +930,31 @@ impl<R> Positioned<R> {
         }
     }
 
+    fn initial_lookahead(&self) -> usize {
+        let raw = ((self.avg_block_csize as usize) * 5) / 4;
+        let aligned = raw.div_ceil(4096).saturating_mul(4096);
+        aligned.clamp(4096, BGZF_MAX_BLOCK_SIZE)
+    }
+
     /// Starts jobs for entries in order while batch buffers are free, keeping one spare buffer
     /// for the head entry.
     fn dispatch(&mut self) {
-        if self.entries.front().is_some_and(|e| e.job.is_none()) && self.free.is_empty() {
+        if self.entries.front().is_some_and(|e| e.job.is_none())
+            && self.free.is_empty()
+            && self.created_slots == self.max_slots
+        {
             self.reclaim_slot_for_head();
         }
+        let lookahead = self.initial_lookahead();
         for i in 0..self.entries.len() {
             if self.entries[i].job.is_some() {
                 continue;
             }
             let reserve = usize::from(i > 0);
-            if self.free.len() <= reserve {
+            if self.available_slots() <= reserve {
                 break;
             }
-            let slot = self.free.pop().expect("free buffer");
+            let slot = self.take_slot();
             let id = self.next_id;
             self.next_id += 1;
             let range = self.range_size();
@@ -855,6 +972,7 @@ impl<R> Positioned<R> {
                 known: e.known,
                 own_end,
                 end: e.end,
+                initial_lookahead: lookahead,
             };
             self.spawn(job);
         }
@@ -958,12 +1076,24 @@ impl<R> Positioned<R> {
                 }
             }
         }
-        if self.help && self.run_queued() {
+        if self.help
+            && (self.runners <= 2 || self.job_rx.len() > self.runners / 2)
+            && self.run_queued()
+        {
             return;
         }
-        let ev = crossbeam_channel::select! {
-            recv(self.done_rx) -> m => m.map_or(Event::Closed, Event::Done),
-            recv(self.recycle_rx) -> s => s.map_or(Event::Closed, Event::Slot),
+        // When spare buffers exist or every queued entry already has a running job, only `done_rx`
+        // can advance the head, avoiding the overhead of a two-channel `select!`.
+        let ev = if self.free.len() > 1
+            || self.created_slots < self.max_slots
+            || self.entries.iter().all(|e| e.job.is_some())
+        {
+            self.done_rx.recv().map_or(Event::Closed, Event::Done)
+        } else {
+            crossbeam_channel::select! {
+                recv(self.done_rx) -> m => m.map_or(Event::Closed, Event::Done),
+                recv(self.recycle_rx) -> s => s.map_or(Event::Closed, Event::Slot),
+            }
         };
         self.handle(ev);
     }

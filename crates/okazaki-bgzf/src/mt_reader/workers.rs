@@ -3,7 +3,6 @@
 
 #[cfg(feature = "rayon")]
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -115,11 +114,13 @@ impl<R: Read + Send + 'static> BatchReader<R> {
             framer.into_inner()
         });
 
+        let ring_cap = (inflight + 2).next_power_of_two();
         Self {
             engine: Engine::Streaming(Streaming {
                 done_rx,
                 stop_tx: Some(stop_tx),
-                pending: BTreeMap::new(),
+                pending: (0..ring_cap).map(|_| None).collect(),
+                pending_count: 0,
                 next_seq: 0,
                 eof_seq: None,
                 io_err: None,
@@ -236,11 +237,13 @@ impl<R: Read + Send + 'static> BatchReader<R> {
         }
         drop(done_tx);
 
+        let ring_cap = (inflight + 2).next_power_of_two();
         Self {
             engine: Engine::Streaming(Streaming {
                 done_rx,
                 stop_tx: Some(stop_tx),
-                pending: BTreeMap::new(),
+                pending: (0..ring_cap).map(|_| None).collect(),
+                pending_count: 0,
                 next_seq: 0,
                 eof_seq: None,
                 io_err: None,

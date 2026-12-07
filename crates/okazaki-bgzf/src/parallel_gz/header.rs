@@ -11,12 +11,19 @@ use zlib_rs::crc32;
 ///
 /// # Errors
 ///
-/// Returns [`io::ErrorKind::InvalidData`] if `data` is shorter than the 10-byte fixed header,
-/// the magic bytes or compression method are wrong, reserved flag bits are set, or the header
-/// CRC-16 does not match, and [`io::ErrorKind::UnexpectedEof`] if an optional field extends past
-/// the end of `data`.
+/// Returns [`io::ErrorKind::UnexpectedEof`] if `data` is shorter than the 10-byte fixed header
+/// or ends inside an optional field, and [`io::ErrorKind::InvalidData`] if the magic bytes or
+/// compression method are wrong, reserved flag bits are set, or the header CRC-16 does not
+/// match.
 pub(crate) fn parse_gzip_header(data: &[u8]) -> io::Result<usize> {
-    if data.len() < 10 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 0x08 {
+    if data.len() < 10 {
+        // As in `gz::Reader`, which reads the whole fixed header before checking it.
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated gzip header",
+        ));
+    }
+    if data[0] != 0x1f || data[1] != 0x8b || data[2] != 0x08 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid gzip header",

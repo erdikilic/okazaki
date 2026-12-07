@@ -26,7 +26,8 @@
 //!   worker threads; [`Writer::write_compressed_blocks`] and
 //!   [`MultithreadedWriter::write_compressed_blocks`] append such blocks to a stream in order.
 //! - [`VirtualPosition`], [`CompressionLevel`]: virtual file offsets and compression levels.
-//! - [`gzi::Index`]: `.gzi` block index for seeking to uncompressed offsets.
+//! - [`gzi::Index`] and [`IndexedReader`]: `.gzi` block index and seekable ([`std::io::Seek`]) BGZF
+//!   reader over uncompressed offsets.
 //! - `gz::Reader`, `gz::ThreadedReader`: decoding of concatenated gzip members (plain gzip and
 //!   BGZF) from any reader, such as a pipe or `stdin`, on the calling or a dedicated thread
 //!   (feature `gz`).
@@ -268,6 +269,7 @@ pub use format::{
     BGZF_HEADER_SIZE, BGZF_MAX_BLOCK_SIZE, BGZF_MAX_ISIZE, BGZF_TRAILER_SIZE, EOF_BLOCK,
     MAX_BLOCK_PAYLOAD, is_bgzf,
 };
+pub use gzi::IndexedReader;
 pub use mt_reader::{
     BatchReader, BatchScanner, BlockMeta, InflatedBatch, MultithreadedReader, OwnedBatch,
     ReaderBuilder,

@@ -5,7 +5,7 @@ use std::fmt;
 use std::io::{self, Write};
 
 use crate::VirtualPosition;
-use crate::codec::{CompressionLevel, Encoder};
+use crate::codec::{CompressionLevel, Encoder, crc32, write_stored_block};
 use crate::format::{
     BGZF_HEADER_SIZE, BGZF_TRAILER_SIZE, EOF_BLOCK, MAX_BLOCK_PAYLOAD, check_block_framing,
     write_header,
@@ -25,44 +25,100 @@ fn with_thread_encoder<T>(level: CompressionLevel, f: impl FnOnce(&mut Encoder) 
     })
 }
 
-/// Encodes a single BGZF block (`payload.len() <= MAX_BLOCK_PAYLOAD`) using `encoder`,
-/// appending the framed block to `out`.
+/// Encodes a single BGZF block (`payload.len() <= MAX_BLOCK_PAYLOAD`) using `encoder` directly
+/// into the pre-zeroed buffer `dst` starting at `*dst_len`, advancing `*dst_len` by the encoded
+/// block size. `dst` grows only when its length is smaller than the space needed for the block,
+/// avoiding per-block zero-filling.
 ///
 /// If the DEFLATE output is longer than the stored form (`payload.len() + 5` bytes), emits a
 /// canonical RFC 1951 stored DEFLATE block instead. Every block therefore fits the 64 KiB BGZF
 /// block limit and no payload is encoded larger than its stored form, independent of the codec
 /// backend.
+pub(crate) fn encode_block_into(
+    encoder: &mut Encoder,
+    payload: &[u8],
+    dst: &mut Vec<u8>,
+    dst_len: &mut usize,
+) -> io::Result<()> {
+    debug_assert!(payload.len() <= MAX_BLOCK_PAYLOAD);
+    let start = *dst_len;
+    let cdata_start = start + BGZF_HEADER_SIZE;
+    let bound = encoder.compress_bound(payload.len());
+    let stored_len = payload.len() + 5;
+    let needed = cdata_start + bound.max(stored_len) + BGZF_TRAILER_SIZE;
+    if dst.len() < needed {
+        dst.resize(needed, 0);
+    }
+
+    let (mut compressed_len, block_crc) =
+        encoder.deflate_block(payload, &mut dst[cdata_start..cdata_start + bound])?;
+
+    if compressed_len > stored_len && payload.len() <= u16::MAX as usize {
+        write_stored_block(payload, &mut dst[cdata_start..cdata_start + stored_len]);
+        compressed_len = stored_len;
+    }
+
+    let trailer_start = cdata_start + compressed_len;
+    let block_size = BGZF_HEADER_SIZE + compressed_len + BGZF_TRAILER_SIZE;
+    write_header(&mut dst[start..cdata_start], block_size)?;
+    dst[trailer_start..trailer_start + 4].copy_from_slice(&block_crc.to_le_bytes());
+    dst[trailer_start + 4..trailer_start + 8]
+        .copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    *dst_len = trailer_start + BGZF_TRAILER_SIZE;
+    Ok(())
+}
+
+/// Encodes a single BGZF block (`payload.len() <= MAX_BLOCK_PAYLOAD`) using `encoder`'s reusable
+/// scratch buffer, appending the framed block to `out`.
 pub(crate) fn encode_block_with(
     encoder: &mut Encoder,
     payload: &[u8],
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
     debug_assert!(payload.len() <= MAX_BLOCK_PAYLOAD);
-    let start = out.len();
-    let cdata_start = start + BGZF_HEADER_SIZE;
-    let bound = encoder.compress_bound(payload.len());
-    out.resize(cdata_start + bound, 0);
-    let (mut compressed_len, crc32) = encoder.deflate_block(payload, &mut out[cdata_start..])?;
-
     let stored_len = payload.len() + 5;
-    if compressed_len > stored_len && payload.len() <= u16::MAX as usize {
-        // Emit a single final RFC 1951 stored DEFLATE block: BFINAL=1, BTYPE=00 (0x01), LEN, NLEN,
-        // payload.
+    if encoder.level() == CompressionLevel::NONE && payload.len() <= u16::MAX as usize {
+        let block_crc = crc32(payload);
+        let block_size = BGZF_HEADER_SIZE + stored_len + BGZF_TRAILER_SIZE;
+        out.reserve(block_size);
+        let mut header = [0u8; BGZF_HEADER_SIZE];
+        write_header(&mut header, block_size)?;
+        out.extend_from_slice(&header);
         let len = payload.len() as u16;
         let nlen = !len;
-        let dst = &mut out[cdata_start..cdata_start + stored_len];
-        dst[0] = 0x01;
-        dst[1..3].copy_from_slice(&len.to_le_bytes());
-        dst[3..5].copy_from_slice(&nlen.to_le_bytes());
-        dst[5..].copy_from_slice(payload);
-        compressed_len = stored_len;
+        out.push(0x01);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&block_crc.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        return Ok(());
     }
 
-    out.truncate(cdata_start + compressed_len);
+    let (compressed, block_crc) = encoder.deflate_to_scratch(payload)?;
+    let use_stored = compressed.len() > stored_len && payload.len() <= u16::MAX as usize;
+    let compressed_len = if use_stored {
+        stored_len
+    } else {
+        compressed.len()
+    };
 
     let block_size = BGZF_HEADER_SIZE + compressed_len + BGZF_TRAILER_SIZE;
-    write_header(&mut out[start..cdata_start], block_size)?;
-    out.extend_from_slice(&crc32.to_le_bytes());
+    out.reserve(block_size);
+    let mut header = [0u8; BGZF_HEADER_SIZE];
+    write_header(&mut header, block_size)?;
+    out.extend_from_slice(&header);
+    if use_stored {
+        let len = payload.len() as u16;
+        let nlen = !len;
+        out.push(0x01);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(payload);
+    } else {
+        out.extend_from_slice(compressed);
+    }
+    out.extend_from_slice(&block_crc.to_le_bytes());
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     Ok(())
 }
@@ -153,7 +209,7 @@ impl<W: Write> Writer<W> {
             position: 0,
             encoder: Encoder::new(level),
             staged: Vec::with_capacity(MAX_BLOCK_PAYLOAD),
-            block_buf: Vec::with_capacity(MAX_BLOCK_PAYLOAD + 64),
+            block_buf: vec![0u8; MAX_BLOCK_PAYLOAD + 128],
         }
     }
 
@@ -175,19 +231,23 @@ impl<W: Write> Writer<W> {
         if self.staged.is_empty() {
             return Ok(());
         }
-        self.block_buf.clear();
-        let res = encode_block_with(&mut self.encoder, &self.staged, &mut self.block_buf).and_then(
-            |()| {
-                let inner = self.inner.as_mut().expect("BGZF writer used after finish");
-                inner.write_all(&self.block_buf)
-            },
-        );
+        let mut block_len = 0;
+        let res = encode_block_into(
+            &mut self.encoder,
+            &self.staged,
+            &mut self.block_buf,
+            &mut block_len,
+        )
+        .and_then(|()| {
+            let inner = self.inner.as_mut().expect("BGZF writer used after finish");
+            inner.write_all(&self.block_buf[..block_len])
+        });
         if res.is_err() {
             self.failed = true;
             self.staged.clear();
         }
         res?;
-        self.position += self.block_buf.len() as u64;
+        self.position += block_len as u64;
         self.staged.clear();
         Ok(())
     }
@@ -281,15 +341,16 @@ impl<W: Write> Writer<W> {
             if self.staged.is_empty() && buf.len() >= MAX_BLOCK_PAYLOAD {
                 // Fast path: encode full blocks straight from caller's slice without copying into
                 // `staged`.
-                self.block_buf.clear();
-                encode_block_with(
+                let mut block_len = 0;
+                encode_block_into(
                     &mut self.encoder,
                     &buf[..MAX_BLOCK_PAYLOAD],
                     &mut self.block_buf,
+                    &mut block_len,
                 )?;
                 let inner = self.inner.as_mut().expect("BGZF writer used after finish");
-                inner.write_all(&self.block_buf)?;
-                self.position += self.block_buf.len() as u64;
+                inner.write_all(&self.block_buf[..block_len])?;
+                self.position += block_len as u64;
                 buf = &buf[MAX_BLOCK_PAYLOAD..];
             } else {
                 let room = MAX_BLOCK_PAYLOAD - self.staged.len();

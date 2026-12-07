@@ -324,17 +324,21 @@ fn gzi_index_seeks_to_uncompressed_offsets() {
     }] {
         let gzi = gzi::Index::build(compressed.as_slice()).unwrap();
 
-        // Every block after the first, the EOF block included, has an entry holding its
-        // compressed and uncompressed start offsets.
+        // Every data block after the first has an entry holding its compressed and uncompressed
+        // start offsets; empty blocks such as the EOF block have none (as with `bgzip -i`).
         let mut starts = Vec::new();
+        let mut seen_data = false;
         let (mut c, mut u) = (0usize, 0usize);
         while c < compressed.len() {
             let bsize =
                 usize::from(u16::from_le_bytes([compressed[c + 16], compressed[c + 17]])) + 1;
             let isize_at = c + bsize - 4;
             let isize = u32::from_le_bytes(compressed[isize_at..isize_at + 4].try_into().unwrap());
-            if c > 0 {
-                starts.push((c as u64, u as u64));
+            if isize > 0 {
+                if seen_data {
+                    starts.push((c as u64, u as u64));
+                }
+                seen_data = true;
             }
             c += bsize;
             u += isize as usize;

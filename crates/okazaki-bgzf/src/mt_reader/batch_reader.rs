@@ -1,7 +1,6 @@
 //! [`BatchReader`]: receives inflated batches from the background threads, restores stream
 //! order, and hands batches to the consumer.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read};
 use std::num::NonZeroUsize;
@@ -67,7 +66,9 @@ pub(super) enum StreamMsg {
 pub(super) struct Streaming<R> {
     pub(super) done_rx: Receiver<StreamMsg>,
     pub(super) stop_tx: Option<Sender<()>>,
-    pub(super) pending: BTreeMap<u64, io::Result<BatchSlot>>,
+    /// Power-of-two ring buffer of out-of-order completed batches indexed by `seq & mask`.
+    pub(super) pending: Vec<Option<io::Result<BatchSlot>>>,
+    pub(super) pending_count: usize,
     pub(super) next_seq: u64,
     pub(super) eof_seq: Option<u64>,
     pub(super) io_err: Option<(u64, io::Error)>,
@@ -174,9 +175,15 @@ impl<R: Read + Send + 'static> BatchReader<R> {
     }
 
     /// Returns a batch buffer to the engine for reuse.
-    fn recycle(&mut self, slot: BatchSlot) {
-        if let Some(ref tx) = self.recycle_tx {
-            let _ = tx.send(slot);
+    pub(super) fn recycle(&mut self, slot: BatchSlot) {
+        match &mut self.engine {
+            #[cfg(any(unix, windows))]
+            Engine::Positioned(p) => p.recycle_slot(slot),
+            Engine::Streaming(_) => {
+                if let Some(ref tx) = self.recycle_tx {
+                    let _ = tx.send(slot);
+                }
+            },
         }
     }
 
@@ -317,13 +324,16 @@ impl<R> Streaming<R> {
     /// Returns the next batch in stream order, which can be empty, `Ok(None)` at the end of the
     /// input, or the first error in stream order.
     fn next_slot(&mut self) -> io::Result<Option<BatchSlot>> {
+        let mask = self.pending.len() - 1;
         loop {
-            if let Some(res) = self.pending.remove(&self.next_seq) {
+            let idx = (self.next_seq as usize) & mask;
+            if let Some(res) = self.pending[idx].take() {
+                self.pending_count -= 1;
                 self.next_seq += 1;
                 return res.map(Some);
             }
             if self.eof_seq == Some(self.next_seq) {
-                if self.pending.is_empty() {
+                if self.pending_count == 0 {
                     return Ok(None);
                 }
                 return Err(io::Error::other(
@@ -344,7 +354,10 @@ impl<R> Streaming<R> {
                     return res.map(Some);
                 },
                 Ok(StreamMsg::Batch(seq, res)) => {
-                    self.pending.insert(seq, res);
+                    let slot_idx = (seq as usize) & mask;
+                    debug_assert!(self.pending[slot_idx].is_none());
+                    self.pending[slot_idx] = Some(res);
+                    self.pending_count += 1;
                 },
                 Ok(StreamMsg::Eof(seq)) => {
                     self.eof_seq = Some(seq);
@@ -358,7 +371,7 @@ impl<R> Streaming<R> {
                     if let Some((_, e)) = self.io_err.take() {
                         return Err(e);
                     }
-                    if self.eof_seq == Some(self.next_seq) && self.pending.is_empty() {
+                    if self.eof_seq == Some(self.next_seq) && self.pending_count == 0 {
                         return Ok(None);
                     }
                     return Err(io::Error::other(
@@ -376,7 +389,10 @@ impl<R> Streaming<R> {
     fn stop_workers(&mut self) {
         self.aborted.store(true, Ordering::Relaxed);
         self.stop_tx.take();
-        self.pending.clear();
+        for slot in &mut self.pending {
+            *slot = None;
+        }
+        self.pending_count = 0;
         if !self.worker_handles.is_empty() {
             // Only the workers hold senders of `done_rx`: draining it until it disconnects
             // unblocks workers waiting to send and returns once all of them have exited.

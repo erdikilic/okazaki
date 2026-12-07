@@ -20,26 +20,28 @@
 //!    sync point is filled the same way. Decoding is therefore exact for every input; a bad sync
 //!    point costs time only. Confirming a chunk also yields the 32 KiB window after it from its
 //!    last 32 Ki symbols.
-//! 3. Delivery (parallel): in the default [`DeliveryMode::Resolve`], each confirmed chunk resolves
-//!    its markers against the window before it, computes CRC-32 per gzip member segment, and
-//!    streams its bytes to the sink. The calling thread combines the CRC-32 values with
+//! 3. Delivery (parallel): in [`DeliveryMode::Resolve`], each confirmed chunk resolves its markers
+//!    against the window before it, computes CRC-32 per gzip member segment, and streams its bytes
+//!    to the sink. The calling thread combines the CRC-32 values with
 //!    `zlib_rs::crc32::crc32_combine` and verifies every member's CRC-32 and ISIZE in stream order.
 //!
 //! In [`DeliveryMode::Redecode`], speculative decoding keeps only the last symbols of a chunk in
 //! a small sliding buffer that stays in cache (enough for the window after the chunk), and
 //! delivery decodes the chunk a second time from its start, with the window known by then, directly
 //! into bytes. This trades a second decode of every chunk for far less memory traffic: the
-//! 16-bit symbols of a whole chunk are neither written to nor read back from main memory, and
-//! the symbol-memory budget does not limit chunk sizes. The second decode must end where the
-//! first did, with the same output length; anything else is an error.
+//! 16-bit symbols of a whole chunk are neither written to nor read back from main memory. The
+//! memory budget then bounds the decompressed output that delivered chunks hold. The second
+//! decode must end where the first did, with the same output length; anything else is an
+//! error.
 //!
-//! [`DeliveryMode::Resolve`], the default, decodes every chunk once and suits most inputs,
-//! particularly at low thread counts and on data with a low compression ratio.
-//! [`DeliveryMode::Redecode`] is opt-in: it lowers memory traffic, which helps when decoding is
-//! limited by memory bandwidth rather than by the cores, as with highly compressed data (such as
-//! long-read FASTQ with binned qualities) decoded on many threads. On data with a low
-//! compression ratio at low thread counts the second decode makes it slower. Both modes produce
-//! the same output and report the same errors.
+//! [`DeliveryMode::Resolve`] decodes every chunk once and suits most inputs, particularly at low
+//! thread counts and on data with a low compression ratio. [`DeliveryMode::Redecode`] lowers
+//! memory traffic, which helps when decoding is limited by memory bandwidth rather than by the
+//! cores, as with highly compressed data (such as long-read FASTQ with binned qualities) decoded
+//! on many threads; on data with a low compression ratio at low thread counts the second decode
+//! makes it slower. The default, [`DeliveryMode::Auto`], chooses one of the two once per file
+//! from the compression ratio of the start of the stream and the thread count (see
+//! [`DeliveryMode::Auto`]). All modes produce the same output and report the same errors.
 //!
 //! Chunks cross gzip member boundaries on their own (trailer, next header, empty history), so
 //! concatenated `.gz` files stay on the parallel path. Regions without sync points (such as
@@ -54,6 +56,7 @@
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod bits;
 mod chunk;
@@ -61,6 +64,7 @@ mod deliver;
 mod header;
 mod huffman;
 mod inflate;
+mod palette;
 mod pipeline;
 mod reader;
 mod stats;
@@ -78,6 +82,10 @@ const MIN_PARALLEL_BYTES: u64 = 4 << 20;
 
 /// Size of the DEFLATE LZ77 sliding window (32 KiB).
 const WINDOW_SIZE: usize = 32_768;
+
+/// Default `threads * sample_ratio` threshold at which [`DeliveryMode::Auto`] selects
+/// [`DeliveryMode::Redecode`] instead of [`DeliveryMode::Resolve`].
+const DEFAULT_REDECODE_THRESHOLD: f64 = 110.0;
 
 /// Tuning parameters of the parallel decoder.
 ///
@@ -105,6 +113,7 @@ pub struct ParallelGzConfig {
     ratio_sample_bytes: u64,
     tail_chunks_per_thread: u64,
     delivery_mode: DeliveryMode,
+    redecode_threshold: f64,
     /// Pipeline counters attached with `set_stats`.
     stats: Option<Arc<ParallelGzStats>>,
     /// Split points (absolute bit offsets) used instead of the sync-point finder's results.
@@ -124,7 +133,8 @@ impl Default for ParallelGzConfig {
             symbol_memory_bytes: 1 << 30,
             ratio_sample_bytes: 64 << 10,
             tail_chunks_per_thread: 1,
-            delivery_mode: DeliveryMode::Resolve,
+            delivery_mode: DeliveryMode::Auto,
+            redecode_threshold: DEFAULT_REDECODE_THRESHOLD,
             stats: None,
             #[cfg(test)]
             split_points: None,
@@ -219,12 +229,15 @@ impl ParallelGzConfig {
         self
     }
 
-    /// Upper bound on the symbol memory (2 bytes per decompressed byte) of all chunks in flight
-    /// (default 1 GiB). Smaller chunks are planned when
+    /// Memory budget of the chunks in flight (default 1 GiB). With
+    /// [`DeliveryMode::Resolve`] it bounds their speculative symbols (counted as 2 bytes per
+    /// decompressed byte); with [`DeliveryMode::Redecode`], whose chunks keep only a small
+    /// symbol buffer, it bounds the decompressed output that delivered chunks hold until it is
+    /// passed on in stream order. Smaller chunks are planned when
     /// [`chunk_output_bytes`](Self::chunk_output_bytes) times the chunks in flight would exceed
-    /// it, so that memory use and cache pressure stay constant as threads are added. Chunks
-    /// delivered with [`DeliveryMode::Redecode`] keep no symbol buffer proportional to their
-    /// size, so the bound does not limit their size.
+    /// it, so that memory use and cache pressure stay constant as threads are added (chunks
+    /// are not planned below 1 MiB of output). A chunk of run-heavy data may yield more output
+    /// than planned, up to [`max_marker_symbols`](Self::max_marker_symbols).
     pub fn symbol_memory_bytes(&self) -> usize {
         self.symbol_memory_bytes
     }
@@ -237,8 +250,7 @@ impl ParallelGzConfig {
     }
 
     /// How delivery turns a chunk's speculative output into bytes (default
-    /// [`DeliveryMode::Resolve`]; see [`DeliveryMode`] for when to choose
-    /// [`DeliveryMode::Redecode`]).
+    /// [`DeliveryMode::Auto`]; see [`DeliveryMode`]).
     pub fn delivery_mode(&self) -> DeliveryMode {
         self.delivery_mode
     }
@@ -247,6 +259,20 @@ impl ParallelGzConfig {
     #[must_use]
     pub fn set_delivery_mode(mut self, mode: DeliveryMode) -> Self {
         self.delivery_mode = mode;
+        self
+    }
+
+    /// Threshold (default `110.0`) on the thread count times the sampled compression ratio at or
+    /// above which [`DeliveryMode::Auto`] selects [`DeliveryMode::Redecode`] instead of
+    /// [`DeliveryMode::Resolve`].
+    pub fn redecode_threshold(&self) -> f64 {
+        self.redecode_threshold
+    }
+
+    /// Sets [`redecode_threshold`](Self::redecode_threshold).
+    #[must_use]
+    pub fn set_redecode_threshold(mut self, threshold: f64) -> Self {
+        self.redecode_threshold = threshold;
         self
     }
 
@@ -280,28 +306,44 @@ impl ParallelGzConfig {
 }
 
 /// How delivery turns a speculatively decoded chunk into bytes once the 32 KiB window before it
-/// is known. Both modes produce the same output and report the same errors; they differ in
-/// speed and memory use only.
+/// is known. All modes produce the same output and report the same errors; they differ in speed
+/// and memory use only.
 ///
-/// [`Resolve`](Self::Resolve) is the default and the better choice in most cases, particularly
-/// with few threads and on data with a low compression ratio. [`Redecode`](Self::Redecode) is
-/// opt-in: it decodes every chunk twice but moves far less data through memory, which helps
-/// when decoding is limited by memory bandwidth rather than by the cores, as with highly
-/// compressed data (such as long-read FASTQ with binned qualities) decoded on many threads. On
-/// data with a low compression ratio at low thread counts the second decode makes it slower.
+/// [`Resolve`](Self::Resolve) decodes every chunk once into a compact L2-tiled palette buffer and
+/// suits most inputs, particularly at low thread counts and low compression ratios.
+/// [`Redecode`](Self::Redecode) decodes speculative chunks a second time once the window is known
+/// to minimize memory traffic on highly compressed data at high thread counts.
+/// [`Auto`](Self::Auto), the default, selects one of the two once per file. Set
+/// [`Resolve`](Self::Resolve) or [`Redecode`](Self::Redecode) to fix the choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum DeliveryMode {
-    /// Speculative decoding keeps the chunk's 16-bit symbols (2 bytes per output byte), and
-    /// delivery resolves the window markers among them into bytes. Each chunk is decoded once.
-    /// The default.
-    #[default]
+    /// Speculative decoding stores symbols in an L2-tiled palette buffer (1 byte per ASCII
+    /// symbol or active marker, falling back per tile to 16-bit symbols on dense binary data),
+    /// and delivery resolves the window markers into bytes. Each chunk is decoded once.
     Resolve,
     /// Speculative decoding keeps only the chunk's last 32 Ki symbols, and delivery decodes the
     /// chunk a second time with the known window, directly into bytes. Twice the decoding work
-    /// with far less memory traffic, for decodes limited by memory bandwidth: high compression
+    /// with minimal memory traffic, for decodes limited by memory bandwidth: high compression
     /// ratios on many threads.
     Redecode,
+    /// Selects [`Resolve`](Self::Resolve) or [`Redecode`](Self::Redecode) once per file. The
+    /// default.
+    ///
+    /// Before the first chunks are planned, the start of the first member is decoded
+    /// sequentially up to the first block boundary at or after 64 KiB of compressed data. The
+    /// sample also ends at the end of the stream, and on data that expands a lot once about the
+    /// smaller of [`chunk_output_bytes`](ParallelGzConfig::chunk_output_bytes) and
+    /// [`max_marker_symbols`](ParallelGzConfig::max_marker_symbols) bytes have been decoded. It
+    /// gives the compression ratio, decompressed bytes per compressed byte. [`Redecode`](Self::Redecode) is selected when the pool's thread count times
+    /// that ratio is at least [`redecode_threshold`](ParallelGzConfig::redecode_threshold)
+    /// (default `110.0`), for example at a ratio of 3.5 on 32 threads, and
+    /// [`Resolve`](Self::Resolve) otherwise. If the sample cannot be decoded (corrupt data at the
+    /// start of the stream) or sampling is turned off (`set_ratio_sample_bytes(0)`),
+    /// [`Resolve`](Self::Resolve) is selected.
+    /// The sample's output is discarded; the decision applies to the whole file.
+    #[default]
+    Auto,
 }
 
 /// Streaming callback interface for parallel plain-gzip decompression.
@@ -342,9 +384,9 @@ where
 ///
 /// Returns:
 /// - `Ok(true)` if the whole file was decompressed and every member trailer verified.
-/// - `Ok(false)` if the pool has fewer than three threads, the file is too small, its header does
-///   not fit the probe buffer, or no split point is found near the start of the file. `on_chunk`
-///   has not been called in this case, so the caller can decode the file sequentially instead.
+/// - `Ok(false)` if the pool has fewer than two threads, the file is too small, its header does not
+///   fit the probe buffer, or no split point is found near the start of the file. `on_chunk` has
+///   not been called in this case, so the caller can decode the file sequentially instead.
 /// - `Err(e)` on I/O errors, corrupt data, CRC-32 / ISIZE mismatch, or an error returned by
 ///   `on_chunk` (propagated unchanged). Data already passed to `on_chunk` must then be discarded.
 pub fn decompress_file_parallel_with_config<F>(
@@ -364,15 +406,38 @@ pub(super) fn decompress_opened_file_parallel_with_config<F>(
     file: &std::fs::File,
     pool: &rayon::ThreadPool,
     config: &ParallelGzConfig,
+    on_chunk: F,
+) -> io::Result<bool>
+where
+    F: FnMut(Vec<u8>) -> io::Result<()>,
+{
+    decompress_opened_file_parallel_with_recycle(file, pool, config, None, on_chunk)
+}
+
+pub(super) fn decompress_opened_file_parallel_with_recycle<F>(
+    file: &std::fs::File,
+    pool: &rayon::ThreadPool,
+    config: &ParallelGzConfig,
+    recycle: Option<crossbeam_channel::Receiver<Vec<u8>>>,
     mut on_chunk: F,
 ) -> io::Result<bool>
 where
     F: FnMut(Vec<u8>) -> io::Result<()>,
 {
-    struct Collect;
+    struct Collect {
+        /// Capacity of a new chunk buffer, set once the delivery mode is decided.
+        reserve: AtomicUsize,
+        recycle: Option<crossbeam_channel::Receiver<Vec<u8>>>,
+    }
     impl ParallelGzSink<Vec<u8>> for Collect {
         fn init_chunk(&self, _chunk_idx: usize, _origin: bool) -> Vec<u8> {
-            Vec::new()
+            if let Some(rx) = &self.recycle
+                && let Ok(mut buf) = rx.try_recv()
+            {
+                buf.clear();
+                return buf;
+            }
+            Vec::with_capacity(self.reserve.load(Ordering::Relaxed))
         }
 
         fn on_slab(&self, state: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
@@ -380,7 +445,21 @@ where
             Ok(())
         }
     }
-    pipeline::run_file(file, pool, config, &Collect, |results, _| {
+    let collect = Collect {
+        reserve: AtomicUsize::new(0),
+        recycle,
+    };
+    // Chunk sizes depend on the delivery mode, which `DeliveryMode::Auto` decides from the
+    // stream: the reserve is set once the pipeline has decided it.
+    let set_reserve = |chunk_output: usize| {
+        let reserve = chunk_output
+            .saturating_add(chunk_output >> 3)
+            .min(config.chunk_compressed_bytes.saturating_mul(8))
+            .min(config.max_marker_symbols.max(64 << 10))
+            .min(32 << 20);
+        collect.reserve.store(reserve, Ordering::Relaxed);
+    };
+    pipeline::run_file(file, pool, config, &collect, set_reserve, |results, _| {
         for state in results {
             if !state.is_empty() {
                 on_chunk(state)?;
@@ -434,10 +513,9 @@ where
 ///
 /// Returns:
 /// - `Ok(true)` once the whole file was decompressed and every member trailer verified.
-/// - `Ok(false)` only if neither `sink` nor `on_seams` has been called: the pool has fewer than
-///   three threads, the file is too small, its header does not fit the probe buffer, or no split
-///   point is found near the start of the file. The caller may then fall back to a sequential
-///   decoder.
+/// - `Ok(false)` only if neither `sink` nor `on_seams` has been called: the pool has fewer than two
+///   threads, the file is too small, its header does not fit the probe buffer, or no split point is
+///   found near the start of the file. The caller may then fall back to a sequential decoder.
 /// - `Err(e)` otherwise: I/O errors, corrupt data, CRC-32 / ISIZE mismatch, or an error returned by
 ///   `sink.on_slab` / `on_seams` (propagated unchanged).
 ///

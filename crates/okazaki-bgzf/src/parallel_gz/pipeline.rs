@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use super::chunk::{
-    BufPool, ChunkInput, Decoded, End, Pos, Speculation, Stop, decode_range, read_at, speculate,
+    BufPool, ByteBufPool, ChunkInput, Decoded, DecodedData, End, Pos, Speculation, Stop,
+    decode_direct_u8, read_at, speculate,
 };
 use super::deliver::{Delivered, MemberCheck, deliver, deliver_reinflated, window_after};
-use super::inflate::MARKER;
 use super::stats::{self, ParallelGzStats};
 use super::sync::SyncCell;
 use super::{DeliveryMode, ParallelGzConfig, ParallelGzSink, WINDOW_SIZE, parse_gzip_header};
@@ -21,9 +21,15 @@ use super::{DeliveryMode, ParallelGzConfig, ParallelGzSink, WINDOW_SIZE, parse_g
 /// Compressed bytes of the first chunks if the compression ratio could not be sampled.
 const INITIAL_CHUNK_COMPRESSED: u64 = 2 << 20;
 
-/// Smallest pool decoded in parallel: one speculative thread is slower than a sequential decoder,
-/// so a pool of two threads gains nothing.
-const MIN_THREADS: usize = 3;
+/// Target uncompressed output of Chunk 0 so the first bytes become available quickly while
+/// workers speculate on later chunks in parallel.
+const CHUNK0_OUTPUT_BYTES: usize = 1 << 20;
+
+/// Compressed bytes of Chunk 0 when the compression ratio could not be sampled.
+const INITIAL_CHUNK0_COMPRESSED: u64 = 256 << 10;
+
+/// Smallest pool decoded in parallel.
+const MIN_THREADS: usize = 2;
 
 /// Minimum compressed bytes per chunk accepted from a configuration.
 const MIN_CHUNK_FLOOR: usize = 4 << 10;
@@ -66,6 +72,7 @@ struct Pipeline<'a, S, K> {
     sink: &'a K,
     abort: &'a AtomicBool,
     bufs: &'a BufPool,
+    byte_bufs: &'a ByteBufPool,
     /// End of the stream decoded so far, in stream order.
     prev_end: End,
     /// The 32 KiB before `prev_end` and how many of its bytes belong to the current member.
@@ -110,7 +117,7 @@ impl<'a, S: Send, K: ParallelGzSink<S>> Pipeline<'a, S, K> {
             (end, _) => end,
         };
         if d.is_empty() {
-            self.bufs.lock().map(|mut b| b.push(d.syms)).ok();
+            d.recycle(self.bufs, self.byte_bufs);
             return;
         }
         let c = Confirmed {
@@ -149,7 +156,8 @@ impl<'a, S: Send, K: ParallelGzSink<S>> Pipeline<'a, S, K> {
     {
         let seq = self.issued;
         self.issued += 1;
-        let (sink, abort, bufs, tx) = (self.sink, self.abort, self.bufs, tx.clone());
+        let (sink, abort, bufs, byte_bufs, tx) =
+            (self.sink, self.abort, self.bufs, self.byte_bufs, tx.clone());
         let (file, file_len) = (self.file, self.file_len);
         let (stats, t_run, t_spawn) = (self.stats, self.t_run, stats::start(self.stats));
         scope.spawn(move |_| {
@@ -164,7 +172,7 @@ impl<'a, S: Send, K: ParallelGzSink<S>> Pipeline<'a, S, K> {
                     valid,
                     start_bfinal,
                 } = c;
-                let r = if d.reinflate {
+                let r = if d.is_reinflate() {
                     deliver_reinflated(
                         sink,
                         seq,
@@ -180,7 +188,7 @@ impl<'a, S: Send, K: ParallelGzSink<S>> Pipeline<'a, S, K> {
                 } else {
                     deliver(sink, seq, &d, &window, valid, abort, stats)
                 };
-                bufs.lock().map(|mut b| b.push(d.syms)).ok();
+                d.recycle(bufs, byte_bufs);
                 if let Some(s) = stats {
                     let _ = s.t_first_delivered_ns.compare_exchange(
                         0,
@@ -194,14 +202,24 @@ impl<'a, S: Send, K: ParallelGzSink<S>> Pipeline<'a, S, K> {
         });
     }
 
-    /// Compressed and decompressed bytes of a decode of about `compressed` bytes from the first
-    /// block at `header_len`, or `None` if that decode fails.
+    /// Compressed and decompressed bytes of a direct-`u8` decode of about `compressed` bytes from
+    /// the first block at `header_len`, or `None` if that decode fails.
     fn sample_ratio(&self, header_len: u64, compressed: u64, cap: usize) -> Option<(u64, u64)> {
         let start = Pos::Block(header_len << 3);
         let stop = Stop::AtOrAfter(header_len.saturating_add(compressed).saturating_mul(8));
         let mut input = ChunkInput::new(self.file, self.file_len, header_len);
-        let d = decode_range(
-            &mut input, start, None, true, stop, cap, 0, false, self.abort, self.bufs, &mut None,
+        let d = decode_direct_u8(
+            &mut input,
+            start,
+            None,
+            true,
+            None,
+            stop,
+            cap,
+            0,
+            self.abort,
+            self.byte_bufs,
+            &mut None,
             None,
         )
         .ok()?;
@@ -210,11 +228,11 @@ impl<'a, S: Send, K: ParallelGzSink<S>> Pipeline<'a, S, K> {
             End::FileEnd => self.file_len,
         };
         let sample = (end.saturating_sub(header_len), d.len() as u64);
-        self.bufs.lock().map(|mut b| b.push(d.syms)).ok();
+        d.recycle(self.bufs, self.byte_bufs);
         Some(sample)
     }
 
-    /// Decodes sequentially from `prev_end` with the known history until `stop`.
+    /// Decodes sequentially from `prev_end` directly into `u8` with the known history until `stop`.
     fn decode_from_prev_end(
         &self,
         stop: Stop<'_>,
@@ -230,8 +248,18 @@ impl<'a, S: Send, K: ParallelGzSink<S>> Pipeline<'a, S, K> {
         };
         let t0 = stats::start(self.stats);
         let mut input = ChunkInput::new(self.file, self.file_len, pos.bit() >> 3);
-        let r = decode_range(
-            &mut input, pos, bfinal, false, stop, cap, 0, false, self.abort, self.bufs, &mut None,
+        let r = decode_direct_u8(
+            &mut input,
+            pos,
+            bfinal,
+            false,
+            Some((&self.window, self.valid)),
+            stop,
+            cap,
+            0,
+            self.abort,
+            self.byte_bufs,
+            &mut None,
             self.stats,
         );
         if let Some(s) = self.stats {
@@ -259,15 +287,126 @@ where
     SeamFn: FnMut(Vec<S>, bool) -> io::Result<()>,
 {
     let file = File::open(path)?;
-    run_file(&file, pool, config, sink, on_seams)
+    run_file(&file, pool, config, sink, |_| {}, on_seams)
+}
+
+/// Selects `Redecode` (`true`) vs `Resolve` (`false`) once per file from `mode`, thread count,
+/// sampled compression ratio, and `threshold`.
+#[allow(clippy::cast_precision_loss)]
+pub(super) fn select_redecode(
+    mode: DeliveryMode,
+    threads: usize,
+    ratio_in: u64,
+    ratio_out: u64,
+    threshold: f64,
+) -> bool {
+    match mode {
+        DeliveryMode::Resolve => false,
+        DeliveryMode::Redecode => true,
+        DeliveryMode::Auto => {
+            if ratio_in == 0 || ratio_out == 0 {
+                false
+            } else {
+                let sample_ratio = ratio_out as f64 / ratio_in as f64;
+                (threads as f64) * sample_ratio >= threshold
+            }
+        },
+    }
+}
+
+/// Computes pipeline concurrency and chunk-size limits from `config`, worker count `threads`,
+/// and whether speculative chunks use sliding re-decode (`sliding`).
+///
+/// Returns `(max_active, max_mem_chunks, max_delivered, chunk_output, tail_cap)`.
+pub(super) fn pipeline_limits(
+    config: &ParallelGzConfig,
+    threads: usize,
+    sliding: bool,
+) -> (usize, usize, usize, usize, usize) {
+    let (max_active, mem_target) = if config.chunks_in_flight > 0 {
+        let cap = config.chunks_in_flight.max(2);
+        (cap, cap)
+    } else {
+        let active = threads.saturating_add((threads / 4).max(4));
+        (active, active.saturating_add(active / 2))
+    };
+    let mem_target_x2 = mem_target.saturating_mul(2);
+    let reorder_cap = threads.saturating_mul(3).saturating_add(8);
+    // Output per chunk such that what memory-holding chunks keep fits the memory budget. Chunks
+    // in resolve mode keep 2 bytes per symbol. Chunks in redecode mode keep only their last
+    // symbols in a small sliding buffer, but each holds its decompressed output (1 byte per byte)
+    // from delivery until it is collected, and every memory-holding chunk may do so.
+    let chunk_output = if sliding {
+        let out_target = if config.chunks_in_flight > 0 {
+            max_active
+        } else {
+            reorder_cap
+        };
+        config
+            .chunk_output_bytes
+            .min(config.symbol_memory_bytes / out_target)
+            .max(1 << 20)
+    } else {
+        config
+            .chunk_output_bytes
+            .min(config.symbol_memory_bytes / mem_target_x2)
+            .max(1 << 20)
+    };
+    let max_mem_chunks = if config.chunks_in_flight > 0 {
+        max_active
+    } else if sliding {
+        reorder_cap
+    } else {
+        let budget_chunks = config.symbol_memory_bytes / chunk_output.saturating_mul(2);
+        budget_chunks.min(reorder_cap).max(2)
+    };
+    let max_delivered = if config.chunks_in_flight > 0 {
+        max_active
+    } else {
+        max_mem_chunks.max(max_active).saturating_mul(2)
+    };
+    // Symbols per sequentially decoded piece (tail or gap-fill), bounded by the memory budget and
+    // symbol cap with a 64 KiB floor so tiny marker caps still make bounded-overhead progress.
+    let tail_cap = config
+        .max_marker_symbols
+        .max(64 << 10)
+        .min((config.symbol_memory_bytes / mem_target_x2).max(1 << 20));
+    (
+        max_active,
+        max_mem_chunks,
+        max_delivered,
+        chunk_output,
+        tail_cap,
+    )
+}
+
+/// Rounds a symbol buffer reservation up to a coarse step so recycled buffers match across minor
+/// compression-ratio changes without reallocating.
+fn quantize_reserve(reserve: usize, max_reserve: usize) -> usize {
+    if reserve == 0 {
+        return 0;
+    }
+    let step = if reserve >= (4 << 20) {
+        4 << 20
+    } else if reserve >= (1 << 20) {
+        1 << 20
+    } else {
+        256 << 10
+    };
+    let rounded = reserve.div_ceil(step).saturating_mul(step);
+    rounded.min(max_reserve)
 }
 
 /// Runs the parallel pipeline on an already-opened [`File`], declining non-regular files early.
+///
+/// `on_chunk_output` receives the decompressed bytes each chunk aims for, once the delivery mode
+/// is decided and before any chunk reaches `sink`.
 pub(super) fn run_file<S, Sink, SeamFn>(
     file: &File,
     pool: &rayon::ThreadPool,
     config: &ParallelGzConfig,
     sink: &Sink,
+    on_chunk_output: impl FnOnce(usize),
     mut on_seams: SeamFn,
 ) -> io::Result<bool>
 where
@@ -300,33 +439,7 @@ where
     let max_chunk = (config.chunk_compressed_bytes.max(MIN_CHUNK_FLOOR)) as u64;
     let min_chunk = (config.min_chunk_bytes.max(MIN_CHUNK_FLOOR) as u64).min(max_chunk);
     let cap = config.max_marker_symbols;
-    // At least two: a confirmed chunk is held until its successor's start is confirmed.
-    let in_flight = if config.chunks_in_flight > 0 {
-        config.chunks_in_flight.max(2)
-    } else {
-        threads.saturating_add(4)
-    };
-    let in_flight_x2 = in_flight.saturating_mul(2);
-    // Speculative chunks keep only their last symbols when delivery decodes them again.
-    let sliding = match config.delivery_mode {
-        DeliveryMode::Redecode => true,
-        DeliveryMode::Resolve => false,
-    };
-    // Output per chunk such that the symbols of all chunks in flight fit the memory budget.
-    // Chunks that keep only their last symbols hold a fixed, small buffer instead.
-    let chunk_output = if sliding {
-        config.chunk_output_bytes.max(1 << 20)
-    } else {
-        config
-            .chunk_output_bytes
-            .min(config.symbol_memory_bytes / in_flight_x2)
-            .max(1 << 20)
-    };
-    // Symbols per sequentially decoded piece (tail or gap-fill), bounded by the memory budget and
-    // symbol cap with a 64 KiB floor so tiny marker caps still make bounded-overhead progress.
-    let tail_cap = cap
-        .max(64 << 10)
-        .min((config.symbol_memory_bytes / in_flight_x2).max(1 << 20));
+    let max_reserve = cap.saturating_add(128 << 10);
     let in_pool = pool.current_thread_index().is_some();
     let stats_arc = config.stats.clone();
     let stats = stats_arc.as_deref();
@@ -344,6 +457,7 @@ where
     let abort = AtomicBool::new(false);
     let stop_speculation = AtomicBool::new(false);
     let bufs: BufPool = Mutex::new(Vec::new());
+    let byte_bufs: ByteBufPool = Mutex::new(Vec::new());
     let panic_payload: Mutex<Option<Box<dyn std::any::Any + Send>>> = Mutex::new(None);
     let (tx, rx) = mpsc::channel::<Msg<S>>();
 
@@ -353,6 +467,7 @@ where
         sink,
         abort: &abort,
         bufs: &bufs,
+        byte_bufs: &byte_bufs,
         prev_end: End::At {
             pos: Pos::Block(header_len << 3),
             bfinal: None,
@@ -367,6 +482,30 @@ where
         t_run,
         _state: std::marker::PhantomData,
     };
+
+    // Sample the compression ratio once from the stream start to size initial chunks and make
+    // a one-shot static Resolve/Redecode decision for `DeliveryMode::Auto`.
+    let sample_cap = config
+        .chunk_output_bytes
+        .max(1 << 20)
+        .min(config.max_marker_symbols.max(64 << 10));
+    let (mut ratio_in, mut ratio_out) = if config.ratio_sample_bytes > 0 {
+        p.sample_ratio(header_len, config.ratio_sample_bytes, sample_cap)
+    } else {
+        None
+    }
+    .unwrap_or((0, 0));
+    // Speculative chunks keep only their last symbols when delivery decodes them again.
+    let sliding = select_redecode(
+        config.delivery_mode,
+        threads,
+        ratio_in,
+        ratio_out,
+        config.redecode_threshold,
+    );
+    let (max_active, max_mem_chunks, max_delivered, chunk_output, tail_cap) =
+        pipeline_limits(config, threads, sliding);
+    on_chunk_output(chunk_output);
 
     struct AbortOnDrop<'a> {
         abort: &'a AtomicBool,
@@ -390,7 +529,7 @@ where
             armed: true,
         };
         let r = (|| -> io::Result<bool> {
-            let (stop_speculation, bufs) = (&stop_speculation, &bufs);
+            let (stop_speculation, bufs, byte_bufs) = (&stop_speculation, &bufs, &byte_bufs);
             let stats_arc = &stats_arc;
             let mut plans: Vec<Plan> = Vec::new();
             let mut next_from = header_len;
@@ -400,14 +539,6 @@ where
             let mut delivered: BTreeMap<usize, io::Result<Delivered<S>>> = BTreeMap::new();
             let mut next_plan = 0usize;
             let mut member = MemberCheck::default();
-            // Sizes the first chunks like later ones from a short sequential decode of the
-            // stream start; the sample decode is discarded.
-            let (mut ratio_in, mut ratio_out) = if config.ratio_sample_bytes > 0 {
-                p.sample_ratio(header_len, config.ratio_sample_bytes, chunk_output)
-            } else {
-                None
-            }
-            .unwrap_or((0, 0));
             let mut stream_done = false;
             #[cfg(test)]
             let forced: Option<Vec<u64>> = config.split_points.as_ref().map(|points| {
@@ -421,19 +552,58 @@ where
                 kept
             });
 
+            // Dispatch gate: keeps workers fed while bounding active jobs, memory-holding chunks
+            // (unconfirmed speculations, active deliveries, held chunks), and reordered deliveries.
+            // In resolve mode, delivered chunks have recycled their symbol buffers and do not count
+            // as memory-holding; in redecode mode the memory is the delivered output, so they do.
+            let can_dispatch = |plans_len: usize,
+                                next_plan: usize,
+                                speculated_len: usize,
+                                issued: usize,
+                                collected: usize,
+                                delivered_len: usize,
+                                held_len: usize|
+             -> bool {
+                let spec_unconfirmed = plans_len - next_plan;
+                let spec_active = spec_unconfirmed - speculated_len;
+                let deliver_active = (issued - collected) - delivered_len;
+                let active_jobs = spec_active + deliver_active;
+                let mem_holding = spec_unconfirmed
+                    + deliver_active
+                    + held_len
+                    + if sliding { delivered_len } else { 0 };
+                active_jobs < max_active
+                    && mem_holding < max_mem_chunks
+                    && delivered_len < max_delivered
+            };
+
             loop {
                 // Plan and dispatch chunks while the pipeline has room.
                 while !planning_done
                     && !stream_done
-                    && (plans.len() - next_plan) + (p.issued - p.collected) + p.held.len()
-                        < in_flight
+                    && can_dispatch(
+                        plans.len(),
+                        next_plan,
+                        speculated.len(),
+                        p.issued,
+                        p.collected,
+                        delivered.len(),
+                        p.held.len(),
+                    )
                 {
                     let i = plans.len();
                     let from_byte = next_from;
                     let ratio_known = ratio_in > 0 && ratio_out > 0;
+                    let target_out = if i == 0 {
+                        chunk_output.min(CHUNK0_OUTPUT_BYTES)
+                    } else {
+                        chunk_output
+                    };
                     let size = if ratio_known {
                         let ratio = ratio_out as f64 / ratio_in as f64;
-                        ((chunk_output as f64 / ratio) as u64).clamp(min_chunk, max_chunk)
+                        ((target_out as f64 / ratio) as u64).clamp(min_chunk, max_chunk)
+                    } else if i == 0 {
+                        INITIAL_CHUNK0_COMPRESSED.clamp(min_chunk, max_chunk)
                     } else {
                         INITIAL_CHUNK_COMPRESSED.clamp(min_chunk, max_chunk)
                     };
@@ -463,14 +633,16 @@ where
                     }
                     next_from = to_byte;
                     plans.push(Plan { to_byte });
-                    // Symbol buffer for the expected output plus the decoder's slack, so that the
-                    // buffer does not grow (and copy) while decoding.
+                    // Symbol buffer for the expected output plus the decoder's slack, quantized to
+                    // coarse steps so pooled buffers are reused without reallocating on small
+                    // compression-ratio drift.
                     let reserve = if ratio_known {
                         let expected =
                             (to_byte - from_byte) as f64 * ratio_out as f64 / ratio_in as f64;
-                        ((expected * 1.125) as usize)
+                        let raw = ((expected * 1.125) as usize)
                             .saturating_add(128 << 10)
-                            .min(cap.saturating_add(128 << 10))
+                            .min(max_reserve);
+                        quantize_reserve(raw, max_reserve)
                     } else {
                         0
                     };
@@ -506,6 +678,7 @@ where
                                 sliding,
                                 stop_speculation,
                                 bufs,
+                                byte_bufs,
                                 stats,
                             );
                             if let Some(st) = stats {
@@ -516,18 +689,17 @@ where
                                     Speculation::Decoded(d) => {
                                         stats::add(&st.spec_decoded, 1);
                                         stats::add(&st.spec_symbols, d.len() as u64);
-                                        // Counted only for chunks that kept all their symbols.
-                                        if d.dropped == 0 {
-                                            let n = d.syms.len();
-                                            let clean_from = d
-                                                .syms
-                                                .iter()
-                                                .rposition(|&v| v & MARKER != 0)
-                                                .map_or(0, |m| m + 1 + WINDOW_SIZE);
-                                            stats::add(
-                                                &st.marker_free_symbols,
-                                                n.saturating_sub(clean_from) as u64,
-                                            );
+                                        match &d.data {
+                                            DecodedData::Direct { .. } => {
+                                                stats::add(&st.marker_free_symbols, d.len() as u64);
+                                            },
+                                            DecodedData::Palette(pb) => {
+                                                stats::add(
+                                                    &st.marker_free_symbols,
+                                                    pb.marker_free_symbols() as u64,
+                                                );
+                                            },
+                                            DecodedData::Sliding { .. } => {},
                                         }
                                     },
                                     Speculation::Failed { .. } => stats::add(&st.spec_failed, 1),
@@ -588,10 +760,18 @@ where
                             break;
                         }
                         // Each sequentially decoded piece is delivered on its own. Like the tail,
-                        // pieces wait for room among the deliveries in flight, so that memory stays
-                        // bounded on run-heavy data where every chunk reaches the symbol cap; the
-                        // chunk is confirmed again once deliveries have been collected.
-                        if p.issued - p.collected >= in_flight {
+                        // pieces wait until the deliveries in flight leave room, so that memory
+                        // stays bounded on run-heavy data where every chunk reaches the symbol
+                        // cap; the chunk is confirmed again once deliveries have been collected.
+                        if !can_dispatch(
+                            next_plan,
+                            next_plan,
+                            0,
+                            p.issued,
+                            p.collected,
+                            delivered.len(),
+                            p.held.len(),
+                        ) {
                             speculated.insert(next_plan, spec);
                             gap_blocked = true;
                             break 'confirm;
@@ -628,13 +808,13 @@ where
                         if let Speculation::Decoded(old) =
                             std::mem::replace(&mut spec, Speculation::Decoded(r))
                         {
-                            p.bufs.lock().map(|mut b| b.push(old.syms)).ok();
+                            old.recycle(p.bufs, p.byte_bufs);
                         }
                         from_worker = false;
                     }
                     if p.prev_end == End::FileEnd {
                         if let Speculation::Decoded(old) = spec {
-                            p.bufs.lock().map(|mut b| b.push(old.syms)).ok();
+                            old.recycle(p.bufs, p.byte_bufs);
                         }
                         stream_done = true;
                         break;
@@ -664,7 +844,15 @@ where
                     if !p.committed {
                         p.commit(scope, &tx);
                     }
-                    if p.issued - p.collected < in_flight {
+                    if can_dispatch(
+                        plans.len(),
+                        next_plan,
+                        speculated.len(),
+                        p.issued,
+                        p.collected,
+                        delivered.len(),
+                        p.held.len(),
+                    ) {
                         let r = p.decode_from_prev_end(
                             Stop::AtOrAfter(u64::MAX),
                             tail_cap,
@@ -716,9 +904,25 @@ where
                 // A gap fill that waited for room among the deliveries resumes once collecting
                 // them has made room; deliveries collected above may have been all that was in
                 // flight, so waiting for a message could then block for ever.
-                let resume_gap = gap_blocked && p.issued - p.collected < in_flight;
-                let room =
-                    (plans.len() - next_plan) + (p.issued - p.collected) + p.held.len() < in_flight;
+                let resume_gap = gap_blocked
+                    && can_dispatch(
+                        next_plan,
+                        next_plan,
+                        0,
+                        p.issued,
+                        p.collected,
+                        delivered.len(),
+                        p.held.len(),
+                    );
+                let room = can_dispatch(
+                    plans.len(),
+                    next_plan,
+                    speculated.len(),
+                    p.issued,
+                    p.collected,
+                    delivered.len(),
+                    p.held.len(),
+                );
                 if resume_gap || (room && !stream_done && (!planning_done || tail)) {
                     continue;
                 }

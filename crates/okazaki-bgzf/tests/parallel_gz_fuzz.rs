@@ -29,7 +29,11 @@ use okazaki_bgzf::parallel_gz::{
     decompress_file_parallel_with_config,
 };
 
-const MODES: [DeliveryMode; 2] = [DeliveryMode::Resolve, DeliveryMode::Redecode];
+const MODES: [DeliveryMode; 3] = [
+    DeliveryMode::Resolve,
+    DeliveryMode::Redecode,
+    DeliveryMode::Auto,
+];
 
 // ============================================================================
 // Harness plumbing
@@ -1032,7 +1036,8 @@ fn window_edge_sweeps_member_boundary() {
                         continue;
                     }
                     for max_markers in [64usize << 20, 0] {
-                        let mut cfg = ParallelGzConfig::default();
+                        let mut cfg =
+                            ParallelGzConfig::default().set_delivery_mode(DeliveryMode::Resolve);
                         cfg = cfg.set_min_parallel_bytes(0);
                         cfg = cfg.set_chunk_compressed_bytes(chunk);
                         cfg = cfg.set_min_chunk_bytes(4_096);
@@ -1085,7 +1090,7 @@ fn member_ends_during_marker_phase() {
         let expected = Ok(raw);
         for threads in [3usize, 4, 8] {
             for chunk in [4_096usize, 7_000, 12_000] {
-                let mut cfg = ParallelGzConfig::default();
+                let mut cfg = ParallelGzConfig::default().set_delivery_mode(DeliveryMode::Resolve);
                 cfg = cfg.set_min_parallel_bytes(0);
                 cfg = cfg.set_chunk_compressed_bytes(chunk);
                 cfg = cfg.set_min_chunk_bytes(4_096);
@@ -1131,7 +1136,7 @@ fn sequential_continuation_hands_back_to_parallel() {
         file.extend_from_slice(&trailer(&raw));
         let expected = Ok(raw);
         for threads in [3usize, 4, 8] {
-            let mut cfg = ParallelGzConfig::default();
+            let mut cfg = ParallelGzConfig::default().set_delivery_mode(DeliveryMode::Resolve);
             cfg = cfg.set_min_parallel_bytes(0);
             cfg = cfg.set_chunk_compressed_bytes(r.pick(&[4_096usize, 10_000, 30_000]));
             cfg = cfg.set_min_chunk_bytes(4_096);
@@ -1177,7 +1182,7 @@ fn marker_budget_pause_path() {
         let expected = Ok(raw.clone());
         for threads in [3usize, 4, 8] {
             for max_markers in [0usize, 1, 10_000] {
-                let mut cfg = ParallelGzConfig::default();
+                let mut cfg = ParallelGzConfig::default().set_delivery_mode(DeliveryMode::Resolve);
                 cfg = cfg.set_min_parallel_bytes(0);
                 cfg = cfg.set_chunk_compressed_bytes(4_096);
                 cfg = cfg.set_min_chunk_bytes(4_096);

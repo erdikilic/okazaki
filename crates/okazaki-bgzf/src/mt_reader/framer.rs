@@ -4,12 +4,11 @@ use std::io::{self, Read};
 
 use super::batch::{BatchSlot, RawFrame};
 use crate::format::{
-    BGZF_HEADER_SIZE, BGZF_MAX_BLOCK_SIZE, BGZF_TRAILER_SIZE, is_valid_header_prefix,
-    parse_header_bsize,
+    BGZF_HEADER_SIZE, BGZF_MAX_BLOCK_SIZE, is_valid_header_prefix, parse_header_bsize,
 };
 
 /// Result of framing the block that starts at the beginning of a buffer.
-pub(super) enum Frame {
+pub(crate) enum Frame {
     /// A complete block of `len` bytes whose DEFLATE data starts at `cdata_offset`.
     Complete { len: usize, cdata_offset: usize },
     /// The buffer ends before the block does; framing needs at least this many bytes from the
@@ -28,30 +27,14 @@ pub(super) enum Frame {
 ///
 /// Returns `InvalidData` for an invalid header, `BSIZE` or extra field.
 #[inline]
-pub(super) fn frame_block(buf: &[u8]) -> io::Result<Frame> {
+pub(crate) fn frame_block(buf: &[u8]) -> io::Result<Frame> {
     let avail = buf.len();
     if avail < BGZF_HEADER_SIZE {
         return Ok(Frame::NeedMore(BGZF_HEADER_SIZE));
     }
     let hdr = buf;
-    if hdr[0] == 0x1f
-        && hdr[1] == 0x8b
-        && hdr[2] == 0x08
-        && hdr[3] == 0x04
-        && hdr[10] == 0x06
-        && hdr[11] == 0x00
-        && hdr[12] == b'B'
-        && hdr[13] == b'C'
-        && hdr[14] == 0x02
-        && hdr[15] == 0x00
-    {
-        let block_size = usize::from(u16::from_le_bytes([hdr[16], hdr[17]])) + 1;
-        if block_size < BGZF_HEADER_SIZE + BGZF_TRAILER_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid BGZF BSIZE",
-            ));
-        }
+    if let Some(res) = crate::format::parse_canonical_header_bsize(hdr) {
+        let block_size = res?;
         if avail < block_size {
             return Ok(Frame::NeedMore(block_size));
         }
@@ -89,7 +72,7 @@ pub(super) fn frame_block(buf: &[u8]) -> io::Result<Frame> {
 }
 
 /// The error for input that ends inside a block.
-pub(super) fn truncated_block() -> io::Error {
+pub(crate) fn truncated_block() -> io::Error {
     io::Error::new(
         io::ErrorKind::UnexpectedEof,
         "truncated BGZF block at end of stream",
@@ -199,16 +182,15 @@ impl<R: Read> DirectFramer<R> {
                 return Ok(true);
             }
 
-            // More compressed bytes are needed. Without a complete frame yet, read up to one
-            // more full 64 KiB block; with at least one frame, read up to `read_limit`, and
-            // dispatch the batch once `read_limit` is reached.
-            let target_end = if slot.frames.is_empty() {
-                (filled + BGZF_MAX_BLOCK_SIZE).min(slot.raw_buf.len())
-            } else if filled < read_limit {
+            // Read up to `read_limit` in one call while below it; if a single block straddles
+            // past `read_limit` before any frame is complete, allow reading up to one more full
+            // 64 KiB block. Once at least one complete frame has been framed and `read_limit` is
+            // reached, keep the partial trailing bytes for the next batch and dispatch this one.
+            let target_end = if filled < read_limit {
                 read_limit
+            } else if slot.frames.is_empty() {
+                (filled + BGZF_MAX_BLOCK_SIZE).min(slot.raw_buf.len())
             } else {
-                // At least one complete frame and `read_limit` reached: keep the partial
-                // trailing bytes for the next batch and dispatch this one.
                 if pos < filled {
                     self.leftover.extend_from_slice(&slot.raw_buf[pos..filled]);
                 }

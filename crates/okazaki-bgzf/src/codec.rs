@@ -73,6 +73,13 @@ mod imp {
 
     use super::CompressionLevel;
 
+    #[inline]
+    pub(crate) fn crc32(src: &[u8]) -> u32 {
+        let mut crc = libdeflater::Crc::new();
+        crc.update(src);
+        crc.sum()
+    }
+
     pub(crate) struct Decoder {
         inner: libdeflater::Decompressor,
     }
@@ -123,39 +130,28 @@ mod imp {
                     ),
                 ));
             }
-            if verify_crc {
-                let mut crc = libdeflater::Crc::new();
-                crc.update(dst);
-                if crc.sum() != expected_crc32 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "BGZF block CRC-32 checksum mismatch",
-                    ));
-                }
+            if verify_crc && crc32(dst) != expected_crc32 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "BGZF block CRC-32 checksum mismatch",
+                ));
             }
             Ok(())
         }
     }
 
-    pub(crate) struct Encoder {
-        level: CompressionLevel,
+    pub(crate) struct RawEncoder {
         inner: libdeflater::Compressor,
     }
 
-    impl Encoder {
+    impl RawEncoder {
         #[inline]
         pub(crate) fn new(level: CompressionLevel) -> Self {
             let lvl = libdeflater::CompressionLvl::new(i32::from(level.get()))
                 .expect("CompressionLevel is pre-validated");
             Self {
-                level,
                 inner: libdeflater::Compressor::new(lvl),
             }
-        }
-
-        #[inline]
-        pub(crate) fn level(&self) -> CompressionLevel {
-            self.level
         }
 
         #[inline]
@@ -174,9 +170,7 @@ mod imp {
                 .inner
                 .deflate_compress(src, dst)
                 .map_err(|e| io::Error::other(format!("BGZF compression failed: {e:?}")))?;
-            let mut crc = libdeflater::Crc::new();
-            crc.update(src);
-            Ok((n, crc.sum()))
+            Ok((n, crc32(src)))
         }
     }
 }
@@ -191,6 +185,11 @@ mod imp {
     use zlib_rs::{Deflate, DeflateFlush, Inflate, InflateFlush, Status, compress_bound};
 
     use super::CompressionLevel;
+
+    #[inline]
+    pub(crate) fn crc32(src: &[u8]) -> u32 {
+        zlib_rs::crc32::crc32(0, src)
+    }
 
     pub(crate) struct Decoder {
         inner: Inflate,
@@ -223,7 +222,7 @@ mod imp {
                     "BGZF block inflate size mismatch",
                 ));
             }
-            if verify_crc && zlib_rs::crc32::crc32(0, dst) != expected_crc32 {
+            if verify_crc && crc32(dst) != expected_crc32 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "BGZF block CRC-32 checksum mismatch",
@@ -233,22 +232,15 @@ mod imp {
         }
     }
 
-    pub(crate) struct Encoder {
-        level: CompressionLevel,
+    pub(crate) struct RawEncoder {
         inner: Deflate,
     }
 
-    impl Encoder {
+    impl RawEncoder {
         pub(crate) fn new(level: CompressionLevel) -> Self {
             Self {
-                level,
                 inner: Deflate::new(i32::from(level.get()), false, 15),
             }
-        }
-
-        #[inline]
-        pub(crate) fn level(&self) -> CompressionLevel {
-            self.level
         }
 
         #[inline]
@@ -270,8 +262,7 @@ mod imp {
                 return Err(io::Error::other("BGZF compression did not finish"));
             }
             let n = self.inner.total_out() as usize;
-            let crc = zlib_rs::crc32::crc32(0, src);
-            Ok((n, crc))
+            Ok((n, crc32(src)))
         }
     }
 }
@@ -286,6 +277,10 @@ mod imp {
     use std::io;
 
     use super::CompressionLevel;
+
+    pub(crate) fn crc32(_src: &[u8]) -> u32 {
+        0
+    }
 
     pub(crate) struct Decoder;
 
@@ -305,15 +300,11 @@ mod imp {
         }
     }
 
-    pub(crate) struct Encoder(CompressionLevel);
+    pub(crate) struct RawEncoder;
 
-    impl Encoder {
-        pub(crate) fn new(level: CompressionLevel) -> Self {
-            Self(level)
-        }
-
-        pub(crate) fn level(&self) -> CompressionLevel {
-            self.0
+    impl RawEncoder {
+        pub(crate) fn new(_level: CompressionLevel) -> Self {
+            Self
         }
 
         pub(crate) fn compress_bound(&mut self, len: usize) -> usize {
@@ -330,4 +321,82 @@ mod imp {
     }
 }
 
-pub(crate) use imp::{Decoder, Encoder};
+/// Writes a single final RFC 1951 stored DEFLATE block (`BFINAL=1, BTYPE=00`) for `src`
+/// (`src.len() <= u16::MAX`) into `dst[..src.len() + 5]`.
+#[inline]
+pub(crate) fn write_stored_block(src: &[u8], dst: &mut [u8]) {
+    let len = src.len() as u16;
+    let nlen = !len;
+    dst[0] = 0x01;
+    dst[1..3].copy_from_slice(&len.to_le_bytes());
+    dst[3..5].copy_from_slice(&nlen.to_le_bytes());
+    dst[5..5 + src.len()].copy_from_slice(src);
+}
+
+pub(crate) struct Encoder {
+    level: CompressionLevel,
+    /// `None` for [`CompressionLevel::NONE`], which writes stored DEFLATE blocks directly.
+    inner: Option<imp::RawEncoder>,
+    /// Reusable pre-zeroed scratch buffer for stateless block encoding into arbitrary caller
+    /// `Vec`s.
+    scratch: Vec<u8>,
+}
+
+impl Encoder {
+    #[inline]
+    pub(crate) fn new(level: CompressionLevel) -> Self {
+        let inner = (level != CompressionLevel::NONE).then(|| imp::RawEncoder::new(level));
+        Self {
+            level,
+            inner,
+            scratch: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn level(&self) -> CompressionLevel {
+        self.level
+    }
+
+    #[inline]
+    pub(crate) fn compress_bound(&mut self, len: usize) -> usize {
+        match self.inner.as_mut() {
+            Some(enc) => enc.compress_bound(len),
+            None => len + 5,
+        }
+    }
+
+    /// Compresses `src` with raw DEFLATE into `dst`, returning `(compressed_len, crc32)`.
+    #[inline]
+    pub(crate) fn deflate_block(&mut self, src: &[u8], dst: &mut [u8]) -> io::Result<(usize, u32)> {
+        match self.inner.as_mut() {
+            Some(enc) => enc.deflate_block(src, dst),
+            None => {
+                debug_assert!(src.len() <= u16::MAX as usize);
+                write_stored_block(src, dst);
+                Ok((src.len() + 5, crc32(src)))
+            },
+        }
+    }
+
+    /// Compresses `src` into the encoder's reusable scratch buffer, returning
+    /// `(compressed_slice, crc32)`.
+    #[inline]
+    pub(crate) fn deflate_to_scratch(&mut self, src: &[u8]) -> io::Result<(&[u8], u32)> {
+        let bound = self.compress_bound(src.len());
+        if self.scratch.len() < bound {
+            self.scratch.resize(bound, 0);
+        }
+        let (n, crc32) = match self.inner.as_mut() {
+            Some(enc) => enc.deflate_block(src, &mut self.scratch[..bound])?,
+            None => {
+                debug_assert!(src.len() <= u16::MAX as usize);
+                write_stored_block(src, &mut self.scratch[..src.len() + 5]);
+                (src.len() + 5, crc32(src))
+            },
+        };
+        Ok((&self.scratch[..n], crc32))
+    }
+}
+
+pub(crate) use imp::{Decoder, crc32};

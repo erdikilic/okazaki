@@ -95,6 +95,99 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// Bit reader that refills eight bytes at a time and pads with zeros past the end of the data.
+/// [`WideBits::bit_pos`] beyond `data.len() * 8` means the stream ran out.
+pub(super) struct WideBits<'a> {
+    pub(super) data: &'a [u8],
+    pub(super) pos: usize,
+    pub(super) buf: u64,
+    pub(super) left: u32,
+}
+
+impl<'a> WideBits<'a> {
+    #[inline]
+    pub(super) fn new(data: &'a [u8], bit: usize) -> Self {
+        let mut b = Self {
+            data,
+            pos: bit >> 3,
+            buf: 0,
+            left: 0,
+        };
+        b.refill();
+        let skip = (bit & 7) as u32;
+        b.consume(skip);
+        b
+    }
+
+    /// Ensures at least 56 bits are buffered. Bits above `left` always hold the following stream
+    /// bits, so overlapping eight-byte loads are idempotent.
+    #[inline(always)]
+    pub(super) fn refill(&mut self) {
+        if let Some(bytes) = self.data.get(self.pos..self.pos + 8) {
+            let w = u64::from_le_bytes(bytes.try_into().unwrap());
+            self.buf |= w << self.left;
+            self.pos += ((63 - self.left) >> 3) as usize;
+            self.left |= 56;
+        } else {
+            while self.left <= 56 {
+                if let Some(&byte) = self.data.get(self.pos) {
+                    self.buf |= u64::from(byte) << self.left;
+                }
+                self.pos += 1;
+                self.left += 8;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn consume(&mut self, n: u32) {
+        self.buf >>= n;
+        self.left -= n;
+    }
+
+    #[inline(always)]
+    pub(super) fn peek(&self, n: u32) -> usize {
+        (self.buf & ((1u64 << n) - 1)) as usize
+    }
+
+    #[inline(always)]
+    pub(super) fn read_bits(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        if self.left < n {
+            self.refill();
+        }
+        let v = (self.buf & ((1u64 << n) - 1)) as u32;
+        self.consume(n);
+        if self.bit_pos() > self.end_bit() {
+            return None;
+        }
+        Some(v)
+    }
+
+    #[inline(always)]
+    pub(super) fn align_to_byte(&mut self) {
+        let drop = self.left & 7;
+        self.consume(drop);
+    }
+
+    #[inline(always)]
+    pub(super) fn read_u16_aligned(&mut self) -> Option<u16> {
+        self.read_bits(16).map(|v| v as u16)
+    }
+
+    #[inline(always)]
+    pub(super) fn bit_pos(&self) -> usize {
+        (self.pos << 3) - self.left as usize
+    }
+
+    #[inline(always)]
+    pub(super) fn end_bit(&self) -> usize {
+        self.data.len() << 3
+    }
+}
+
 #[cfg(test)]
 pub(super) struct BitWriter {
     pub(super) bytes: Vec<u8>,

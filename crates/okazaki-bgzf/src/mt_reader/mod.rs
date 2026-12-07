@@ -23,7 +23,7 @@
 mod batch;
 mod batch_reader;
 mod builder;
-mod framer;
+pub(crate) mod framer;
 #[cfg(any(unix, windows))]
 mod positioned;
 mod streaming;

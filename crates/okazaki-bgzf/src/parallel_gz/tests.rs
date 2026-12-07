@@ -17,7 +17,11 @@ use super::{
 };
 
 /// Delivery modes every whole-file test runs in.
-const MODES: [DeliveryMode; 2] = [DeliveryMode::Resolve, DeliveryMode::Redecode];
+const MODES: [DeliveryMode; 3] = [
+    DeliveryMode::Resolve,
+    DeliveryMode::Redecode,
+    DeliveryMode::Auto,
+];
 
 /// FASTQ-like, random, and highly repetitive payloads mixed in one buffer.
 fn marker_test_payload(seed: u64, len: usize) -> Vec<u8> {
@@ -119,11 +123,14 @@ fn tmp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
     p
 }
 
+/// Small chunks, in `Resolve` unless a test sets another mode: the default `Auto` would pick
+/// `Redecode` for some test data and leave `Resolve` without coverage.
 fn small_config() -> ParallelGzConfig {
     ParallelGzConfig {
         min_parallel_bytes: 0,
         chunk_compressed_bytes: 256 << 10,
         min_chunk_bytes: 64 << 10,
+        delivery_mode: DeliveryMode::Resolve,
         ..ParallelGzConfig::default()
     }
 }
@@ -981,20 +988,20 @@ fn later_member_with_long_header_is_decoded() {
     }
 }
 
-/// Pools of fewer than three threads are declined before any callback runs.
+/// Pools of fewer than two threads are declined before any callback runs.
 #[test]
 fn small_pools_decline_without_callbacks() {
     let raw = random_fastq(4 << 20, 0x7e0);
     let path = tmp_file("small_pool.gz", &gzip(&raw, 6));
-    for threads in [1, 2] {
+    let (r, pieces) = decode_pieces(&path, &small_config(), 1);
+    assert!(matches!(r, Ok(false)), "1 thread: {r:?}");
+    assert!(pieces.is_empty());
+    for threads in [2, 3] {
         let (r, pieces) = decode_pieces(&path, &small_config(), threads);
-        assert!(matches!(r, Ok(false)), "{threads} threads: {r:?}");
-        assert!(pieces.is_empty());
+        assert!(matches!(r, Ok(true)), "{threads} threads: {r:?}");
+        assert!(pieces.concat() == raw);
     }
-    let (r, pieces) = decode_pieces(&path, &small_config(), 3);
     let _ = std::fs::remove_file(&path);
-    assert!(matches!(r, Ok(true)), "3 threads: {r:?}");
-    assert!(pieces.concat() == raw);
 }
 
 /// One chunk in flight still decodes: a confirmed chunk waits for its successor, so the pipeline
@@ -1066,7 +1073,8 @@ fn stats_count_chunks_and_bytes() {
                 assert!(reinflated > 0);
                 assert!(get(&stats.reinflated_bytes) > 0);
             },
-            _ => assert_eq!(reinflated, 0),
+            // `Auto` keeps `Resolve` here: 3 threads times a ratio below 4 is far below 110.
+            DeliveryMode::Resolve | DeliveryMode::Auto => assert_eq!(reinflated, 0),
         }
         assert!(!stats.summary().is_empty());
     }
@@ -1140,13 +1148,19 @@ fn reference_into_previous_member_is_rejected() {
 fn reinflation_mismatch_is_an_error() {
     use std::sync::atomic::AtomicBool;
 
-    use super::chunk::{BufPool, ChunkInput, End, Pos, Stop, decode_range, reinflate};
+    use super::chunk::{
+        BufPool, ByteBufPool, ChunkInput, DecodedData, End, Pos, Stop, decode_range, reinflate,
+    };
 
     let raw = random_fastq(2 << 20, 0x1f6);
     let path = tmp_file("reinflate_mismatch.gz", &gzip(&raw, 6));
     let file = std::fs::File::open(&path).unwrap();
     let len = file.metadata().unwrap().len();
-    let (abort, bufs) = (AtomicBool::new(false), BufPool::default());
+    let (abort, bufs, byte_bufs) = (
+        AtomicBool::new(false),
+        BufPool::default(),
+        ByteBufPool::default(),
+    );
     let mut input = ChunkInput::new(&file, len, 10);
     let start = Pos::Block(10 << 3);
     let stop = Stop::AtOrAfter(u64::MAX);
@@ -1161,11 +1175,18 @@ fn reinflation_mismatch_is_an_error() {
         true,
         &abort,
         &bufs,
+        &byte_bufs,
         &mut None,
         None,
     )
     .unwrap();
-    assert!(d.reinflate && d.dropped > 0 && d.syms.len() < 1 << 20);
+    assert!(d.is_reinflate());
+    match &d.data {
+        DecodedData::Sliding { tail, dropped } => {
+            assert!(*dropped > 0 && tail.len() < 1 << 20);
+        },
+        _ => panic!("expected sliding payload"),
+    }
     assert_eq!(d.len(), raw.len());
     assert_eq!(d.end, End::FileEnd);
     let window = [0u8; WINDOW_SIZE];
@@ -1197,10 +1218,14 @@ fn reinflation_mismatch_is_an_error() {
     assert!(r.is_err(), "missing member end accepted");
     d.member_ends = member_ends;
     for delta in [1isize, -1] {
-        d.dropped = d.dropped.wrapping_add_signed(delta);
+        if let DecodedData::Sliding { dropped, .. } = &mut d.data {
+            *dropped = dropped.wrapping_add_signed(delta);
+        }
         let (r, _) = run(&d);
         assert!(r.is_err(), "length off by {delta} accepted");
-        d.dropped = d.dropped.wrapping_add_signed(-delta);
+        if let DecodedData::Sliding { dropped, .. } = &mut d.data {
+            *dropped = dropped.wrapping_add_signed(-delta);
+        }
     }
     let _ = std::fs::remove_file(&path);
 }
@@ -1315,9 +1340,10 @@ fn multi_member_header_heavy_stream_bounds_chunk_input() {
     let path = tmp_file("header_heavy_members.gz", &gz);
     let file = std::fs::File::open(&path).unwrap();
     let len = file.metadata().unwrap().len();
-    let (abort, bufs) = (
+    let (abort, bufs, byte_bufs) = (
         std::sync::atomic::AtomicBool::new(false),
         super::chunk::BufPool::default(),
+        super::chunk::ByteBufPool::default(),
     );
     let first_hdr = super::parse_gzip_header(&gz).unwrap() as u64;
     let mut input = super::chunk::ChunkInput::new(&file, len, first_hdr);
@@ -1332,6 +1358,7 @@ fn multi_member_header_heavy_stream_bounds_chunk_input() {
         false,
         &abort,
         &bufs,
+        &byte_bufs,
         &mut None,
         None,
     )
@@ -1343,17 +1370,395 @@ fn multi_member_header_heavy_stream_bounds_chunk_input() {
         input.buffered_len()
     );
     assert_eq!(d.len(), expected.len());
-    let decoded_bytes: Vec<u8> = d.syms.iter().map(|&s| s as u8).collect();
-    assert_eq!(decoded_bytes, expected);
+    let super::chunk::DecodedData::Palette(pb) = &d.data else {
+        panic!("expected palette payload");
+    };
+    assert_eq!(pb.tiles.len(), 1);
+    assert_eq!(pb.tiles[0].kind, super::palette::TileKind::AsciiLiteral);
+    assert_eq!(
+        &pb.data[pb.tiles[0].data_start..pb.tiles[0].data_end],
+        &expected[..]
+    );
+}
+
+#[test]
+fn validate_kraft_handles_complete_oversubscribed_undersubscribed_and_single() {
+    use super::huffman::validate_kraft;
+
+    // Complete 2-symbol tree: two 1-bit codes.
+    assert!(validate_kraft(&[1, 1], false));
+    assert!(validate_kraft(&[1, 1], true));
+    // Complete 3-symbol tree: 1, 2, 2.
+    assert!(validate_kraft(&[1, 2, 2], false));
+    // Oversubscribed: three 1-bit codes.
+    assert!(!validate_kraft(&[1, 1, 1], false));
+    assert!(!validate_kraft(&[1, 1, 1], true));
+    // Undersubscribed: two 2-bit codes.
+    assert!(!validate_kraft(&[2, 2], false));
+    assert!(!validate_kraft(&[2, 2], true));
+    // Empty and single 1-bit code: allowed only with `allow_incomplete_single`.
+    assert!(!validate_kraft(&[0, 0, 0], false));
+    assert!(validate_kraft(&[0, 0, 0], true));
+    assert!(!validate_kraft(&[0, 1, 0], false));
+    assert!(validate_kraft(&[0, 1, 0], true));
+    // Single 2-bit code is rejected even when `allow_incomplete_single` is true.
+    assert!(!validate_kraft(&[0, 2, 0], true));
+    // Code length > 15 is always rejected.
+    assert!(!validate_kraft(&[16], true));
+}
+
+#[test]
+fn inflate_fast_loop_edge_cases_match_reference() {
+    // Exercises RLE dist=1, short periods dist=2..15, non-overlapping dist>=16, overlapping
+    // matches, 32 KiB window boundary copies, short tails, and table reuse across dynamic, fixed,
+    // and stored blocks.
+    let mut payload = Vec::new();
+    // 1. RLE runs (dist=1) of varying lengths including 3..=258 and >3000.
+    for len in [3usize, 4, 7, 8, 15, 16, 17, 63, 258, 1024] {
+        payload.extend(std::iter::repeat_n(b'~', len));
+        payload.push(b'!');
+    }
+    // 2. Short-period repeating patterns for every distance in 2..=15.
+    for period in 2usize..=15 {
+        let pat: Vec<u8> = (0..period).map(|k| b'A' + (k as u8)).collect();
+        for _ in 0..40 {
+            payload.extend_from_slice(&pat);
+        }
+        payload.push(b'\n');
+    }
+    // 3. Exact 32 KiB boundary echo: emit 32 KiB of distinct patterned bytes, then repeat.
+    let mut rnd = xorshift(0x3232_3232);
+    let block32k: Vec<u8> = (0..WINDOW_SIZE)
+        .map(|_| b'a' + (rnd() % 26) as u8)
+        .collect();
+    payload.extend_from_slice(&block32k);
+    payload.extend_from_slice(&block32k[..4096]);
+    payload.extend_from_slice(&block32k[WINDOW_SIZE - 4096..]);
+    // 4. Short tail literals at the very end of the block.
+    payload.extend_from_slice(b"XYZ");
+
+    for (level, strategy) in [
+        (1, zlib_rs::Strategy::Default),
+        (6, zlib_rs::Strategy::Default),
+        (9, zlib_rs::Strategy::Default),
+        (6, zlib_rs::Strategy::Fixed),
+        (6, zlib_rs::Strategy::HuffmanOnly),
+        (6, zlib_rs::Strategy::Rle),
+    ] {
+        let deflated = deflate_raw(&payload, level, strategy);
+        let mut br_ref = BitReader::from_bit_offset(&deflated, 0);
+        let mut br_fast = BitReader::from_bit_offset(&deflated, 0);
+        let (mut out_ref, mut out_fast) = (Vec::new(), Vec::new());
+        loop {
+            let r = decode_one_block_markers_reference(&mut br_ref, &mut out_ref, 0, false);
+            let f = decode_one_block_markers(&mut br_fast, &mut out_fast, 0, false);
+            assert_eq!(f, r, "level {level} strategy {strategy:?}");
+            assert_eq!(out_fast, out_ref, "level {level} strategy {strategy:?}");
+            assert_eq!(br_fast.bit_pos(), br_ref.bit_pos());
+            if r == Some(true) {
+                break;
+            }
+        }
+        let decoded_bytes: Vec<u8> = out_fast.iter().map(|&s| s as u8).collect();
+        assert_eq!(
+            decoded_bytes, payload,
+            "level {level} strategy {strategy:?}"
+        );
+    }
+}
+
+#[test]
+fn sync_finder_progressive_read_and_swar_scan_across_sizes() {
+    use std::sync::atomic::AtomicBool;
+
+    let abort = AtomicBool::new(false);
+    // Small (~128 KiB compressed), medium (~400 KiB compressed), and large (~1.5 MiB compressed)
+    // dynamic-block streams exercising 64 KiB, 256 KiB, and 768 KiB progressive sync stages.
+    for (idx, raw_len) in [512usize << 10, 2 << 20, 6 << 20].into_iter().enumerate() {
+        let raw = random_fastq(raw_len, 0x51a0 + idx as u64);
+        let gz = gzip(&raw, 6);
+        let path = tmp_file(&format!("sync_prog_{idx}.gz"), &gz);
+        let file = std::fs::File::open(&path).unwrap();
+        let file_len = file.metadata().unwrap().len();
+        let from_byte = (file_len / 3).max(16);
+        let cell = super::sync::SyncCell::new(from_byte, None);
+        let pos = cell.get(&file, file_len, &abort);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            matches!(pos, Some(super::chunk::Pos::Block(_))),
+            "size {raw_len}: expected verified Dynamic block sync point, got {pos:?}"
+        );
+        // Verify SWAR scan finds the exact same split point as scalar `quick_dynamic_header_check`.
+        let split =
+            find_deflate_block_start(&gz, (from_byte as usize) << 3, (gz.len() - 8) << 3, &abort);
+        assert_eq!(
+            split.map(|b| super::chunk::Pos::Block(b as u64)),
+            pos,
+            "size {raw_len}: SyncCell and find_deflate_block_start disagree"
+        );
+    }
+}
+
+#[test]
+fn palette_bytes_round_trip_and_simd_vs_scalar_equivalence() {
+    use super::inflate::MARKER;
+    use super::palette::{
+        PALETTE_MAX_MARKERS, PaletteBytes, TileKind, fill_palette_lut, init_ascii_lut,
+        resolve_palette_escaped, resolve_palette_no_escape, resolve_palette_no_escape_scalar,
+        resolve_raw_u16_bytes, with_encoder_scratch,
+    };
+
+    let mut rnd = xorshift(0x9a1e_77e5);
+    let mut window = [0u8; WINDOW_SIZE];
+    for b in &mut window {
+        *b = (rnd() & 0xff) as u8;
+    }
+
+    let reference_resolve = |syms: &[u16]| -> Vec<u8> {
+        syms.iter()
+            .map(|&s| {
+                if s & MARKER != 0 {
+                    window[usize::from(s & !MARKER)]
+                } else {
+                    s as u8
+                }
+            })
+            .collect()
+    };
+
+    let encode_and_resolve = |syms: &[u16], expected_kind: TileKind| -> Vec<u8> {
+        let mut pb = PaletteBytes::new(Vec::new());
+        with_encoder_scratch(|enc| pb.push_syms(syms, enc));
+        assert_eq!(pb.total_syms, syms.len());
+        assert_eq!(pb.tiles.len(), 1);
+        assert_eq!(pb.tiles[0].kind, expected_kind);
+
+        let tile = pb.tiles[0];
+        let src = &pb.data[tile.data_start..tile.data_end];
+        let mut out = vec![0u8; syms.len()];
+        let mut lut = init_ascii_lut();
+        match tile.kind {
+            TileKind::AsciiLiteral => out.copy_from_slice(src),
+            TileKind::PaletteNoEscape => {
+                let ps = tile.pal_start as usize;
+                let pal = &pb.palettes[ps..ps + usize::from(tile.pal_len)];
+                fill_palette_lut(&mut lut, pal, &window);
+                resolve_palette_no_escape(&mut out, src, &lut);
+                let mut scalar = vec![0u8; syms.len()];
+                resolve_palette_no_escape_scalar(&mut scalar, src, &lut);
+                assert_eq!(out, scalar, "SIMD and scalar disagree on PaletteNoEscape");
+            },
+            TileKind::PaletteEscaped => {
+                let ps = tile.pal_start as usize;
+                let pal = &pb.palettes[ps..ps + usize::from(tile.pal_len)];
+                fill_palette_lut(&mut lut, pal, &window);
+                let written = resolve_palette_escaped(&mut out, src, &lut, &window);
+                assert_eq!(written, syms.len());
+            },
+            TileKind::RawU16 => {
+                resolve_raw_u16_bytes(&mut out, src, &window);
+            },
+        }
+        out
+    };
+
+    // 1. Pure ASCII (< 0x80).
+    let ascii: Vec<u16> = (0..2048).map(|i| (i % 128) as u16).collect();
+    assert_eq!(
+        encode_and_resolve(&ascii, TileKind::AsciiLiteral),
+        reference_resolve(&ascii)
+    );
+
+    // 2. ASCII + <= 127 distinct markers (PaletteNoEscape).
+    let mut with_markers = Vec::with_capacity(4096);
+    for i in 0..4096usize {
+        if i % 5 == 0 {
+            with_markers.push(MARKER | ((i * 37) % PALETTE_MAX_MARKERS) as u16);
+        } else {
+            with_markers.push(u16::from(b"ACGT\n"[i % 5]));
+        }
+    }
+    assert_eq!(
+        encode_and_resolve(&with_markers, TileKind::PaletteNoEscape),
+        reference_resolve(&with_markers)
+    );
+
+    // 3. > 127 distinct markers + occasional non-ASCII bytes 0x80..=0xFF (PaletteEscaped).
+    let mut escaped = Vec::with_capacity(4096);
+    for i in 0..4096usize {
+        if i < 200 {
+            // 200 distinct markers: first 127 fit in palette, remaining 73 use 0xFF escapes.
+            escaped.push(MARKER | (i * 100) as u16);
+        } else if i % 64 == 0 {
+            escaped.push(0x80 + (i % 128) as u16);
+        } else {
+            escaped.push(u16::from(b'A') + (i % 4) as u16);
+        }
+    }
+    assert_eq!(
+        encode_and_resolve(&escaped, TileKind::PaletteEscaped),
+        reference_resolve(&escaped)
+    );
+
+    // 4. Dense non-ASCII binary data triggers clean fallback to RawU16.
+    let binary: Vec<u16> = (0..1024).map(|i| (i % 256) as u16).collect();
+    assert_eq!(
+        encode_and_resolve(&binary, TileKind::RawU16),
+        reference_resolve(&binary)
+    );
+
+    // 5. Exhaustive SIMD vs scalar equivalence across all lengths 0..=4096.
+    let mut lut = init_ascii_lut();
+    let pal: Vec<u16> = (0..PALETTE_MAX_MARKERS as u16).map(|i| i * 251).collect();
+    fill_palette_lut(&mut lut, &pal, &window);
+    let mut src = vec![0u8; 4096];
+    for (i, b) in src.iter_mut().enumerate() {
+        *b = if i % 19 == 0 {
+            0x80 + ((i / 19) % PALETTE_MAX_MARKERS) as u8
+        } else {
+            (i % 128) as u8
+        };
+    }
+    let mut simd_out = vec![0u8; 4096];
+    let mut scalar_out = vec![0u8; 4096];
+    for len in 0..=4096usize {
+        resolve_palette_no_escape(&mut simd_out[..len], &src[..len], &lut);
+        resolve_palette_no_escape_scalar(&mut scalar_out[..len], &src[..len], &lut);
+        assert_eq!(
+            &simd_out[..len],
+            &scalar_out[..len],
+            "SIMD vs scalar mismatch at len={len}"
+        );
+    }
+}
+
+#[test]
+fn auto_policy_and_chunk0_direct_match_reference_across_workloads() {
+    use std::sync::atomic::Ordering;
+
+    // 0. Auto is the default delivery mode.
+    assert_eq!(DeliveryMode::default(), DeliveryMode::Auto);
+    assert_eq!(
+        ParallelGzConfig::default().delivery_mode(),
+        DeliveryMode::Auto
+    );
+
+    // 1. Unit-test the static one-shot analytical rule `select_redecode`.
+    assert!(!super::pipeline::select_redecode(
+        DeliveryMode::Resolve,
+        32,
+        1,
+        100,
+        110.0
+    ));
+    assert!(super::pipeline::select_redecode(
+        DeliveryMode::Redecode,
+        2,
+        100,
+        100,
+        110.0
+    ));
+    assert!(!super::pipeline::select_redecode(
+        DeliveryMode::Auto,
+        8,
+        100,
+        400,
+        110.0
+    )); // 8 * 4 = 32 < 110
+    assert!(super::pipeline::select_redecode(
+        DeliveryMode::Auto,
+        16,
+        100,
+        800,
+        110.0
+    )); // 16 * 8 = 128 >= 110
+    assert!(!super::pipeline::select_redecode(
+        DeliveryMode::Auto,
+        16,
+        0,
+        0,
+        110.0
+    ));
+
+    // 2. End-to-end equivalence across Auto (both below and above threshold), Resolve, and Redecode
+    //    against flate2 across FASTQ, highly compressible, incompressible, and multi-member
+    //    workloads.
+    let fastq = random_fastq(3 << 20, 0xaa01);
+    let compressible = vec![b'~'; 6 << 20];
+    let mut rnd = xorshift(0xbb02);
+    let incompressible: Vec<u8> = (0..(2 << 20)).map(|_| (rnd() & 0xff) as u8).collect();
+    let multi_gz = [gzip(&fastq[..1 << 20], 6), gzip(&fastq[1 << 20..], 2)].concat();
+
+    let cases: [(&str, Vec<u8>, Vec<u8>); 4] = [
+        ("auto_fastq.gz", gzip(&fastq, 6), fastq.clone()),
+        ("auto_comp.gz", gzip(&compressible, 6), compressible),
+        ("auto_incomp.gz", gzip(&incompressible, 6), incompressible),
+        ("auto_multi.gz", multi_gz, fastq),
+    ];
+
+    for (name, gz, expected) in cases {
+        let mut reference = Vec::new();
+        io::Read::read_to_end(
+            &mut flate2::read::MultiGzDecoder::new(&gz[..]),
+            &mut reference,
+        )
+        .unwrap();
+        assert_eq!(reference, expected, "{name}: reference sanity");
+
+        let path = tmp_file(name, &gz);
+        for (mode, thresh) in [
+            (DeliveryMode::Resolve, 110.0),
+            (DeliveryMode::Redecode, 110.0),
+            (DeliveryMode::Auto, 1000.0), // Forces Resolve via Auto
+            (DeliveryMode::Auto, 1.0),    // Forces Redecode via Auto
+        ] {
+            let stats = Arc::new(super::ParallelGzStats::default());
+            let cfg = small_config()
+                .set_delivery_mode(mode)
+                .set_redecode_threshold(thresh)
+                .set_stats(Arc::clone(&stats));
+            let mut out = Vec::new();
+            let res = decompress_file_parallel_with_config(&path, &pool(4), &cfg, |c| {
+                out.extend_from_slice(&c);
+                Ok(())
+            })
+            .unwrap();
+            if res {
+                assert!(
+                    out == reference,
+                    "{name} ({mode:?}, thresh={thresh}): output differs"
+                );
+                if mode == DeliveryMode::Auto && thresh == 1000.0 {
+                    assert_eq!(
+                        stats.reinflate_chunks.load(Ordering::Relaxed),
+                        0,
+                        "{name}: high threshold Auto should stay in Resolve"
+                    );
+                }
+                if mode == DeliveryMode::Auto
+                    && thresh == 1.0
+                    && stats.chunks_confirmed.load(Ordering::Relaxed) > 1
+                {
+                    assert!(
+                        stats.reinflate_chunks.load(Ordering::Relaxed) > 0,
+                        "{name}: low threshold Auto should choose Redecode"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 /// Decodes `path` with a sink that counts the bytes handed to `on_slab` but not yet to
-/// `on_seams`, which is what the collecting sink of `decompress_file_parallel` buffers. Returns
-/// the result, the output and the peak of that count.
+/// `on_seams`, which is what the collecting sink of `decompress_file_parallel` buffers, and an
+/// `on_seams` that takes `seam_delay` per call. Returns the result, the output and the peak of
+/// that count.
 fn decode_counting_undelivered(
     path: &Path,
     cfg: &ParallelGzConfig,
     threads: usize,
+    seam_delay: std::time::Duration,
 ) -> (io::Result<bool>, Vec<u8>, usize) {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering::SeqCst;
@@ -1385,6 +1790,7 @@ fn decode_counting_undelivered(
         cfg,
         &sink,
         |states, _| {
+            std::thread::sleep(seam_delay);
             for s in states {
                 sink.live.fetch_sub(s.len(), SeqCst);
                 out.extend_from_slice(&s);
@@ -1435,7 +1841,8 @@ fn highly_compressible_input_bounds_undelivered_output() {
                 delivery_mode: mode,
                 ..ParallelGzConfig::default()
             };
-            let (r, out, peak) = decode_counting_undelivered(&path, &cfg, 4);
+            let (r, out, peak) =
+                decode_counting_undelivered(&path, &cfg, 4, std::time::Duration::ZERO);
             assert!(matches!(r, Ok(true)), "{name}, {mode:?}: {r:?}");
             assert!(out == *raw, "{name}, {mode:?}: output differs");
             assert!(
@@ -1444,5 +1851,126 @@ fn highly_compressible_input_bounds_undelivered_output() {
             );
         }
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// With re-decoding delivery, chunks keep their decompressed output from delivery until it is
+/// collected, so the chunks that may hold memory times the output each aims for stay within
+/// `symbol_memory_bytes`, at any thread count.
+#[test]
+fn redecode_limits_fit_symbol_memory() {
+    for budget in [64usize << 20, 1 << 30] {
+        let cfg = ParallelGzConfig {
+            symbol_memory_bytes: budget,
+            ..ParallelGzConfig::default()
+        };
+        for threads in [2usize, 3, 4, 8, 16, 32, 64, 128] {
+            let (max_active, max_mem_chunks, _, chunk_output, _) =
+                super::pipeline::pipeline_limits(&cfg, threads, true);
+            assert!(
+                max_mem_chunks >= max_active,
+                "{threads} threads: {max_mem_chunks}"
+            );
+            if chunk_output > 1 << 20 {
+                assert!(
+                    max_mem_chunks * chunk_output <= budget,
+                    "{threads} threads, budget {budget}: {max_mem_chunks} x {chunk_output}"
+                );
+            }
+        }
+    }
+}
+
+/// `DeliveryMode::Auto` choosing `Redecode` with a slow consumer: the output waiting for
+/// `on_seams` stays within `symbol_memory_bytes` (plus the chunks' deviation from their planned
+/// size).
+#[test]
+fn auto_redecode_bounds_output_waiting_for_a_slow_consumer() {
+    let raw = random_fastq(64 << 20, 0x3e3e);
+    let path = tmp_file("auto_redecode_budget.gz", &gzip(&raw, 1));
+    let budget = 24usize << 20;
+    let cfg = ParallelGzConfig {
+        min_parallel_bytes: 0,
+        min_chunk_bytes: 4 << 10,
+        symbol_memory_bytes: budget,
+        delivery_mode: DeliveryMode::Auto,
+        redecode_threshold: 1.0,
+        ..ParallelGzConfig::default()
+    };
+    let stats = Arc::new(super::ParallelGzStats::default());
+    let cfg = cfg.set_stats(Arc::clone(&stats));
+    let (r, out, peak) =
+        decode_counting_undelivered(&path, &cfg, 4, std::time::Duration::from_millis(20));
+    let _ = std::fs::remove_file(&path);
+    assert!(matches!(r, Ok(true)), "{r:?}");
+    assert!(out == raw, "output differs");
+    assert!(
+        stats
+            .reinflate_chunks
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0,
+        "Auto should choose Redecode"
+    );
+    assert!(
+        peak <= budget + budget / 2,
+        "{peak} undelivered bytes, budget {budget}"
+    );
+}
+
+/// The collecting sink reserves each chunk's buffer for the chunk size of the delivery mode
+/// `DeliveryMode::Auto` decides on, not the size planned for `Resolve`.
+#[test]
+fn chunk_output_is_reported_after_the_auto_decision() {
+    let raw = random_fastq(4 << 20, 0x7a7a);
+    let path = tmp_file("auto_chunk_output.gz", &gzip(&raw, 6));
+    let threads = 4;
+    let base = ParallelGzConfig {
+        min_parallel_bytes: 0,
+        symbol_memory_bytes: 64 << 20,
+        delivery_mode: DeliveryMode::Auto,
+        ..ParallelGzConfig::default()
+    };
+    for (threshold, sliding) in [(1.0, true), (1e12, false)] {
+        let cfg = base.clone().set_redecode_threshold(threshold);
+        let expected = super::pipeline::pipeline_limits(&cfg, threads, sliding).3;
+        let mut reported = None;
+        let file = std::fs::File::open(&path).unwrap();
+        let mut out = Vec::new();
+        let r = super::pipeline::run_file(
+            &file,
+            &pool(threads),
+            &cfg,
+            &CollectSink,
+            |c| reported = Some(c),
+            |states: Vec<Vec<u8>>, _| {
+                for s in states {
+                    out.extend_from_slice(&s);
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(r, Ok(true)), "{r:?}");
+        assert!(out == raw);
+        assert_eq!(reported, Some(expected), "threshold {threshold}");
+    }
+    let _ = std::fs::remove_file(&path);
+    // The budget gives the two modes different chunk sizes.
+    assert_ne!(
+        super::pipeline::pipeline_limits(&base, threads, true).3,
+        super::pipeline::pipeline_limits(&base, threads, false).3
+    );
+}
+
+/// Collects each chunk's bytes.
+struct CollectSink;
+
+impl ParallelGzSink<Vec<u8>> for CollectSink {
+    fn init_chunk(&self, _idx: usize, _origin: bool) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn on_slab(&self, st: &mut Vec<u8>, b: &[u8]) -> io::Result<()> {
+        st.extend_from_slice(b);
+        Ok(())
     }
 }

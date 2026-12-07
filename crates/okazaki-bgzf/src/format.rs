@@ -45,6 +45,31 @@ pub(crate) struct HeaderInfo {
     pub(crate) cdata_offset: usize,
 }
 
+/// Parses a canonical 18-byte BGZF header (`XLEN == 6`, immediate `BC` subfield) using two
+/// little-endian word loads. Returns `None` when `src` is shorter than 18 bytes or does not match
+/// the canonical layout (leaving extended-header and invalid-header handling to the caller).
+#[inline(always)]
+pub(crate) fn parse_canonical_header_bsize(src: &[u8]) -> Option<io::Result<usize>> {
+    if src.len() < BGZF_HEADER_SIZE {
+        return None;
+    }
+    let w0 = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+    let w1 = u64::from_le_bytes([
+        src[10], src[11], src[12], src[13], src[14], src[15], src[16], src[17],
+    ]);
+    if w0 == 0x0408_8b1f && (w1 & 0x0000_ffff_ffff_ffff) == 0x0002_4342_0006 {
+        let block_size = (w1 >> 48) as usize + 1;
+        if block_size < BGZF_MIN_BLOCK_SIZE {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BGZF BSIZE",
+            )));
+        }
+        return Some(Ok(block_size));
+    }
+    None
+}
+
 /// Parses a BGZF header from `src`, returning the total block size and DEFLATE start offset.
 ///
 /// Fast-paths the canonical 18-byte BGZF header (`XLEN == 6`, immediate `BC` subfield).
@@ -57,28 +82,9 @@ pub(crate) fn parse_header_bsize(src: &[u8]) -> io::Result<HeaderInfo> {
         ));
     }
 
-    // Fast path: canonical 18-byte BGZF header (written by htslib, noodles and this crate).
-    if src[0] == 0x1f
-        && src[1] == 0x8b
-        && src[2] == 0x08
-        && src[3] == 0x04
-        && src[10] == 0x06
-        && src[11] == 0x00
-        && src[12] == b'B'
-        && src[13] == b'C'
-        && src[14] == 0x02
-        && src[15] == 0x00
-    {
-        let bsize = u16::from_le_bytes([src[16], src[17]]);
-        let block_size = usize::from(bsize) + 1;
-        if block_size < BGZF_MIN_BLOCK_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid BGZF BSIZE",
-            ));
-        }
+    if let Some(res) = parse_canonical_header_bsize(src) {
         return Ok(HeaderInfo {
-            block_size,
+            block_size: res?,
             cdata_offset: BGZF_HEADER_SIZE,
         });
     }

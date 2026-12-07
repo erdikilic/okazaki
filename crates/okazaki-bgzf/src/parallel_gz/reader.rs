@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{fmt, thread};
 
-use crossbeam_channel::{Receiver, RecvError, RecvTimeoutError, TryRecvError};
+use crossbeam_channel::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
 
-use super::{ParallelGzConfig, decompress_opened_file_parallel_with_config};
+use super::{ParallelGzConfig, decompress_opened_file_parallel_with_recycle};
 use crate::gz;
 
 /// Input buffer of the sequential decoder used when the parallel decoder declines.
@@ -18,13 +18,16 @@ const SEQUENTIAL_INPUT_BUF: usize = 1 << 20;
 /// Decompressed pieces queued between the decoding thread and the reader.
 const PIECES_AHEAD: usize = 4;
 
+/// Maximum capacity of a piece buffer retained for recycling between reader and workers.
+const MAX_RECYCLED_PIECE_CAP: usize = 64 << 20;
+
 /// Reads a seekable gzip file, inflating it in parallel on a Rayon pool.
 ///
 /// A coordinating thread runs
 /// [`decompress_file_parallel_with_config`](super::decompress_file_parallel_with_config) on the
 /// pool and hands the
 /// decompressed pieces over in stream order, at most a few pieces ahead of the reader. When the
-/// parallel decoder declines the file (a pool of fewer than three threads, a file smaller than
+/// parallel decoder declines the file (a pool of fewer than two threads, a file smaller than
 /// [`ParallelGzConfig::min_parallel_bytes`], a first gzip header longer than 64 KiB, or no split
 /// point near the start of the file), the file is decoded sequentially by [`gz::Reader`] on the
 /// calling thread instead; [`is_parallel`](Self::is_parallel) tells which path was taken.
@@ -115,16 +118,18 @@ impl Reader {
         let worker_file = file.try_clone()?;
         // `Ok(None)` marks the end of the stream; a disconnect without it is an error.
         let (tx, rx) = crossbeam_channel::bounded::<io::Result<Option<Vec<u8>>>>(PIECES_AHEAD);
+        let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<Vec<u8>>(PIECES_AHEAD + 4);
         let (started_tx, started_rx) = crossbeam_channel::bounded::<bool>(1);
         let (worker_pool, config) = (Arc::clone(pool), config.clone());
         let handle = thread::Builder::new()
             .name("okazaki-gz-pieces".into())
             .spawn(move || {
                 let mut started = false;
-                let res = decompress_opened_file_parallel_with_config(
+                let res = decompress_opened_file_parallel_with_recycle(
                     &worker_file,
                     &worker_pool,
                     &config,
+                    Some(recycle_rx),
                     |piece| {
                         if !started {
                             started = true;
@@ -156,6 +161,7 @@ impl Reader {
             return Ok(Self {
                 inner: Inner::Parallel(PieceReader {
                     rx: Some(rx),
+                    recycle_tx: Some(recycle_tx),
                     pool: Some(Arc::clone(pool)),
                     piece: Vec::new(),
                     pos: 0,
@@ -239,6 +245,7 @@ fn join_helping(handle: thread::JoinHandle<()>, pool: &rayon::ThreadPool) -> thr
 /// piece, and joins the thread.
 struct PieceReader {
     rx: Option<Receiver<io::Result<Option<Vec<u8>>>>>,
+    recycle_tx: Option<Sender<Vec<u8>>>,
     pool: Option<Arc<rayon::ThreadPool>>,
     piece: Vec<u8>,
     pos: usize,
@@ -248,9 +255,25 @@ struct PieceReader {
     thread: Option<thread::JoinHandle<()>>,
 }
 
+impl PieceReader {
+    fn recycle_current(&mut self) {
+        if self.piece.capacity() == 0 {
+            return;
+        }
+        let buf = std::mem::take(&mut self.piece);
+        self.pos = 0;
+        if buf.capacity() <= MAX_RECYCLED_PIECE_CAP
+            && let Some(tx) = &self.recycle_tx
+        {
+            let _ = tx.try_send(buf);
+        }
+    }
+}
+
 impl Drop for PieceReader {
     fn drop(&mut self) {
         self.rx = None;
+        self.recycle_tx = None;
         if let Some(h) = self.thread.take() {
             let _ = match &self.pool {
                 Some(pool) => join_helping(h, pool),
@@ -266,6 +289,7 @@ impl Read for PieceReader {
             return Ok(0);
         }
         while self.pos == self.piece.len() {
+            self.recycle_current();
             if let Some((kind, msg)) = &self.failed {
                 return Err(io::Error::new(*kind, msg.clone()));
             }
@@ -300,6 +324,9 @@ impl Read for PieceReader {
         let n = buf.len().min(self.piece.len() - self.pos);
         buf[..n].copy_from_slice(&self.piece[self.pos..self.pos + n]);
         self.pos += n;
+        if self.pos == self.piece.len() {
+            self.recycle_current();
+        }
         Ok(n)
     }
 }
@@ -311,6 +338,7 @@ mod tests {
     fn piece_reader(rx: Receiver<io::Result<Option<Vec<u8>>>>) -> PieceReader {
         PieceReader {
             rx: Some(rx),
+            recycle_tx: None,
             pool: None,
             piece: Vec::new(),
             pos: 0,

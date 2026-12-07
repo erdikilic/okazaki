@@ -2,6 +2,7 @@
 //! member boundaries while recording each member trailer, and runs the speculative decode of one
 //! planned chunk from its sync point.
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io;
 use std::sync::Mutex;
@@ -9,9 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::bits::BitReader;
 use super::inflate::{
-    BlockBody, BodyError, DecodeTables, Symbol, decode_dynamic_body, decode_dynamic_body_exact,
-    decode_fixed_body, decode_stored_block, read_block_header,
+    BlockKind, BodyError, DecodeTables, Symbol, decode_dynamic_body, decode_dynamic_body_exact,
+    decode_fixed_body, decode_stored_block, read_block_header_into, with_decode_tables,
 };
+use super::palette::{PALETTE_TILE_SYMS, PaletteBytes, with_encoder_scratch};
 use super::stats::{self, ParallelGzStats};
 use super::sync::SyncCell;
 use super::{WINDOW_SIZE, parse_gzip_header};
@@ -173,20 +175,22 @@ const MAX_DYNAMIC_HEADER_BYTES: u64 = 1 << 10;
 /// Longest gzip member header read after the first member (optional fields included).
 const MAX_MEMBER_HEADER_BYTES: u64 = 16 << 20;
 
-/// Reads the header of the Dynamic-Huffman block starting at bit `header` on its own, so that
-/// resuming inside a large block does not read the compressed bytes before the resume point.
-/// Returns the block's `BFINAL` bit and its decode tables.
-fn read_dynamic_header(
+/// Reads the header of the Dynamic-Huffman block starting at bit `header` on its own, rebuilding
+/// `tables` in-place so resuming inside a large block neither reads earlier bytes nor allocates.
+/// Returns the block's `BFINAL` bit.
+fn read_dynamic_header_into(
     file: &File,
     file_len: u64,
     header: u64,
-) -> io::Result<(bool, DecodeTables)> {
+    tables: &mut DecodeTables,
+) -> io::Result<bool> {
     let at = header >> 3;
-    let mut buf = vec![0u8; MAX_DYNAMIC_HEADER_BYTES.min(file_len.saturating_sub(at)) as usize];
-    read_at(file, &mut buf, at)?;
-    let mut br = BitReader::from_bit_offset(&buf, (header & 7) as usize);
-    match read_block_header(&mut br) {
-        Some((last, BlockBody::Dynamic(t))) => Ok((last, t)),
+    let n = MAX_DYNAMIC_HEADER_BYTES.min(file_len.saturating_sub(at)) as usize;
+    let mut buf = [0u8; MAX_DYNAMIC_HEADER_BYTES as usize];
+    read_at(file, &mut buf[..n], at)?;
+    let mut br = BitReader::from_bit_offset(&buf[..n], (header & 7) as usize);
+    match read_block_header_into(&mut br, tables) {
+        Some((last, BlockKind::Dynamic)) => Ok(last),
         _ => Err(invalid("invalid DEFLATE data in gzip stream")),
     }
 }
@@ -234,17 +238,23 @@ pub(super) enum End {
     FileEnd,
 }
 
+/// Output payload of one decoded chunk.
+pub(super) enum DecodedData {
+    /// Concrete decompressed bytes starting at `bytes[start..]` (Chunk 0 from member origin,
+    /// sequential gap-fills, and tails). Never re-decoded.
+    Direct { bytes: Vec<u8>, start: usize },
+    /// Speculative L2-tiled palette-encoded marker stream (1 byte/symbol for ASCII + <=127
+    /// markers, `0xFF` escape, per-tile `RawU16` fallback).
+    Palette(PaletteBytes),
+    /// Sliding tail-only 16-bit marker symbols for `Redecode` mode: holds at least the last
+    /// 32 Ki symbols (or all of them), with `dropped` symbols discarded before `tail[0]`.
+    Sliding { tail: Vec<u16>, dropped: usize },
+}
+
 /// Output of one chunk before its 32 KiB history is applied.
 pub(super) struct Decoded {
     pub(super) start: Pos,
-    /// Marker-decoder symbols: literals and window markers (see [`decode_dynamic_body`]). With
-    /// [`Decoded::reinflate`], only the last symbols: at least the last 32 Ki, or all of them.
-    pub(super) syms: Vec<u16>,
-    /// Symbols of the chunk before `syms[0]` that were not kept.
-    pub(super) dropped: usize,
-    /// Whether delivery decodes the chunk again from `start` (see [`reinflate`]) instead of
-    /// resolving `syms`.
-    pub(super) reinflate: bool,
+    pub(super) data: DecodedData,
     /// Output positions at which a gzip member ended, with that member's trailer.
     pub(super) member_ends: Vec<(usize, MemberTrailer)>,
     /// Whether the chunk starts at the beginning of a member, where no history applies.
@@ -258,40 +268,85 @@ pub(super) struct Decoded {
 impl Decoded {
     /// Symbols of the chunk: its output length.
     pub(super) fn len(&self) -> usize {
-        self.dropped + self.syms.len()
+        match &self.data {
+            DecodedData::Direct { bytes, start } => bytes.len() - start,
+            DecodedData::Palette(pb) => pb.total_syms,
+            DecodedData::Sliding { tail, dropped } => dropped + tail.len(),
+        }
     }
 
     /// Whether this chunk produced output or crossed a member boundary.
     pub(super) fn is_empty(&self) -> bool {
         self.len() == 0 && self.member_ends.is_empty()
     }
+
+    /// Whether delivery decodes the chunk again from `start` instead of resolving stored symbols.
+    pub(super) fn is_reinflate(&self) -> bool {
+        matches!(self.data, DecodedData::Sliding { .. })
+    }
+
+    /// Returns any pooled backing buffer to `bufs` or `byte_bufs`.
+    pub(super) fn recycle(self, bufs: &BufPool, byte_bufs: &ByteBufPool) {
+        match self.data {
+            DecodedData::Direct { bytes, .. } => {
+                byte_bufs.lock().map(|mut b| b.push(bytes)).ok();
+            },
+            DecodedData::Palette(pb) => {
+                byte_bufs.lock().map(|mut b| b.push(pb.data)).ok();
+            },
+            DecodedData::Sliding { tail, .. } => {
+                bufs.lock().map(|mut b| b.push(tail)).ok();
+            },
+        }
+    }
 }
 
-/// Recycled symbol buffers, so that steady-state chunks reuse already-mapped memory.
+/// Recycled 16-bit symbol buffers, so that steady-state chunks reuse already-mapped memory.
 pub(super) type BufPool = Mutex<Vec<Vec<u16>>>;
 
-/// An empty symbol buffer with room for at least `reserve` symbols, and whether it was
-/// allocated by this call.
+/// Recycled byte buffers for direct-`u8` chunks and compact symbol streams.
+pub(super) type ByteBufPool = Mutex<Vec<Vec<u8>>>;
+
+/// An empty buffer with room for at least `reserve` elements (or at least 75% of `reserve`
+/// for non-sliding chunks when a recycled buffer is close in size), and whether it was allocated
+/// by this call.
 ///
-/// Takes the smallest recycled buffer that is large enough. A `sliding` buffer (see
+/// Takes the smallest recycled buffer with capacity in `reserve..=limit`, falling back for
+/// non-sliding chunks to the largest recycled buffer of at least `reserve * 3 / 4` so minor
+/// chunk-size variations reuse pooled memory without evicting it. A `sliding` buffer (see
 /// [`SymBuf`]) takes only a buffer of at most four times its size and is allocated otherwise,
 /// so that chunks keeping only their last symbols leave the large buffers to chunks that keep
-/// all of theirs. If no buffer is large enough for a chunk that keeps all its symbols, the
-/// largest recycled buffer is dropped (so that the number of buffers stays bounded) and a fresh
-/// one is allocated, which is cheaper than growing a recycled buffer, since growing copies it.
-fn take_buf(bufs: &BufPool, reserve: usize, sliding: bool) -> (Vec<u16>, bool) {
+/// all of theirs. If no buffer fits a non-sliding chunk, the largest recycled buffer is evicted
+/// and dropped outside the pool lock before allocating a fresh one.
+pub(super) fn take_buf<T>(
+    bufs: &Mutex<Vec<Vec<T>>>,
+    reserve: usize,
+    sliding: bool,
+) -> (Vec<T>, bool) {
     let limit = if sliding {
         reserve.saturating_mul(4)
     } else {
         usize::MAX
     };
+    let mut evicted: Option<Vec<T>> = None;
     let recycled = bufs.lock().ok().and_then(|mut pool| {
         let fit = pool
             .iter()
             .enumerate()
             .filter(|(_, b)| (reserve..=limit).contains(&b.capacity()))
             .min_by_key(|(_, b)| b.capacity())
-            .map(|(i, _)| i);
+            .map(|(i, _)| i)
+            .or_else(|| {
+                if sliding || reserve == 0 {
+                    return None;
+                }
+                let min_cap = reserve - reserve / 4;
+                pool.iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.capacity() >= min_cap && b.capacity() > 0)
+                    .max_by_key(|(_, b)| b.capacity())
+                    .map(|(i, _)| i)
+            });
         match fit {
             Some(i) => Some(pool.swap_remove(i)),
             None if sliding => None,
@@ -302,12 +357,13 @@ fn take_buf(bufs: &BufPool, reserve: usize, sliding: bool) -> (Vec<u16>, bool) {
                     .max_by_key(|(_, b)| b.capacity())
                     .map(|(i, _)| i);
                 if let Some(i) = largest {
-                    pool.swap_remove(i);
+                    evicted = Some(pool.swap_remove(i));
                 }
                 None
             },
         }
     });
+    drop(evicted);
     match recycled {
         Some(mut b) => {
             b.clear();
@@ -399,6 +455,15 @@ fn guess_bfinal(input: &mut ChunkInput<'_>, eob_bit: u64) -> io::Result<bool> {
 /// 32 Ki symbols (see [`SymBuf`]). The buffer stays below about 420 KiB, so that it stays in
 /// the cache of the decoding core.
 const SPEC_SLIDE_AT: usize = 4 * WINDOW_SIZE;
+
+/// Symbols at which the L2-resident inflate scratch for [`PaletteBytes`] drains two 64 Ki tiles
+/// and slides back to the trailing 32 KiB LZ77 history (160 Ki `u16`s = 320 KiB).
+const PALETTE_SLIDE_AT: usize = WINDOW_SIZE + 2 * PALETTE_TILE_SYMS;
+
+thread_local! {
+    /// Reusable L2-resident 16-bit inflate scratch for palette-encoded speculative chunks.
+    static SPEC_U16_SCRATCH: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Compressed bytes read past the known end of a range that is decoded again: more than the
 /// decoder reads past a stopping point.
@@ -506,185 +571,193 @@ fn decode_into<T: Symbol>(
     let mut bfinal = start_bfinal;
     *assumed_bfinal = None;
     let mut progressed = false;
-    // Header bit and decode tables of the Dynamic-Huffman block being decoded.
-    let mut tables: Option<(u64, DecodeTables)> = None;
+    // Header bit of the Dynamic-Huffman block currently loaded into `tables`.
+    let mut tables_header: Option<u64> = None;
     let corrupt = || invalid("invalid DEFLATE data in gzip stream");
-    let end = loop {
-        if abort.load(Ordering::Relaxed) {
-            return Err(io::Error::other("parallel gzip decode aborted"));
-        }
-        let bit = cur.bit();
-        if (bit >> 3).saturating_sub(input.base) >= 2 * BLOCK_MARGIN {
-            input.discard_before(bit >> 3);
-        }
-        // First bit at which a stop applies, and whether it applies already.
-        let stop_bit = match stop {
-            Stop::AtOrAfter(t) | Stop::Exact(t) => t,
-            Stop::At(p) => p.bit(),
-            Stop::Successor { from, sync } if bit >= from => sync
-                .get(file, file_len, abort)
-                .map_or(from, Pos::bit)
-                .max(from),
-            Stop::Successor { from, .. } => from,
-        };
-        if bit >= stop_bit || (progressed && out.total() >= cap) {
-            break End::At { pos: cur, bfinal };
-        }
-        if out.buf.len() >= out.slide_at {
-            drain(&out.buf[out.drained..])?;
-            out.drained = out.buf.len();
-            floor = floor.saturating_sub(out.slide());
-        }
-        let mark = out.buf.len();
-        // Body decodes pause where the cap is reached or the buffer has to slide.
-        let bound = out.len_at_total(cap).min(out.slide_at);
-        let body_err = |e: BodyError| match e {
-            BodyError::BelowFloor if !T::MARKERS && member_ends.is_empty() => too_far_back(),
-            _ => corrupt(),
-        };
-        let block_end = match cur {
-            Pos::Block(bit) => {
-                input.ensure((bit >> 3) + HEADER_MARGIN)?;
-                let local = (bit - (input.base << 3)) as usize;
-                let mut br = BitReader::from_bit_offset(&input.buf, local);
-                let (last, body) = read_block_header(&mut br).ok_or_else(corrupt)?;
-                bfinal = Some(last);
-                match body {
-                    // Huffman-coded bodies are decoded below, in pieces if necessary.
-                    BlockBody::Fixed => {
-                        cur = Pos::InFixed(bit + 3);
-                        continue;
-                    },
-                    BlockBody::Dynamic(t) => {
-                        cur = Pos::InDynamic {
-                            header: bit,
-                            bit: (input.base << 3) + br.bit_pos() as u64,
-                        };
-                        tables = Some((bit, t));
-                        continue;
-                    },
-                    BlockBody::Stored => {
-                        let mut br = BitReader::from_bit_offset(&input.buf, local);
-                        decode_stored_block(&mut br, &mut out.buf).ok_or_else(corrupt)?;
-                        progressed = true;
-                        (input.base << 3) + br.bit_pos() as u64
-                    },
-                }
-            },
-            Pos::InFixed(bit) | Pos::InDynamic { bit, .. } => {
-                // At least one symbol per call, so that a zero cap still makes progress.
-                let body_cap = if progressed {
-                    bound
-                } else {
-                    bound.max(mark + 1)
-                };
-                let local = (bit - (input.base << 3)) as usize;
-                input.ensure((bit >> 3) + BLOCK_MARGIN)?;
-                // Stop before the end of the buffered input (a symbol takes at most 48 bits, and
-                // the Dynamic-Huffman decoder reads at most 64 bits past this limit); the next
-                // iteration reads further.
-                let limit = if input.at_eof() {
-                    usize::MAX
-                } else {
-                    (input.buf.len() << 3).saturating_sub(128)
-                };
-                let local_stop = usize::try_from(stop_bit.saturating_sub(input.base << 3))
-                    .unwrap_or(usize::MAX)
-                    .min(limit);
-                let res = if let Pos::InDynamic { header, .. } = cur {
-                    if tables.as_ref().is_none_or(|t| t.0 != header) {
-                        let (last, t) = read_dynamic_header(input.file, input.file_len, header)?;
-                        bfinal = Some(last);
-                        tables = Some((header, t));
+    with_decode_tables(|tables| {
+        let end = loop {
+            if abort.load(Ordering::Relaxed) {
+                return Err(io::Error::other("parallel gzip decode aborted"));
+            }
+            let bit = cur.bit();
+            if (bit >> 3).saturating_sub(input.base) >= 2 * BLOCK_MARGIN {
+                input.discard_before(bit >> 3);
+            }
+            // First bit at which a stop applies, and whether it applies already.
+            let stop_bit = match stop {
+                Stop::AtOrAfter(t) | Stop::Exact(t) => t,
+                Stop::At(p) => p.bit(),
+                Stop::Successor { from, sync } if bit >= from => sync
+                    .get(file, file_len, abort)
+                    .map_or(from, Pos::bit)
+                    .max(from),
+                Stop::Successor { from, .. } => from,
+            };
+            if bit >= stop_bit || (progressed && out.total() >= cap) {
+                break End::At { pos: cur, bfinal };
+            }
+            if out.buf.len() >= out.slide_at {
+                drain(&out.buf[out.drained..])?;
+                out.drained = out.buf.len();
+                floor = floor.saturating_sub(out.slide());
+                window_ok = false;
+            }
+            let mark = out.buf.len();
+            // Body decodes pause where the cap is reached or the buffer has to slide.
+            let bound = out.len_at_total(cap).min(out.slide_at);
+            let body_err = |e: BodyError| match e {
+                BodyError::BelowFloor if !T::MARKERS && member_ends.is_empty() => too_far_back(),
+                _ => corrupt(),
+            };
+            let block_end = match cur {
+                Pos::Block(bit) => {
+                    input.ensure((bit >> 3) + HEADER_MARGIN)?;
+                    let local = (bit - (input.base << 3)) as usize;
+                    let mut br = BitReader::from_bit_offset(&input.buf, local);
+                    let (last, kind) =
+                        read_block_header_into(&mut br, tables).ok_or_else(corrupt)?;
+                    bfinal = Some(last);
+                    match kind {
+                        // Huffman-coded bodies are decoded below, in pieces if necessary.
+                        BlockKind::Fixed => {
+                            cur = Pos::InFixed(bit + 3);
+                            continue;
+                        },
+                        BlockKind::Dynamic => {
+                            cur = Pos::InDynamic {
+                                header: bit,
+                                bit: (input.base << 3) + br.bit_pos() as u64,
+                            };
+                            tables_header = Some(bit);
+                            continue;
+                        },
+                        BlockKind::Stored => {
+                            let mut br = BitReader::from_bit_offset(&input.buf, local);
+                            decode_stored_block(&mut br, &mut out.buf).ok_or_else(corrupt)?;
+                            progressed = true;
+                            (input.base << 3) + br.bit_pos() as u64
+                        },
                     }
-                    let t = tables.as_ref().map(|t| &t.1).ok_or_else(corrupt)?;
-                    // A range that ends inside this block ends at an exact symbol boundary.
-                    let ends_here = matches!(
-                        stop,
-                        Stop::At(Pos::InDynamic { header: h, .. }) if h == header
-                    );
-                    if ends_here {
-                        decode_dynamic_body_exact(
+                },
+                Pos::InFixed(bit) | Pos::InDynamic { bit, .. } => {
+                    // At least one symbol per call, so that a zero cap still makes progress.
+                    let body_cap = if progressed {
+                        bound
+                    } else {
+                        bound.max(mark + 1)
+                    };
+                    let local = (bit - (input.base << 3)) as usize;
+                    input.ensure((bit >> 3) + BLOCK_MARGIN)?;
+                    // Stop before the end of the buffered input (a symbol takes at most 48 bits,
+                    // and the Dynamic-Huffman decoder reads at most 64 bits past this limit); the
+                    // next iteration reads further.
+                    let limit = if input.at_eof() {
+                        usize::MAX
+                    } else {
+                        (input.buf.len() << 3).saturating_sub(128)
+                    };
+                    let local_stop = usize::try_from(stop_bit.saturating_sub(input.base << 3))
+                        .unwrap_or(usize::MAX)
+                        .min(limit);
+                    let res = if let Pos::InDynamic { header, .. } = cur {
+                        if tables_header != Some(header) {
+                            let last = read_dynamic_header_into(
+                                input.file,
+                                input.file_len,
+                                header,
+                                tables,
+                            )?;
+                            bfinal = Some(last);
+                            tables_header = Some(header);
+                        }
+                        // A range that ends inside this block ends at an exact symbol boundary.
+                        let ends_here = matches!(
+                            stop,
+                            Stop::At(Pos::InDynamic { header: h, .. }) if h == header
+                        );
+                        if ends_here {
+                            decode_dynamic_body_exact(
+                                &input.buf,
+                                local,
+                                tables,
+                                &mut out.buf,
+                                floor,
+                                window_ok,
+                                local_stop,
+                                body_cap,
+                            )
+                        } else {
+                            decode_dynamic_body(
+                                &input.buf,
+                                local,
+                                tables,
+                                &mut out.buf,
+                                floor,
+                                window_ok,
+                                limit,
+                                body_cap,
+                            )
+                        }
+                    } else {
+                        decode_fixed_body(
                             &input.buf,
                             local,
-                            t,
                             &mut out.buf,
                             floor,
                             window_ok,
                             local_stop,
                             body_cap,
                         )
-                    } else {
-                        decode_dynamic_body(
-                            &input.buf,
-                            local,
-                            t,
-                            &mut out.buf,
-                            floor,
-                            window_ok,
-                            limit,
-                            body_cap,
-                        )
-                    }
-                } else {
-                    decode_fixed_body(
-                        &input.buf,
-                        local,
-                        &mut out.buf,
-                        floor,
-                        window_ok,
-                        local_stop,
-                        body_cap,
-                    )
-                };
-                progressed = true;
-                let (eob, after) = res.map_err(body_err)?;
-                let bit_after = (input.base << 3) + after as u64;
-                if !eob {
-                    cur = match cur {
-                        Pos::InDynamic { header, .. } => Pos::InDynamic {
-                            header,
-                            bit: bit_after,
-                        },
-                        _ => Pos::InFixed(bit_after),
                     };
-                    continue;
-                }
-                bit_after
-            },
+                    progressed = true;
+                    let (eob, after) = res.map_err(body_err)?;
+                    let bit_after = (input.base << 3) + after as u64;
+                    if !eob {
+                        cur = match cur {
+                            Pos::InDynamic { header, .. } => Pos::InDynamic {
+                                header,
+                                bit: bit_after,
+                            },
+                            _ => Pos::InFixed(bit_after),
+                        };
+                        continue;
+                    }
+                    bit_after
+                },
+            };
+            // The block ended at `block_end`.
+            let last = match bfinal {
+                Some(f) => f,
+                None => {
+                    let f = guess_bfinal(input, block_end)?;
+                    *assumed_bfinal = Some(f);
+                    f
+                },
+            };
+            bfinal = None;
+            if !last {
+                cur = Pos::Block(block_end);
+                continue;
+            }
+            let (trailer, next) = next_member(input, block_end)?;
+            member_ends.push((out.total(), trailer));
+            let Some(first_block) = next else {
+                break End::FileEnd;
+            };
+            cur = Pos::Block(first_block);
+            floor = out.buf.len();
+            window_ok = false;
         };
-        // The block ended at `block_end`.
-        let last = match bfinal {
-            Some(f) => f,
-            None => {
-                let f = guess_bfinal(input, block_end)?;
-                *assumed_bfinal = Some(f);
-                f
-            },
-        };
-        bfinal = None;
-        if !last {
-            cur = Pos::Block(block_end);
-            continue;
-        }
-        let (trailer, next) = next_member(input, block_end)?;
-        member_ends.push((out.total(), trailer));
-        let Some(first_block) = next else {
-            break End::FileEnd;
-        };
-        cur = Pos::Block(first_block);
-        floor = out.buf.len();
-        window_ok = false;
-    };
-    Ok(end)
+        Ok(end)
+    })
 }
 
 /// Decodes from `start` until `stop`, the end of the gzip stream, or the symbol cap into
-/// marker-decoder symbols (see [`decode_into`]). The symbol buffer has room for at least
-/// `reserve` symbols before decoding starts.
+/// marker-decoder symbols (see [`decode_into`]).
 ///
 /// With `sliding`, only the last symbols are kept (see [`SymBuf`]), and the range is to be
-/// re-inflated with [`reinflate`] once its window is known.
+/// re-inflated with [`reinflate`] once its window is known. Without `sliding`, symbols are
+/// streamed in L2-resident 64 Ki tiles into [`PaletteBytes`] backed by `byte_bufs`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decode_range(
     input: &mut ChunkInput<'_>,
@@ -697,24 +770,153 @@ pub(super) fn decode_range(
     sliding: bool,
     abort: &AtomicBool,
     bufs: &BufPool,
+    byte_bufs: &ByteBufPool,
     assumed_bfinal: &mut Option<bool>,
     stats: Option<&ParallelGzStats>,
 ) -> io::Result<Decoded> {
-    let reserve = if sliding {
-        SPEC_SLIDE_AT + BODY_OVERSHOOT
-    } else {
-        reserve
-    };
-    let (syms, fresh) = take_buf(bufs, reserve, sliding);
-    let initial_capacity = if fresh { 0 } else { syms.capacity() };
-    let mut out = SymBuf::new(syms, if sliding { SPEC_SLIDE_AT } else { usize::MAX });
+    if sliding {
+        let slide_reserve = SPEC_SLIDE_AT + BODY_OVERSHOOT;
+        let (syms, fresh) = take_buf(bufs, slide_reserve, true);
+        let initial_capacity = if fresh { 0 } else { syms.capacity() };
+        let mut out = SymBuf::new(syms, SPEC_SLIDE_AT);
+        let mut member_ends = Vec::new();
+        let end = decode_into(
+            input,
+            start,
+            start_bfinal,
+            0,
+            !at_member_start,
+            stop,
+            cap,
+            abort,
+            &mut out,
+            &mut member_ends,
+            assumed_bfinal,
+            &mut |_| Ok(()),
+        )?;
+        if let Some(s) = stats {
+            stats::add(
+                &s.sym_alloc_bytes,
+                2 * out.buf.capacity().saturating_sub(initial_capacity) as u64,
+            );
+            s.max_chunk_symbols
+                .fetch_max(out.total() as u64, Ordering::Relaxed);
+        }
+        return Ok(Decoded {
+            start,
+            data: DecodedData::Sliding {
+                tail: out.buf,
+                dropped: out.dropped,
+            },
+            member_ends,
+            at_member_start,
+            assumed_bfinal: *assumed_bfinal,
+            end,
+        });
+    }
+
+    let (byte_buf, fresh) = take_buf(byte_bufs, reserve, false);
+    let initial_capacity = if fresh { 0 } else { byte_buf.capacity() };
+    let mut pb = PaletteBytes::new(byte_buf);
     let mut member_ends = Vec::new();
-    let end = decode_into(
+
+    let end = SPEC_U16_SCRATCH.with(|cell| {
+        let mut owned = Vec::new();
+        let mut guard = cell.try_borrow_mut().ok();
+        let scratch_slot = guard.as_deref_mut().unwrap_or(&mut owned);
+        let mut scratch = std::mem::take(scratch_slot);
+        scratch.clear();
+        scratch.reserve(PALETTE_SLIDE_AT + BODY_OVERSHOOT);
+        let mut out = SymBuf::new(scratch, PALETTE_SLIDE_AT);
+        let res: io::Result<End> = with_encoder_scratch(|enc| {
+            let end = decode_into(
+                input,
+                start,
+                start_bfinal,
+                0,
+                !at_member_start,
+                stop,
+                cap,
+                abort,
+                &mut out,
+                &mut member_ends,
+                assumed_bfinal,
+                &mut |slice| {
+                    pb.push_syms(slice, enc);
+                    Ok(())
+                },
+            )?;
+            if out.drained < out.buf.len() {
+                pb.push_syms(&out.buf[out.drained..], enc);
+            }
+            debug_assert_eq!(pb.total_syms, out.total());
+            let keep = out.buf.len().min(WINDOW_SIZE);
+            pb.tail.extend_from_slice(&out.buf[out.buf.len() - keep..]);
+            Ok(end)
+        });
+        *scratch_slot = out.buf;
+        res
+    })?;
+
+    if let Some(s) = stats {
+        stats::add(
+            &s.sym_alloc_bytes,
+            pb.data.capacity().saturating_sub(initial_capacity) as u64,
+        );
+        s.max_chunk_symbols
+            .fetch_max(pb.total_syms as u64, Ordering::Relaxed);
+    }
+    Ok(Decoded {
+        start,
+        data: DecodedData::Palette(pb),
+        member_ends,
+        at_member_start,
+        assumed_bfinal: *assumed_bfinal,
+        end,
+    })
+}
+
+/// Decodes directly into `u8` bytes from `start` with a known history (`window` + `valid`, or
+/// empty history when `window` is `None` and `at_member_start` is `true`). Never emits markers
+/// and never requires re-inflation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_direct_u8(
+    input: &mut ChunkInput<'_>,
+    start: Pos,
+    start_bfinal: Option<bool>,
+    at_member_start: bool,
+    window: Option<(&[u8; WINDOW_SIZE], usize)>,
+    stop: Stop<'_>,
+    cap: usize,
+    reserve: usize,
+    abort: &AtomicBool,
+    byte_bufs: &ByteBufPool,
+    assumed_bfinal: &mut Option<bool>,
+    stats: Option<&ParallelGzStats>,
+) -> io::Result<Decoded> {
+    let lead = if window.is_some() { WINDOW_SIZE } else { 0 };
+    let total_reserve = reserve.saturating_add(lead);
+    let (mut buf, fresh) = take_buf(byte_bufs, total_reserve, false);
+    let initial_capacity = if fresh { 0 } else { buf.capacity() };
+    let floor = match window {
+        Some((win, valid)) => {
+            buf.extend_from_slice(win);
+            if at_member_start {
+                WINDOW_SIZE
+            } else {
+                WINDOW_SIZE - valid.min(WINDOW_SIZE)
+            }
+        },
+        None => 0,
+    };
+    let mut out = SymBuf::new(buf, usize::MAX);
+    let mut member_ends = Vec::new();
+    let end = decode_into::<u8>(
         input,
         start,
         start_bfinal,
-        0,
-        !at_member_start,
+        floor,
+        false,
         stop,
         cap,
         abort,
@@ -726,16 +928,17 @@ pub(super) fn decode_range(
     if let Some(s) = stats {
         stats::add(
             &s.sym_alloc_bytes,
-            2 * out.buf.capacity().saturating_sub(initial_capacity) as u64,
+            out.buf.capacity().saturating_sub(initial_capacity) as u64,
         );
         s.max_chunk_symbols
             .fetch_max(out.total() as u64, Ordering::Relaxed);
     }
     Ok(Decoded {
         start,
-        dropped: out.dropped,
-        syms: out.buf,
-        reinflate: sliding,
+        data: DecodedData::Direct {
+            bytes: out.buf,
+            start: lead,
+        },
         member_ends,
         at_member_start,
         assumed_bfinal: *assumed_bfinal,
@@ -847,8 +1050,11 @@ impl Speculation {
     }
 }
 
-/// Decodes one planned chunk from its sync point (or `known_start`) to the successor's; with
-/// `sliding`, keeps only the last symbols (see [`decode_range`]).
+/// Decodes one planned chunk from its sync point (or `known_start`) to the successor's.
+///
+/// Chunks with a known member-start offset (`known_start.is_some()`, i.e. Chunk 0) decode
+/// directly into `u8` bytes and are never re-inflated. Speculative chunks decode into 16-bit
+/// symbols, keeping only the sliding tail when `sliding` is set.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn speculate(
     file: &File,
@@ -863,6 +1069,7 @@ pub(super) fn speculate(
     sliding: bool,
     abort: &AtomicBool,
     bufs: &BufPool,
+    byte_bufs: &ByteBufPool,
     stats: Option<&ParallelGzStats>,
 ) -> Speculation {
     let Some(start) = known_start
@@ -880,20 +1087,39 @@ pub(super) fn speculate(
         None => Stop::AtOrAfter(to_byte << 3),
     };
     let mut assumed = None;
-    match decode_range(
-        &mut input,
-        start,
-        None,
-        known_start.is_some(),
-        stop,
-        cap,
-        reserve,
-        sliding,
-        abort,
-        bufs,
-        &mut assumed,
-        stats,
-    ) {
+    let res = if known_start.is_some() {
+        decode_direct_u8(
+            &mut input,
+            start,
+            None,
+            true,
+            None,
+            stop,
+            cap,
+            reserve,
+            abort,
+            byte_bufs,
+            &mut assumed,
+            stats,
+        )
+    } else {
+        decode_range(
+            &mut input,
+            start,
+            None,
+            false,
+            stop,
+            cap,
+            reserve,
+            sliding,
+            abort,
+            bufs,
+            byte_bufs,
+            &mut assumed,
+            stats,
+        )
+    };
+    match res {
         Ok(d) => Speculation::Decoded(d),
         Err(error) => Speculation::Failed {
             start,

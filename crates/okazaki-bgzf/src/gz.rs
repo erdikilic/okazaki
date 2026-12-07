@@ -32,6 +32,49 @@ use std::{fmt, thread};
 
 use flate2::bufread::GzDecoder;
 
+/// Holds the underlying reader inside a persistent [`GzDecoder`] so `reset` can reuse the
+/// inflater state across members without allocating. The flag records whether the underlying
+/// reader has failed, so that its errors are told apart from the decoder's.
+struct Slot<R>(Option<R>, bool);
+
+impl<R: Read> Read for Slot<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let r = self
+            .0
+            .as_mut()
+            .expect("a gzip reader holds its input")
+            .read(buf);
+        if r.as_ref()
+            .is_err_and(|e| e.kind() != io::ErrorKind::Interrupted)
+        {
+            self.1 = true;
+        }
+        r
+    }
+}
+
+impl<R: BufRead> BufRead for Slot<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        let inner = self.0.as_mut().expect("a gzip reader holds its input");
+        match inner.fill_buf() {
+            Ok(b) => Ok(b),
+            Err(e) => {
+                if e.kind() != io::ErrorKind::Interrupted {
+                    self.1 = true;
+                }
+                Err(e)
+            },
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.0
+            .as_mut()
+            .expect("a gzip reader holds its input")
+            .consume(amt);
+    }
+}
+
 /// Decoder over a stream of concatenated gzip members. See the [module documentation](self).
 ///
 /// Empty input reads as an empty stream; input that ends inside a member fails with
@@ -39,9 +82,12 @@ use flate2::bufread::GzDecoder;
 /// other than zero padding fail with [`io::ErrorKind::InvalidData`]. After an error, every later
 /// read returns the same error.
 pub struct Reader<R> {
-    /// Decoder of the current member; `None` at a member boundary.
-    member: Option<GzDecoder<R>>,
-    /// The input at a member boundary; `None` while a member is decoded.
+    /// Persistent member decoder reused across members via [`GzDecoder::reset`]; `None` until the
+    /// first member starts.
+    member: Option<GzDecoder<Slot<R>>>,
+    /// Whether `member` is currently decoding a member (`false` at a member boundary).
+    in_member: bool,
+    /// The input before the first member starts; moved into `member` once created.
     inner: Option<R>,
     /// Whether at least one gzip member has been decoded.
     saw_member: bool,
@@ -55,7 +101,7 @@ pub struct Reader<R> {
 impl<R> fmt::Debug for Reader<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Reader")
-            .field("in_member", &self.member.is_some())
+            .field("in_member", &self.in_member)
             .field("done", &self.done)
             .field("failed", &self.failed)
             .finish_non_exhaustive()
@@ -67,6 +113,7 @@ impl<R: BufRead> Reader<R> {
     pub fn new(inner: R) -> Self {
         Self {
             member: None,
+            in_member: false,
             inner: Some(inner),
             saw_member: false,
             padded: false,
@@ -78,7 +125,11 @@ impl<R: BufRead> Reader<R> {
     /// Returns a shared reference to the underlying reader.
     pub fn get_ref(&self) -> &R {
         match (&self.member, &self.inner) {
-            (Some(m), _) => m.get_ref(),
+            (Some(m), _) => m
+                .get_ref()
+                .0
+                .as_ref()
+                .expect("a gzip reader always holds its input"),
             (None, Some(r)) => r,
             (None, None) => unreachable!("a gzip reader always holds its input"),
         }
@@ -88,7 +139,11 @@ impl<R: BufRead> Reader<R> {
     /// being decoded corrupts the decoded stream.
     pub fn get_mut(&mut self) -> &mut R {
         match (&mut self.member, &mut self.inner) {
-            (Some(m), _) => m.get_mut(),
+            (Some(m), _) => m
+                .get_mut()
+                .0
+                .as_mut()
+                .expect("a gzip reader always holds its input"),
             (None, Some(r)) => r,
             (None, None) => unreachable!("a gzip reader always holds its input"),
         }
@@ -97,7 +152,10 @@ impl<R: BufRead> Reader<R> {
     /// Returns the underlying reader. Input already buffered by the member decoder is lost.
     pub fn into_inner(self) -> R {
         match (self.member, self.inner) {
-            (Some(m), _) => m.into_inner(),
+            (Some(m), _) => m
+                .into_inner()
+                .0
+                .expect("a gzip reader always holds its input"),
             (None, Some(r)) => r,
             (None, None) => unreachable!("a gzip reader always holds its input"),
         }
@@ -108,11 +166,22 @@ impl<R: BufRead> Reader<R> {
             if self.done {
                 return Ok(0);
             }
-            if let Some(member) = self.member.as_mut() {
+            if self.in_member {
+                let member = self
+                    .member
+                    .as_mut()
+                    .expect("a gzip reader in a member holds its decoder");
                 let n = loop {
                     match member.read(buf) {
                         Ok(n) => break n,
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+                        // `flate2` reports corrupt data, a bad header and a CRC-32 or ISIZE
+                        // mismatch as `InvalidInput`.
+                        Err(e)
+                            if e.kind() == io::ErrorKind::InvalidInput && !member.get_ref().1 =>
+                        {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+                        },
                         Err(e) => return Err(e),
                     }
                 };
@@ -121,13 +190,18 @@ impl<R: BufRead> Reader<R> {
                 }
                 // The member's trailer has been verified.
                 self.saw_member = true;
-                self.inner = self.member.take().map(GzDecoder::into_inner);
+                self.in_member = false;
                 continue;
             }
-            let inner = self
-                .inner
-                .as_mut()
-                .expect("a gzip reader at a member boundary holds its input");
+            let inner = match (&mut self.member, &mut self.inner) {
+                (Some(m), _) => m
+                    .get_mut()
+                    .0
+                    .as_mut()
+                    .expect("a gzip reader always holds its input"),
+                (None, Some(r)) => r,
+                (None, None) => unreachable!("a gzip reader always holds its input"),
+            };
             // Once a zero byte has been seen after a member, only zeros may follow, however the
             // input is split into reads.
             loop {
@@ -166,7 +240,18 @@ impl<R: BufRead> Reader<R> {
                 self.padded = true;
                 inner.consume(zeros);
             }
-            self.member = self.inner.take().map(GzDecoder::new);
+            if let Some(member) = self.member.as_mut() {
+                let r = member
+                    .get_mut()
+                    .0
+                    .take()
+                    .expect("a gzip reader holds its input");
+                let _ = member.reset(Slot(Some(r), false));
+            } else {
+                let r = self.inner.take().expect("a gzip reader holds its input");
+                self.member = Some(GzDecoder::new(Slot(Some(r), false)));
+            }
+            self.in_member = true;
         }
     }
 }
@@ -191,8 +276,8 @@ impl<R: BufRead> Read for Reader<R> {
 const CHUNK_BYTES: usize = 1 << 20;
 
 /// Decoded chunks queued between the decoding thread and the reader. With the chunk being filled
-/// and the chunk being read, at most four chunks are allocated.
-const CHUNKS_AHEAD: usize = 2;
+/// and the chunk being read, at most six chunks are allocated.
+const CHUNKS_AHEAD: usize = 4;
 
 /// Gzip decoder that inflates on a dedicated thread ahead of the reader.
 ///
@@ -280,17 +365,14 @@ impl ThreadedReader {
     }
 }
 
-impl Read for ThreadedReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
+impl BufRead for ThreadedReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
         while self.pos == self.current.len() {
             if let Some((kind, msg)) = &self.failed {
                 return Err(io::Error::new(*kind, msg.clone()));
             }
             if self.ended {
-                return Ok(0);
+                return Ok(&[]);
             }
             let used = std::mem::take(&mut self.current);
             if used.capacity() > 0 {
@@ -314,9 +396,23 @@ impl Read for ThreadedReader {
                 },
             }
         }
-        let n = buf.len().min(self.current.len() - self.pos);
-        buf[..n].copy_from_slice(&self.current[self.pos..self.pos + n]);
-        self.pos += n;
+        Ok(&self.current[self.pos..])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.current.len());
+    }
+}
+
+impl Read for ThreadedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let src = self.fill_buf()?;
+        let n = buf.len().min(src.len());
+        buf[..n].copy_from_slice(&src[..n]);
+        self.consume(n);
         Ok(n)
     }
 }
@@ -361,6 +457,42 @@ mod tests {
         fn consume(&mut self, amt: usize) {
             self.0 = &self.0[amt..];
         }
+    }
+
+    /// Corrupt data, a CRC-32 mismatch and trailing bytes are `InvalidData`, as documented,
+    /// although `flate2` reports them as `InvalidInput`; an `InvalidInput` error of the
+    /// underlying reader is returned unchanged.
+    #[test]
+    fn corrupt_input_is_invalid_data() {
+        let member = gzip(b"ACGTACGTACGTACGT");
+        let mut bad_crc = member.clone();
+        let at = bad_crc.len() - 8;
+        bad_crc[at] ^= 1;
+        let mut bad_deflate = member.clone();
+        bad_deflate[10] = 0xff;
+        let garbage = [member.as_slice(), b"not a gzip member"].concat();
+        for (name, data) in [
+            ("crc", bad_crc),
+            ("deflate", bad_deflate),
+            ("garbage", garbage),
+            ("header", b"not a gzip member".to_vec()),
+        ] {
+            let err = decode(&data).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{name}: {err}");
+        }
+
+        struct Failing;
+        impl Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::InvalidInput, "inner"))
+            }
+        }
+        let mut out = Vec::new();
+        // The underlying reader fails inside the member, while `flate2` reads it.
+        let err = Reader::new(io::BufReader::new(member[..12].chain(Failing)))
+            .read_to_end(&mut out)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
     }
 
     #[test]

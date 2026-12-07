@@ -1,6 +1,6 @@
-//! Delivery: resolves a confirmed chunk's markers against the window before it, or decodes the
-//! chunk again with that window, streams the bytes to the sink with per-member CRC-32 values,
-//! and checks member trailers.
+//! Delivery: resolves a confirmed chunk's L2-tiled palette symbols against the window before it,
+//! or decodes the chunk again with that window, streams the bytes to the sink with per-member
+//! CRC-32 values, and checks member trailers.
 
 use std::fs::File;
 use std::io;
@@ -8,48 +8,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use zlib_rs::crc32;
 
-use super::chunk::{Decoded, MemberTrailer, invalid, reinflate, too_far_back};
+use super::chunk::{Decoded, DecodedData, MemberTrailer, invalid, reinflate, too_far_back};
 use super::inflate::MARKER;
+use super::palette::{
+    PALETTE_TILE_SYMS, PaletteBytes, TileKind, fill_palette_lut, init_ascii_lut,
+    resolve_palette_escaped, resolve_palette_no_escape, resolve_raw_u16_bytes,
+};
 use super::stats::{self, ParallelGzStats};
 use super::{ParallelGzSink, WINDOW_SIZE};
 
 /// Size of the reusable output slab each worker hands to [`ParallelGzSink::on_slab`].
-const SLAB_BYTES: usize = 1 << 20;
-
-/// Fills `t` so that it maps every marker-decoder symbol to its byte under one 32 KiB window.
-fn fill_symbol_table(t: &mut [u8; 1 << 16], window: &[u8; WINDOW_SIZE]) {
-    for (i, v) in t[..256].iter_mut().enumerate() {
-        *v = i as u8;
-    }
-    t[usize::from(MARKER)..].copy_from_slice(window);
-}
-
-/// Resolves `src` into `dst` and returns the bitwise OR of all symbols.
-#[inline]
-fn resolve_into(dst: &mut [u8], src: &[u16], table: &[u8; 1 << 16]) -> u16 {
-    const B: usize = 64;
-    let mut any = 0u16;
-    let (d_blocks, d_rest) = dst.as_chunks_mut::<B>();
-    let (s_blocks, s_rest) = src.as_chunks::<B>();
-    for (d, s) in d_blocks.iter_mut().zip(s_blocks) {
-        let or = s.iter().fold(0u16, |a, &v| a | v);
-        any |= or;
-        if or < 0x100 {
-            for (o, &v) in d.iter_mut().zip(s) {
-                *o = v as u8;
-            }
-        } else {
-            for (o, &v) in d.iter_mut().zip(s) {
-                *o = table[usize::from(v)];
-            }
-        }
-    }
-    for (o, &v) in d_rest.iter_mut().zip(s_rest) {
-        any |= v;
-        *o = table[usize::from(v)];
-    }
-    any
-}
+/// Sized to stay L2-resident across marker resolution, CRC-32, and sink delivery.
+const SLAB_BYTES: usize = 256 << 10;
 
 /// Contiguous output of one chunk that belongs to a single gzip member.
 pub(super) struct Segment {
@@ -76,37 +46,66 @@ pub(super) fn deliver<S: Send, K: ParallelGzSink<S>>(
     abort: &AtomicBool,
     stats: Option<&ParallelGzStats>,
 ) -> io::Result<Delivered<S>> {
-    if d.dropped > 0 {
-        return Err(io::Error::other(
-            "parallel gzip chunk without its symbols cannot be resolved",
-        ));
-    }
     let t0 = stats::start(stats);
     let mut state = sink.init_chunk(seq, seq == 0);
-    let segments = SCRATCH.with(|cell| {
-        // The sink may run work-stealing jobs that deliver another chunk on this thread, so the
-        // shared scratch is used only when it is free.
-        let mut owned = None;
-        let mut guard = cell.try_borrow_mut().ok();
-        let (table, slab) = match guard.as_deref_mut() {
-            Some(scratch) => {
-                let (t, s) = scratch
-                    .get_or_insert_with(|| (Box::new([0u8; 1 << 16]), vec![0u8; SLAB_BYTES]));
-                (t, s)
-            },
-            None => {
-                let (t, s) = owned.insert((Box::new([0u8; 1 << 16]), vec![0u8; SLAB_BYTES]));
-                (t, s)
-            },
-        };
-        fill_symbol_table(table, window);
-        deliver_with(sink, &mut state, d, valid, abort, table, slab, stats)
-    })?;
+    let segments = match &d.data {
+        DecodedData::Direct { bytes, start } => {
+            deliver_direct(sink, &mut state, d, &bytes[*start..], abort, stats)?
+        },
+        DecodedData::Palette(pb) => PALETTE_SCRATCH.with(|cell| {
+            // The sink may run work-stealing jobs that deliver another chunk on this thread, so
+            // the shared scratch is used only when it is free.
+            let mut owned = None;
+            let mut guard = cell.try_borrow_mut().ok();
+            let (lut, slab) = match guard.as_deref_mut() {
+                Some(scratch) => {
+                    let (l, s) = scratch
+                        .get_or_insert_with(|| (init_ascii_lut(), vec![0u8; PALETTE_TILE_SYMS]));
+                    (l, s)
+                },
+                None => {
+                    let (l, s) = owned.insert((init_ascii_lut(), vec![0u8; PALETTE_TILE_SYMS]));
+                    (l, s)
+                },
+            };
+            deliver_palette(
+                sink, &mut state, d, pb, window, valid, abort, lut, slab, stats,
+            )
+        })?,
+        DecodedData::Sliding { .. } => {
+            return Err(io::Error::other(
+                "parallel gzip chunk without its symbols cannot be resolved",
+            ));
+        },
+    };
     if let Some(s) = stats {
-        stats::add(&s.delivered_bytes, d.syms.len() as u64);
+        stats::add(&s.delivered_bytes, d.len() as u64);
     }
     stats::add_time(stats, t0, |s| &s.deliver_ns);
     Ok(Delivered { state, segments })
+}
+
+/// Streams already-concrete bytes of a direct-`u8` chunk to `sink` in slabs without marker
+/// resolution.
+fn deliver_direct<S: Send, K: ParallelGzSink<S>>(
+    sink: &K,
+    state: &mut S,
+    d: &Decoded,
+    bytes: &[u8],
+    abort: &AtomicBool,
+    stats: Option<&ParallelGzStats>,
+) -> io::Result<Vec<Segment>> {
+    let mut segments = Segmenter::new(d, stats);
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if abort.load(Ordering::Relaxed) {
+            return Err(io::Error::other("parallel gzip decode aborted"));
+        }
+        let take = (bytes.len() - pos).min(SLAB_BYTES);
+        segments.push(&bytes[pos..pos + take], |b| sink.on_slab(state, b))?;
+        pos += take;
+    }
+    Ok(segments.finish())
 }
 
 /// Delivers chunk `d`, whose symbols were not kept, by decoding it again from its start with
@@ -251,61 +250,100 @@ impl<'a> Segmenter<'a> {
     }
 }
 
-/// Symbol table and output slab of one delivering thread.
-type Scratch = (Box<[u8; 1 << 16]>, Vec<u8>);
+/// L1 256-byte palette lookup table and L2-sized tile output slab of one delivering thread.
+type PaletteScratch = ([u8; 256], Vec<u8>);
 
 thread_local! {
-    /// Scratch of the delivering thread, reused across chunks.
-    static SCRATCH: std::cell::RefCell<Option<Scratch>> = const { std::cell::RefCell::new(None) };
+    /// Per-thread scratch for tiled palette marker resolution, reused across chunks.
+    static PALETTE_SCRATCH: std::cell::RefCell<Option<PaletteScratch>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// Resolves and streams the symbols of `d` with `table` and `slab`; returns the member segments.
+/// Resolves and streams the L2-tiled [`PaletteBytes`] of `d` against `window`, returning the
+/// member segments.
 #[allow(clippy::too_many_arguments)]
-fn deliver_with<S: Send, K: ParallelGzSink<S>>(
+fn deliver_palette<S: Send, K: ParallelGzSink<S>>(
     sink: &K,
     state: &mut S,
     d: &Decoded,
+    pb: &PaletteBytes,
+    window: &[u8; WINDOW_SIZE],
     valid: usize,
     abort: &AtomicBool,
-    table: &[u8; 1 << 16],
+    lut: &mut [u8; 256],
     slab: &mut [u8],
     stats: Option<&ParallelGzStats>,
 ) -> io::Result<Vec<Segment>> {
     let mut segments = Segmenter::new(d, stats);
-    let mut pos = 0usize;
-    while pos < d.syms.len() {
+    let min_valid_idx = WINDOW_SIZE.saturating_sub(valid);
+    let tiles = &pb.tiles;
+    let mut ti = 0usize;
+    while ti < tiles.len() {
         if abort.load(Ordering::Relaxed) {
             return Err(io::Error::other("parallel gzip decode aborted"));
         }
-        let take = (d.syms.len() - pos).min(SLAB_BYTES);
-        let src = &d.syms[pos..pos + take];
-        let out = &mut slab[..take];
-        let t0 = stats::start(stats);
-        let any = resolve_into(out, src, table);
-        // Window markers occur only before the chunk's first member boundary (the decoder
-        // rejects them after one); they must reference bytes of the current member.
-        if any & MARKER != 0
-            && valid < WINDOW_SIZE
-            && src
-                .iter()
-                .any(|&v| v & MARKER != 0 && usize::from(v & !MARKER) < WINDOW_SIZE - valid)
-        {
+        let tile = tiles[ti];
+        // Window markers occur only before the chunk's first member boundary; they must reference
+        // bytes belonging to the current member.
+        if valid < WINDOW_SIZE && usize::from(tile.min_win_idx) < min_valid_idx {
             return Err(too_far_back());
+        }
+
+        if tile.kind == TileKind::AsciiLiteral {
+            // Pure ASCII literal tiles require zero resolution; coalesce contiguous literal tiles
+            // up to `SLAB_BYTES` and stream directly from `pb.data`.
+            let start = tile.data_start;
+            let mut end = tile.data_end;
+            ti += 1;
+            while ti < tiles.len()
+                && tiles[ti].kind == TileKind::AsciiLiteral
+                && tiles[ti].data_start == end
+                && (tiles[ti].data_end - start) <= SLAB_BYTES
+            {
+                end = tiles[ti].data_end;
+                ti += 1;
+            }
+            if let Some(s) = stats {
+                stats::add(&s.resolve_blocks, ((end - start) / 64) as u64);
+            }
+            segments.push(&pb.data[start..end], |b| sink.on_slab(state, b))?;
+            continue;
+        }
+
+        let sym_count = tile.sym_count as usize;
+        let src = &pb.data[tile.data_start..tile.data_end];
+        let out = &mut slab[..sym_count];
+        let t0 = stats::start(stats);
+        match tile.kind {
+            TileKind::AsciiLiteral => unreachable!(),
+            TileKind::PaletteNoEscape => {
+                let ps = tile.pal_start as usize;
+                let pal = &pb.palettes[ps..ps + usize::from(tile.pal_len)];
+                fill_palette_lut(lut, pal, window);
+                resolve_palette_no_escape(out, src, lut);
+            },
+            TileKind::PaletteEscaped => {
+                let ps = tile.pal_start as usize;
+                let pal = &pb.palettes[ps..ps + usize::from(tile.pal_len)];
+                fill_palette_lut(lut, pal, window);
+                let written = resolve_palette_escaped(out, src, lut, window);
+                debug_assert_eq!(written, sym_count);
+            },
+            TileKind::RawU16 => {
+                resolve_raw_u16_bytes(out, src, window);
+            },
         }
         stats::add_time(stats, t0, |s| &s.resolve_ns);
         if let Some(s) = stats {
-            let (blocks, _) = src.as_chunks::<64>();
-            let marked = blocks
-                .iter()
-                .filter(|b| b.iter().fold(0u16, |a, &v| a | v) >= 0x100)
-                .count();
-            stats::add(&s.resolve_blocks, blocks.len() as u64);
-            stats::add(&s.resolve_marker_blocks, marked as u64);
-            let markers = src.iter().filter(|&&v| v >= 0x100).count();
-            stats::add(&s.marker_symbols, markers as u64);
+            let blocks = (sym_count / 64) as u64;
+            stats::add(&s.resolve_blocks, blocks);
+            if tile.min_win_idx != u16::MAX {
+                stats::add(&s.resolve_marker_blocks, blocks.max(1));
+                stats::add(&s.marker_symbols, u64::from(tile.pal_len));
+            }
         }
         segments.push(out, |b| sink.on_slab(state, b))?;
-        pos += take;
+        ti += 1;
     }
     Ok(segments.finish())
 }
@@ -318,28 +356,23 @@ pub(super) fn window_after(
     valid: usize,
 ) -> (Box<[u8; WINDOW_SIZE]>, usize) {
     let n = d.len();
-    let kept = d.syms.len();
-    let resolve = |s: u16| {
-        if s & MARKER != 0 {
-            window[usize::from(s & !MARKER)]
-        } else {
-            s as u8
-        }
-    };
     let mut w = Box::new([0u8; WINDOW_SIZE]);
-    if n >= WINDOW_SIZE {
-        // A chunk that kept only its last symbols kept at least 32 Ki of them.
-        for (o, &s) in w
-            .iter_mut()
-            .zip(&d.syms[kept.saturating_sub(WINDOW_SIZE)..])
-        {
-            *o = resolve(s);
-        }
-    } else {
-        w[..WINDOW_SIZE - n].copy_from_slice(&window[n..]);
-        for (o, &s) in w[WINDOW_SIZE - n..].iter_mut().zip(&d.syms) {
-            *o = resolve(s);
-        }
+    match &d.data {
+        DecodedData::Direct { bytes, start } => {
+            let slice = &bytes[*start..];
+            if n >= WINDOW_SIZE {
+                w.copy_from_slice(&slice[n - WINDOW_SIZE..]);
+            } else {
+                w[..WINDOW_SIZE - n].copy_from_slice(&window[n..]);
+                w[WINDOW_SIZE - n..].copy_from_slice(slice);
+            }
+        },
+        DecodedData::Palette(pb) => {
+            resolve_tail_into_window(&mut w, &pb.tail, n, window);
+        },
+        DecodedData::Sliding { tail, .. } => {
+            resolve_tail_into_window(&mut w, tail, n, window);
+        },
     }
     let carried = if d.at_member_start { 0 } else { valid };
     let v = match d.member_ends.last() {
@@ -347,6 +380,32 @@ pub(super) fn window_after(
         None => carried + n,
     };
     (w, v.min(WINDOW_SIZE))
+}
+
+fn resolve_tail_into_window(
+    w: &mut [u8; WINDOW_SIZE],
+    tail: &[u16],
+    n: usize,
+    window: &[u8; WINDOW_SIZE],
+) {
+    let kept = tail.len();
+    let resolve = |s: u16| {
+        if s & MARKER != 0 {
+            window[usize::from(s & !MARKER)]
+        } else {
+            s as u8
+        }
+    };
+    if n >= WINDOW_SIZE {
+        for (o, &s) in w.iter_mut().zip(&tail[kept.saturating_sub(WINDOW_SIZE)..]) {
+            *o = resolve(s);
+        }
+    } else {
+        w[..WINDOW_SIZE - n].copy_from_slice(&window[n..]);
+        for (o, &s) in w[WINDOW_SIZE - n..].iter_mut().zip(tail) {
+            *o = resolve(s);
+        }
+    }
 }
 
 /// Running CRC-32 and length of the member being decoded.
