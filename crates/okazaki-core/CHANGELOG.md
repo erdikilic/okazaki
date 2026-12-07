@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.1 - 2026-12-07
+
+### Changed
+
+  * Positions reject trailing and doubled commas (`1,`, `1,,000`).
+  * `Region::parse_with` reports `Ambiguous` only when both readings are valid regions.
+
+### Fixed
+
+  * Names that start with `{` or contain `}` round-trip through `Display` and `FromStr`.
+
 ## 0.1.0 - 2026-12-02
 
 Initial release.

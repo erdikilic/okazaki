@@ -187,14 +187,14 @@ impl Region {
         let split = s
             .rsplit_once(':')
             .filter(|(name, _)| !name.is_empty() && is_reference(name))
-            .map(|(name, interval)| (name, parse_interval(interval)));
-        match (is_reference(s), split) {
-            (true, Some((_, Ok(_)))) => Err(Error::Ambiguous(s.to_owned())),
-            (true, _) => Self::whole(s),
-            (false, Some((name, interval))) => {
-                let (start, end) = interval?;
+            .map(|(name, interval)| {
+                let (start, end) = parse_interval(interval)?;
                 Self::from_parts(name, start, end)
-            },
+            });
+        match (is_reference(s), split) {
+            (true, Some(Ok(_))) => Err(Error::Ambiguous(s.to_owned())),
+            (true, _) => Self::whole(s),
+            (false, Some(region)) => region,
             (false, None) => Err(Error::UnknownReference(s.to_owned())),
         }
     }
@@ -239,14 +239,27 @@ impl Region {
     }
 }
 
-/// Parses a position with optional thousands separators.
+/// Parses a position with optional comma separators between digits.
 fn parse_position(s: &str) -> Option<u64> {
-    if s.is_empty() || s.starts_with(',') || !s.bytes().all(|b| b.is_ascii_digit() || b == b',') {
+    if s.is_empty() || s.starts_with(',') || s.ends_with(',') {
         return None;
     }
-    s.bytes().filter(u8::is_ascii_digit).try_fold(0u64, |n, b| {
-        n.checked_mul(10)?.checked_add(u64::from(b - b'0'))
-    })
+    let mut n = 0u64;
+    let mut prev_comma = false;
+    for b in s.bytes() {
+        if b == b',' {
+            if prev_comma {
+                return None;
+            }
+            prev_comma = true;
+        } else if b.is_ascii_digit() {
+            n = n.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+            prev_comma = false;
+        } else {
+            return None;
+        }
+    }
+    Some(n)
 }
 
 /// Parses `start`, `start-` or `start-end`; an empty string is the whole sequence.
@@ -277,8 +290,10 @@ impl FromStr for Region {
             return Err(Error::Empty);
         }
         if let Some(rest) = s.strip_prefix('{') {
+            // Split at the last `}`: an interval never contains one, so names that do
+            // (`{{chr1}}`) still parse back.
             let (name, after) = rest
-                .split_once('}')
+                .rsplit_once('}')
                 .ok_or_else(|| Error::InvalidInterval(s.to_owned()))?;
             let (start, end) = match after {
                 "" => (1, None),
@@ -303,9 +318,9 @@ impl FromStr for Region {
 
 impl fmt::Display for Region {
     /// Formats the region so that it parses back: `name`, `name:start` or `name:start-end`,
-    /// with the name in braces when it contains `:`.
+    /// with the name in braces when it contains `:` or starts with `{`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.name.contains(':') {
+        if self.name.contains(':') || self.name.starts_with('{') {
             write!(f, "{{{}}}", self.name)?;
         } else {
             f.write_str(&self.name)?;
@@ -360,7 +375,12 @@ mod tests {
             "chr1:-",
             "chr1:-5",
             "chr1:1-2-3",
+            "chr1:,",
             "chr1:,5",
+            "chr1:1,",
+            "chr1:1,,000",
+            "chr1:1-2,",
+            "chr1:1-2,,000",
             "{a:b",
             "{a}x",
             "chr1:+5",
@@ -409,6 +429,25 @@ mod tests {
             Region::parse_with("chr1:x", known),
             Err(Error::InvalidInterval(_))
         ));
+
+        let invalid_interval_names = ["chr1", "chr1:0", "chr1:10-5"];
+        let known_invalid = |n: &str| invalid_interval_names.contains(&n);
+        assert_eq!(
+            Region::parse_with("chr1:0", known_invalid),
+            Ok(region("chr1:0", 1, None))
+        );
+        assert_eq!(
+            Region::parse_with("chr1:10-5", known_invalid),
+            Ok(region("chr1:10-5", 1, None))
+        );
+        assert_eq!(
+            Region::parse_with("chr1:0", |n| n == "chr1"),
+            Err(Error::ZeroStart)
+        );
+        assert_eq!(
+            Region::parse_with("chr1:10-5", |n| n == "chr1"),
+            Err(Error::EndBeforeStart { start: 10, end: 5 })
+        );
     }
 
     #[test]
@@ -430,11 +469,32 @@ mod tests {
 
     #[test]
     fn display_round_trips() {
-        for s in ["chr1", "chr1:5", "chr1:5-8", "{a:b}", "{a:b}:3-4"] {
+        for s in [
+            "chr1",
+            "chr1:5",
+            "chr1:5-8",
+            "{a:b}",
+            "{a:b}:3-4",
+            "{{chr1}",
+            "{{chr1}:5-8",
+        ] {
             let r: Region = s.parse().unwrap();
             assert_eq!(r.to_string(), s);
             assert_eq!(r.to_string().parse::<Region>().unwrap(), r);
         }
+        for name in ["{chr1}", "a}:b", "{x}:1-2}"] {
+            for region in [
+                Region::whole(name).unwrap(),
+                Region::new(name, 3..=9).unwrap(),
+            ] {
+                assert_eq!(
+                    region.to_string().parse::<Region>().unwrap(),
+                    region,
+                    "{name}"
+                );
+            }
+        }
+        assert_eq!(Region::whole("{chr1}").unwrap().to_string(), "{{chr1}}");
     }
 
     #[test]
