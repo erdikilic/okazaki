@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0 - 2026-12-07
+
+### Added
+
+  * `alignment` module: `AlignmentReader` and `AlignmentWriter` for SAM, BAM and CRAM with
+    format detection, re-exported at the crate root (feature `sam`). Reads gzip/BGZF SAM and BAM.
+
+### Changed
+
+  * `async` also enables the SAM and CRAM async readers.
+  * Requires the 0.2 component crates; see their changelogs.
+
 ## 0.1.2 - 2026-12-07
 
 ### Fixed

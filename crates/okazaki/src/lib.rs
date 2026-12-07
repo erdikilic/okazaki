@@ -1,36 +1,51 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 //! Reading and writing of sequencing data formats: BGZF and gzip, SAM, BAM, CRAM, VCF, BCF,
-//! FASTQ and FASTA, with their BAI, CSI, CRAI, tabix, FAI and GZI indexes.
+//! BED, GFF, PAF, FASTQ and FASTA, with their BAI, CSI, CRAI, tabix, FAI, `.dict` and GZI
+//! indexes.
 //!
-//! `okazaki` re-exports the `okazaki` component crates under one name. Each module is the
-//! corresponding crate, enabled by the feature of the same name; a project that needs one
-//! format can depend on its crate directly. The crate itself contains no `unsafe` code.
+//! `okazaki` re-exports the `okazaki` component crates under one name and adds a unified
+//! format-agnostic [`alignment`] layer ([`AlignmentReader`] and [`AlignmentWriter`]) for SAM,
+//! BAM, and CRAM. Each module is the corresponding crate, enabled by the feature of the same
+//! name; a project that needs one format can depend on its crate directly. The crate itself
+//! contains no `unsafe` code.
 //!
-//! # Crates
+//! # Crates and modules
 //!
 //! - [`core`] (`okazaki-core`, always enabled): [`core::Region`], the genomic region taken by every
-//!   region query.
+//!   region query, and [`core::seq`], SIMD DNA sequence utilities (reverse complement, base
+//!   counting, 2-bit packing).
+//! - [`alignment`]: unified format-agnostic [`AlignmentReader`] (with format detection that looks
+//!   inside gzip and BGZF compression, and extension fallback) and [`AlignmentWriter`] across SAM,
+//!   BAM, and CRAM.
 //! - [`bgzf`] (`okazaki-bgzf`): single- and multithreaded BGZF readers and writers, virtual
-//!   positions, `.gzi` block indexes, gzip stream decoding, and parallel decompression of plain
-//!   gzip.
-//! - [`sam`] (`okazaki-sam`): SAM header, flags, CIGAR, auxiliary fields, and a SAM text reader and
-//!   writer.
+//!   positions, `.gzi` block indexes with `Seek` support, gzip stream decoding, and parallel
+//!   decompression of plain gzip.
+//! - [`sam`] (`okazaki-sam`): SAM header, `.dict` sequence dictionaries, flags, CIGAR, auxiliary
+//!   fields, `MM`/`ML` base modification decoding (`sam::base_mods`), streaming SAM text reader and
+//!   writer, and Tokio asynchronous reading (`async`).
 //! - [`bam`] (`okazaki-bam`): BAM reader and writer with multithreaded BGZF and parallel record
-//!   processing, borrowed and owned record types, record builder and in-place editor, sequence and
-//!   quality kernels, and BAI and CSI indexing with region queries.
+//!   processing, borrowed and owned record types, record builder and in-place editor, `MD`/`NM`
+//!   computation, pileup and per-base depth, sequence and quality kernels, BAI and CSI indexing
+//!   with single- and multi-region union queries, and Tokio asynchronous I/O (`async`).
 //! - [`csi`] (`okazaki-csi`): the CSI index and the binning-index interface shared by the BAI, CSI
 //!   and tabix indexes.
-//! - [`cram`] (`okazaki-cram`): CRAM 3.0 and 3.1 reader with reference-based sequence
-//!   reconstruction, all CRAM 3.1 codecs, and `.crai` region queries; CRAM 3.0 and 3.1 writer with
-//!   `.crai` indexing.
-//! - [`fastq`] (`okazaki-fastq`): FASTQ readers and writers for plain, BGZF, gzip and Zstandard
-//!   data, with parallel parsing, decompression and compression, paired-end reading, and ordered
-//!   parallel transforms.
-//! - [`fasta`] (`okazaki-fasta`): FASTA reader and writer, `.fai` indexes, and region fetches from
-//!   plain or BGZF-compressed FASTA.
-//! - [`vcf`] (`okazaki-vcf`): VCF header and records, VCF reader and writer for plain and BGZF
-//!   text, BCF reader and writer, tabix and CSI index building, and region queries on VCF and BCF.
+//! - `cram` (`okazaki-cram`, feature `cram`): single- and multithreaded CRAM 3.0 and 3.1 reader and
+//!   writer with external, embedded, and `REF_CACHE` MD5 reference lookup, all CRAM 3.1 codecs
+//!   (including arithmetic, name tokeniser, and fqzcomp encoding and decoding), `.crai` indexing
+//!   with single- and multi-region union queries, and Tokio asynchronous reading (`async`).
+//! - [`fastq`] (`okazaki-fastq`): single-line and multi-line FASTQ readers and writers for plain,
+//!   BGZF, gzip and Zstandard data, with parallel parsing, decompression and compression,
+//!   paired-end reading, ordered parallel transforms, and Tokio asynchronous I/O (`async`).
+//! - [`fasta`] (`okazaki-fasta`): FASTA reader and writer, `.fai` and `.dict` indexes, shared
+//!   reference access, region fetches from plain or BGZF-compressed FASTA, and Tokio asynchronous
+//!   I/O (`async`).
+//! - `vcf` (`okazaki-vcf`, feature `vcf`): VCF header and records, VCF reader and writer for plain
+//!   and BGZF text (with `.tbi` building while writing), BCF 2.2 reader and writer with zero-copy
+//!   binary record views (`bcf::RecordRef`), parallel VCF and BCF scanning, unified `.tbi`/`.csi`
+//!   single- and multi-region union queries, generic tabix queries, BED/GFF/PAF parsers and writers
+//!   (`vcf::bed`, `vcf::gff`, `vcf::paf`), and Tokio asynchronous VCF, BCF, and tabix readers
+//!   (`async`).
 //! - [`rayon`]: the Rayon version whose thread pools the parallel readers and writers accept.
 //!
 //! # Threads
@@ -45,18 +60,19 @@
 //!   compresses on background threads. [`bam::Reader::into_par_for_each_zero_copy`] processes
 //!   records in parallel, and [`bam::Reader::into_par_transform`] rewrites them in parallel and
 //!   writes them in input order.
+//! - CRAM: `cram::MultithreadedReader` and `cram::MultithreadedWriter` decode and encode CRAM
+//!   containers in parallel on a Rayon thread pool while preserving stream order.
 //! - FASTQ: [`fastq::ParallelReader::par_for_each_batch`] and
 //!   [`fastq::ParallelReader::par_transform`] decompress (including plain gzip) and parse in
 //!   parallel; [`fastq::PairedReader`] does the same for paired files;
 //!   [`fastq::WriterBuilder::set_worker_count`] compresses on several threads.
-//! - VCF and BCF: the `set_worker_count` setting of [`vcf::ReaderBuilder`], [`vcf::WriterBuilder`],
-//!   [`vcf::bcf::ReaderBuilder`] and [`vcf::bcf::WriterBuilder`] inflates or compresses BGZF on
-//!   background threads.
+//! - VCF and BCF: `vcf::ParallelReader` and `vcf::bcf::ParallelReader` scan records in parallel
+//!   batches on a Rayon thread pool, and the `set_worker_count` setting of `vcf::ReaderBuilder`,
+//!   `vcf::WriterBuilder`, `vcf::bcf::ReaderBuilder` and `vcf::bcf::WriterBuilder` inflates or
+//!   compresses BGZF on background threads.
 //! - BGZF in general: [`bgzf::MultithreadedReader`] and [`bgzf::MultithreadedWriter`] implement
 //!   `Read`/`BufRead` and `Write`, so the SAM and FASTA readers and writers can use them;
 //!   [`bgzf::parallel_gz::Reader`] inflates a plain gzip file in parallel.
-//! - CRAM reading and writing, and record parsing in SAM, VCF, BCF and FASTA, run on the calling
-//!   thread.
 //!
 //! Methods that take a pool come in two forms: `*_on_pool`, taking the caller's pool, and one
 //! without, which uses the pool the reader was built on or creates a pool with one thread per
@@ -158,14 +174,14 @@
 //! # Feature flags
 //!
 //! - `bgzf` (default): enables [`bgzf`].
-//! - `sam` (default): enables [`sam`].
+//! - `sam` (default): enables [`sam`] and [`alignment`].
 //! - `bam` (default): enables [`bam`]; implies `bgzf`, `csi` and `sam`.
 //! - `csi`: enables [`csi`]; implies `bgzf`.
 //! - `fastq` (default): enables [`fastq`]; implies `bgzf` and `sam`. `okazaki-fastq` always enables
 //!   the parallel plain-gzip decoder of `okazaki-bgzf` (`parallel-gz`).
 //! - `fasta` (default): enables [`fasta`]; implies `bgzf`.
-//! - `vcf`: enables [`vcf`]; implies `bgzf` and `csi`.
-//! - `cram`: enables [`cram`]; implies `bam` and `fasta`.
+//! - `vcf`: enables `vcf` (`okazaki-vcf`); implies `bgzf` and `csi`.
+//! - `cram`: enables `cram` (`okazaki-cram`); implies `bam` and `fasta`.
 //! - `gz`: enables `okazaki-bgzf/gz`, gzip stream decoding from any reader (`bgzf::gz`).
 //! - `parallel-gz` (default): enables `okazaki-bgzf/parallel-gz`, the parallel plain-gzip decoder
 //!   (`bgzf::parallel_gz`) and gzip stream decoding (`bgzf::gz`).
@@ -176,38 +192,27 @@
 //!   `--no-default-features --features bgzf` and `--no-default-features --features fastq,fasta`
 //!   build without C code. The `bam`, `csi`, `vcf` and `cram` crates use libdeflate in every build.
 //! - `zstd`: enables `okazaki-fastq/zstd`, reading and writing Zstandard-compressed FASTQ.
-//! - `async`: enables the asynchronous Tokio readers and writers of the enabled crates
-//!   (`bgzf::r#async`, `bam::r#async`, `fastq::r#async`, `fasta::r#async`, `vcf::r#async`).
+//! - `async`: enables the asynchronous Tokio modules of the enabled crates (`bgzf::r#async`,
+//!   `sam::r#async`, `bam::r#async`, `cram::r#async`, `fastq::r#async`, `fasta::r#async`,
+//!   `vcf::r#async`).
 //!
-//! # Not covered in 0.1.0
+//! # Not covered
 //!
-//! okazaki 0.1.0 does not provide:
+//! `okazaki` does not provide:
 //!
-//! - pileup or per-base depth computation;
-//! - a reader that detects SAM, BAM or CRAM input and reads any of them through one type;
 //! - sorting, merging, or `flagstat`-style statistics;
-//! - computation of `MD` and `NM` for BAM records (the CRAM reader computes them when it
-//!   reconstructs records) or decoding of base modifications (`MM`/`ML`);
-//! - multithreaded CRAM reading or writing;
-//! - CRAM encoding with the fqzcomp, name tokeniser and arithmetic codecs (all three are decoded);
-//!   CRAM 2.x and 4.0; the `GOLOMB` and `GOLOMB_RICE` encodings;
-//! - region queries on VCF text with a CSI index (VCF text is queried through tabix, BCF through
-//!   CSI), or building a tabix index while writing VCF text (`vcf::tabix::Index` indexes a written
-//!   file);
-//! - queries over a union of several regions in one call;
-//! - tabix region queries on files other than VCF (tabix indexes of BED, GFF and other
-//!   tab-delimited files can be built and written);
-//! - asynchronous SAM, CRAM, BCF or tabix-indexed VCF reading;
+//! - CRAM 2.x and 4.0, or the deprecated `GOLOMB` and `GOLOMB_RICE` encodings;
 //! - remote I/O (HTTP, FTP or cloud storage); input comes from local files or any `Read`;
-//! - multi-line or interleaved FASTQ;
-//! - `.dict` sequence dictionaries;
-//! - a `Seek` implementation over BGZF data through a `.gzi` index (`bgzf::gzi::Index` maps
-//!   uncompressed offsets to virtual positions);
+//! - interleaved FASTQ (multi-line FASTQ is supported);
 //! - full semantic validation of records against the format specifications;
 //! - `serde` support, or `no_std` builds.
 
 #[cfg(doc)]
 pub mod _examples;
+#[cfg(any(feature = "sam", feature = "bam", feature = "cram"))]
+pub mod alignment;
+#[cfg(any(feature = "sam", feature = "bam", feature = "cram"))]
+pub use alignment::{AlignmentFormat, AlignmentReader, AlignmentRecords, AlignmentWriter};
 #[cfg(feature = "bam")]
 pub use okazaki_bam as bam;
 #[cfg(feature = "bgzf")]

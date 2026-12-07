@@ -22,14 +22,14 @@ them into one strand, and okazaki decodes a compressed file the same way.
 
 ```toml
 [dependencies]
-okazaki = "0.1"
+okazaki = "0.2"
 ```
 
 Or depend on one format, such as `okazaki-bam` or `okazaki-fastq`. BGZF uses
 libdeflate by default; FASTQ, FASTA and gzip also build in pure Rust:
 
 ```toml
-okazaki = { version = "0.1", default-features = false, features = ["fastq", "fasta", "zlib-rs"] }
+okazaki = { version = "0.2", default-features = false, features = ["fastq", "fasta", "zlib-rs"] }
 ```
 
 ## Documentation

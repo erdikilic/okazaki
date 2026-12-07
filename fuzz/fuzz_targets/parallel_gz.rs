@@ -2,9 +2,9 @@
 //!
 //! The first input byte selects the mode: odd values gzip-compress the remaining bytes (as two
 //! members if bit 1 is set, otherwise one) and, if bit 2 is set, flip one byte chosen by the
-//! mode byte; even values use the remaining bytes as the file content directly. Bit 3 selects
-//! the delivery mode (set: re-decode, clear: resolve). A successful parallel decode must match
-//! a sequential `flate2` decode.
+//! mode byte; even values use the remaining bytes as the file content directly. Bits 3 and 4
+//! select the delivery mode (bit 4 set: auto; otherwise bit 3 set: re-decode, clear: resolve).
+//! A successful parallel decode must match a sequential `flate2` decode.
 #![no_main]
 
 use std::io::{Read, Write};
@@ -24,7 +24,7 @@ fn pool() -> &'static Arc<rayon::ThreadPool> {
     POOL.get_or_init(|| {
         Arc::new(
             rayon::ThreadPoolBuilder::new()
-                // The smallest pool the parallel decoder does not decline.
+                // A small pool the parallel decoder does not decline.
                 .num_threads(3)
                 .build()
                 .expect("build thread pool"),
@@ -74,7 +74,9 @@ fuzz_target!(|data: &[u8]| {
     cfg = cfg.set_min_parallel_bytes(0);
     cfg = cfg.set_chunk_compressed_bytes(1);
     cfg = cfg.set_min_chunk_bytes(1);
-    cfg = cfg.set_delivery_mode(if mode & 8 == 8 {
+    cfg = cfg.set_delivery_mode(if mode & 16 == 16 {
+        DeliveryMode::Auto
+    } else if mode & 8 == 8 {
         DeliveryMode::Redecode
     } else {
         DeliveryMode::Resolve

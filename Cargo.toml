@@ -36,15 +36,15 @@ tokio = { version = "1.54", default-features = false }
 zlib-rs = "0.6"
 zstd = { version = "0.14", default-features = false }
 
-okazaki-bam = { path = "crates/okazaki-bam", version = "0.1.1" }
-okazaki-bgzf = { path = "crates/okazaki-bgzf", version = "0.1.1" }
-okazaki-core = { path = "crates/okazaki-core", version = "0.1.1" }
-okazaki-cram = { path = "crates/okazaki-cram", version = "0.1.1" }
-okazaki-csi = { path = "crates/okazaki-csi", version = "0.1.1" }
-okazaki-fasta = { path = "crates/okazaki-fasta", version = "0.1.1" }
-okazaki-fastq = { path = "crates/okazaki-fastq", version = "0.1.1", default-features = false }
-okazaki-sam = { path = "crates/okazaki-sam", version = "0.1.1" }
-okazaki-vcf = { path = "crates/okazaki-vcf", version = "0.1.2" }
+okazaki-bam = { path = "crates/okazaki-bam", version = "0.2.0" }
+okazaki-bgzf = { path = "crates/okazaki-bgzf", version = "0.2.0" }
+okazaki-core = { path = "crates/okazaki-core", version = "0.2.0" }
+okazaki-cram = { path = "crates/okazaki-cram", version = "0.2.0" }
+okazaki-csi = { path = "crates/okazaki-csi", version = "0.2.0" }
+okazaki-fasta = { path = "crates/okazaki-fasta", version = "0.2.0" }
+okazaki-fastq = { path = "crates/okazaki-fastq", version = "0.2.0", default-features = false }
+okazaki-sam = { path = "crates/okazaki-sam", version = "0.2.0" }
+okazaki-vcf = { path = "crates/okazaki-vcf", version = "0.2.0" }
 
 [profile.release]
 lto = "thin"

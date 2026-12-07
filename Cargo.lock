@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "okazaki"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "okazaki-bam",
  "okazaki-bgzf",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "okazaki-bam"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "okazaki-bgzf",
@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "okazaki-bgzf"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "flate2",
@@ -322,35 +322,43 @@ dependencies = [
 
 [[package]]
 name = "okazaki-core"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "okazaki-cram"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bzip2",
+ "crossbeam-channel",
  "flate2",
+ "libdeflater",
  "lzma-rust2",
  "md-5",
+ "memchr",
  "okazaki-bam",
  "okazaki-core",
  "okazaki-fasta",
  "okazaki-sam",
+ "rayon",
+ "tokio",
+ "zlib-rs",
 ]
 
 [[package]]
 name = "okazaki-csi"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "okazaki-bgzf",
 ]
 
 [[package]]
 name = "okazaki-fasta"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-compression",
  "flate2",
+ "md-5",
+ "memchr",
  "okazaki-bgzf",
  "okazaki-core",
  "tokio",
@@ -358,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "okazaki-fastq"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-compression",
  "crossbeam-channel",
@@ -373,21 +381,26 @@ dependencies = [
 
 [[package]]
 name = "okazaki-sam"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
+ "crossbeam-channel",
  "memchr",
+ "rayon",
+ "tokio",
 ]
 
 [[package]]
 name = "okazaki-vcf"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "async-compression",
+ "crossbeam-channel",
  "flate2",
  "memchr",
  "okazaki-bgzf",
  "okazaki-core",
  "okazaki-csi",
+ "rayon",
  "tokio",
 ]
 
