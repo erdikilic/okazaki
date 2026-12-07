@@ -11,39 +11,51 @@ use okazaki_sam::{AuxValueBuf, Tag, parse_aux_text_fields};
 
 use crate::simd;
 
-/// Byte offsets of one 4-line FASTQ record inside a contiguous buffer.
+/// Compact byte offsets of one 4-line FASTQ record inside a contiguous buffer.
 ///
-/// All ranges are half-open (`start..end`) byte offsets into the buffer the record was scanned
-/// from. The ranges exclude the leading `@`, the line terminators (`\n` or `\r\n`) and the `+`
-/// line. Offsets are `u32`, so a span can only address the first 4 GiB of a buffer.
+/// The record starts at `head_start - 1` (the leading `@`), followed by header bytes up to `\n`
+/// or `\r\n` immediately before `seq_start`, a `seq_len`-byte sequence at `seq_start`, a `+`
+/// separator line, and a `seq_len`-byte quality string at `qual_start`. Offsets are `u32`, so a
+/// span can address the first 4 GiB of a buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FastqSpan {
     /// Offset of the first header byte, just after the leading `@`.
     pub(crate) head_start: u32,
-    /// Offset one past the last header byte.
-    pub(crate) head_end: u32,
     /// Offset of the first sequence byte.
     pub(crate) seq_start: u32,
-    /// Offset one past the last sequence byte.
-    pub(crate) seq_end: u32,
     /// Offset of the first quality byte.
     pub(crate) qual_start: u32,
-    /// Offset one past the last quality byte.
-    pub(crate) qual_end: u32,
+    /// Length in bytes of both the sequence and quality strings.
+    pub(crate) seq_len: u32,
 }
 
+const _: () = assert!(size_of::<FastqSpan>() == 16);
+
 impl FastqSpan {
+    /// Byte offset one past the last quality byte.
+    #[inline]
+    pub(crate) fn qual_end(self) -> usize {
+        self.qual_start as usize + self.seq_len as usize
+    }
+
     /// Returns a borrowed record view of the bytes this span describes in `buf`.
     ///
     /// # Panics
     ///
-    /// Panics if any of the ranges is out of bounds for `buf` or has `start > end`.
+    /// Panics if any offset is out of bounds for `buf` or `seq_start < 2`.
     #[inline]
     pub(crate) fn slice<'a>(self, buf: &'a [u8]) -> RecordRef<'a> {
+        let seq_start = self.seq_start as usize;
+        // `buf[seq_start - 1]` is the `\n` ending the header line; because `buf[0] == b'@'` when
+        // a record starts at offset 0, `buf[seq_start - 2]` is always in bounds and equals `b'\r'`
+        // only when the header line ends with `\r\n`.
+        let head_end = seq_start - 1 - usize::from(buf[seq_start - 2] == b'\r');
+        let seq_len = self.seq_len as usize;
+        let qual_start = self.qual_start as usize;
         RecordRef {
-            head: &buf[self.head_start as usize..self.head_end as usize],
-            sequence: &buf[self.seq_start as usize..self.seq_end as usize],
-            quality_scores: &buf[self.qual_start as usize..self.qual_end as usize],
+            head: &buf[self.head_start as usize..head_end],
+            sequence: &buf[seq_start..seq_start + seq_len],
+            quality_scores: &buf[qual_start..qual_start + seq_len],
         }
     }
 }
@@ -83,7 +95,7 @@ impl<'a> RecordRef<'a> {
     /// Read identifier (prefix of [`head`](Self::head) before the first ASCII space or tab).
     #[inline]
     pub fn id(&self) -> &'a [u8] {
-        match self.head.iter().position(|&b| b == b' ' || b == b'\t') {
+        match memchr::memchr2(b' ', b'\t', self.head) {
             Some(i) => &self.head[..i],
             None => self.head,
         }
@@ -92,36 +104,32 @@ impl<'a> RecordRef<'a> {
     /// Optional description / trailing fields after the first space or tab in [`head`](Self::head).
     #[inline]
     pub fn description(&self) -> Option<&'a [u8]> {
-        self.head
-            .iter()
-            .position(|&b| b == b' ' || b == b'\t')
-            .map(|i| &self.head[i + 1..])
+        memchr::memchr2(b' ', b'\t', self.head).map(|i| &self.head[i + 1..])
     }
 
     /// Returns `true` if the header carries tab-delimited SAM aux fields (`\tXX:T:VALUE`).
     #[inline]
     pub fn has_sam_tags(&self) -> bool {
-        let Some(tab) = memchr::memchr(b'\t', self.head) else {
-            return false;
-        };
-        let f = &self.head[tab + 1..];
-        f.len() >= 5
-            && f[0].is_ascii_alphabetic()
-            && f[1].is_ascii_alphanumeric()
-            && f[2] == b':'
-            && matches!(f[3], b'A' | b'i' | b'f' | b'Z' | b'H' | b'B')
-            && f[4] == b':'
+        self.raw_sam_tags().is_some()
     }
 
     /// Returns the raw tab-delimited SAM aux tail after the first `\t` when
     /// [`has_sam_tags`](Self::has_sam_tags) is true.
     #[inline]
     pub fn raw_sam_tags(&self) -> Option<&'a [u8]> {
-        if !self.has_sam_tags() {
-            return None;
-        }
         let tab = memchr::memchr(b'\t', self.head)?;
-        Some(&self.head[tab + 1..])
+        let f = &self.head[tab + 1..];
+        if f.len() >= 5
+            && f[0].is_ascii_alphabetic()
+            && f[1].is_ascii_alphanumeric()
+            && f[2] == b':'
+            && matches!(f[3], b'A' | b'i' | b'f' | b'Z' | b'H' | b'B')
+            && f[4] == b':'
+        {
+            Some(f)
+        } else {
+            None
+        }
     }
 
     /// Parses any SAM aux fields (`TAG:TYPE:VALUE`) carried after the first `\t` in the header.
@@ -194,8 +202,18 @@ impl<'a> RecordRef<'a> {
     /// contents of `dst` are unspecified in that case.
     #[inline]
     pub fn decode_quality_scores_into(&self, dst: &mut Vec<u8>) -> Result<(), usize> {
-        dst.resize(self.quality_scores.len(), 0);
-        simd::phred33_to_raw_validate(self.quality_scores, dst)
+        let len = self.quality_scores.len();
+        dst.clear();
+        dst.reserve(len);
+        simd::phred33_to_raw_validate_uninit(
+            self.quality_scores,
+            &mut dst.spare_capacity_mut()[..len],
+        )?;
+        // SAFETY: `phred33_to_raw_validate_uninit` initialized all `len` elements on `Ok(())`.
+        unsafe {
+            dst.set_len(len);
+        }
+        Ok(())
     }
 
     /// Copies the header, sequence and qualities into an owned [`Record`].
@@ -239,5 +257,40 @@ impl Record {
         self.head.clear();
         self.sequence.clear();
         self.quality_scores.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::next_record;
+
+    #[test]
+    fn compact_span_slices_empty_and_crlf_headers() {
+        for (buf, want_head, want_seq, want_qual) in [
+            (&b"@\nAC\n+\nII\n"[..], &b""[..], &b"AC"[..], &b"II"[..]),
+            (b"@\r\nAC\r\n+\r\nII\r\n", b"", b"AC", b"II"),
+            (b"@\n\n+\n\n", b"", b"", b""),
+            (b"@\r\n\r\n+\r\n\r\n", b"", b"", b""),
+            (b"@r1 d\r\nACG\r\n+\r\n!~I\r\n", b"r1 d", b"ACG", b"!~I"),
+        ] {
+            let (span, end) = next_record(buf, 0, true).unwrap().unwrap();
+            assert_eq!(end, buf.len());
+            let rec = span.slice(buf);
+            assert_eq!(rec.head(), want_head);
+            assert_eq!(rec.sequence(), want_seq);
+            assert_eq!(rec.quality_scores(), want_qual);
+        }
+    }
+
+    #[test]
+    fn decode_quality_scores_into_validates_without_zero_fill() {
+        let rec = RecordRef::new(b"r1", b"ACGT", b"!I~#");
+        let mut dst = vec![0xff; 16];
+        rec.decode_quality_scores_into(&mut dst).unwrap();
+        assert_eq!(dst, [0, 40, 93, 2]);
+
+        let bad = RecordRef::new(b"r1", b"ACGT", b"!I\x7f#");
+        assert_eq!(bad.decode_quality_scores_into(&mut dst), Err(2));
     }
 }

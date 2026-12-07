@@ -27,14 +27,31 @@ const OUTPUT_BUF_BYTES: usize = 1 << 20;
 /// and contents are not validated.
 #[inline]
 pub fn append_fastq_ascii(out: &mut Vec<u8>, head: &[u8], seq: &[u8], qual_ascii: &[u8]) {
-    out.reserve(head.len() + seq.len() + qual_ascii.len() + 6);
-    out.push(b'@');
-    out.extend_from_slice(head);
-    out.push(b'\n');
-    out.extend_from_slice(seq);
-    out.extend_from_slice(b"\n+\n");
-    out.extend_from_slice(qual_ascii);
-    out.push(b'\n');
+    let total = head.len() + seq.len() + qual_ascii.len() + 6;
+    out.reserve(total);
+    let start = out.len();
+    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    // SAFETY: `out.reserve(total)` guarantees at least `total` writable bytes starting at `dst`,
+    // none of which overlap `head`, `seq`, or `qual_ascii`.
+    unsafe {
+        let mut p = 0usize;
+        *dst.add(p) = b'@';
+        p += 1;
+        std::ptr::copy_nonoverlapping(head.as_ptr(), dst.add(p), head.len());
+        p += head.len();
+        *dst.add(p) = b'\n';
+        p += 1;
+        std::ptr::copy_nonoverlapping(seq.as_ptr(), dst.add(p), seq.len());
+        p += seq.len();
+        std::ptr::copy_nonoverlapping(b"\n+\n".as_ptr(), dst.add(p), 3);
+        p += 3;
+        std::ptr::copy_nonoverlapping(qual_ascii.as_ptr(), dst.add(p), qual_ascii.len());
+        p += qual_ascii.len();
+        *dst.add(p) = b'\n';
+        p += 1;
+        debug_assert_eq!(p, total);
+        out.set_len(start + total);
+    }
 }
 
 /// Appends one FASTQ record with raw Phred qualities to `out`.
@@ -44,16 +61,35 @@ pub fn append_fastq_ascii(out: &mut Vec<u8>, head: &[u8], seq: &[u8], qual_ascii
 /// `head` and `seq` are copied verbatim.
 #[inline]
 pub fn append_fastq_phred(out: &mut Vec<u8>, head: &[u8], seq: &[u8], phred_raw: &[u8]) {
-    out.reserve(head.len() + seq.len() + phred_raw.len() + 6);
-    out.push(b'@');
-    out.extend_from_slice(head);
-    out.push(b'\n');
-    out.extend_from_slice(seq);
-    out.extend_from_slice(b"\n+\n");
-    let q_start = out.len();
-    out.resize(q_start + phred_raw.len(), 0);
-    simd::raw_to_phred33_clamped(phred_raw, &mut out[q_start..]);
-    out.push(b'\n');
+    let total = head.len() + seq.len() + phred_raw.len() + 6;
+    out.reserve(total);
+    let start = out.len();
+    let spare = out.spare_capacity_mut();
+    let dst = spare.as_mut_ptr().cast::<u8>();
+    let mut p = 0usize;
+    // SAFETY: `out.reserve(total)` guarantees at least `total` writable bytes starting at `dst`,
+    // none of which overlap `head`, `seq`, or `phred_raw`.
+    unsafe {
+        *dst.add(p) = b'@';
+        p += 1;
+        std::ptr::copy_nonoverlapping(head.as_ptr(), dst.add(p), head.len());
+        p += head.len();
+        *dst.add(p) = b'\n';
+        p += 1;
+        std::ptr::copy_nonoverlapping(seq.as_ptr(), dst.add(p), seq.len());
+        p += seq.len();
+        std::ptr::copy_nonoverlapping(b"\n+\n".as_ptr(), dst.add(p), 3);
+        p += 3;
+    }
+    simd::raw_to_phred33_clamped_uninit(phred_raw, &mut spare[p..p + phred_raw.len()]);
+    p += phred_raw.len();
+    spare[p].write(b'\n');
+    p += 1;
+    debug_assert_eq!(p, total);
+    // SAFETY: all `total` bytes in `spare[..total]` have been initialized above.
+    unsafe {
+        out.set_len(start + total);
+    }
 }
 
 /// Appends one FASTQ segment with raw Phred qualities, inserting `_segment_N` after the read ID
@@ -69,37 +105,56 @@ pub fn append_fastq_segment_phred(
     total_segments: usize,
     segment_idx: usize,
 ) {
-    out.reserve(head.len() + seq.len() + phred_raw.len() + 24);
-    out.push(b'@');
-    if total_segments > 1 {
-        match head.iter().position(|&b| b == b' ' || b == b'\t') {
-            Some(i) => {
-                out.extend_from_slice(&head[..i]);
-                out.extend_from_slice(b"_segment_");
-                push_usize(out, segment_idx + 1);
-                out.extend_from_slice(&head[i..]);
-            },
-            None => {
-                out.extend_from_slice(head);
-                out.extend_from_slice(b"_segment_");
-                push_usize(out, segment_idx + 1);
-            },
-        }
-    } else {
-        out.extend_from_slice(head);
+    if total_segments <= 1 {
+        append_fastq_phred(out, head, seq, phred_raw);
+        return;
     }
-    out.push(b'\n');
-    out.extend_from_slice(seq);
-    out.extend_from_slice(b"\n+\n");
-    let q_start = out.len();
-    out.resize(q_start + phred_raw.len(), 0);
-    simd::raw_to_phred33_clamped(phred_raw, &mut out[q_start..]);
-    out.push(b'\n');
+
+    let mut num_buf = [0u8; 20];
+    let num_bytes = format_usize(segment_idx + 1, &mut num_buf);
+    let split = memchr::memchr2(b' ', b'\t', head).unwrap_or(head.len());
+    let (id, rest) = head.split_at(split);
+    const SEG_PREFIX: &[u8] = b"_segment_";
+
+    let total = head.len() + SEG_PREFIX.len() + num_bytes.len() + seq.len() + phred_raw.len() + 6;
+    out.reserve(total);
+    let start = out.len();
+    let spare = out.spare_capacity_mut();
+    let dst = spare.as_mut_ptr().cast::<u8>();
+    let mut p = 0usize;
+    // SAFETY: `out.reserve(total)` guarantees at least `total` writable bytes starting at `dst`,
+    // none of which overlap any input slice.
+    unsafe {
+        *dst.add(p) = b'@';
+        p += 1;
+        std::ptr::copy_nonoverlapping(id.as_ptr(), dst.add(p), id.len());
+        p += id.len();
+        std::ptr::copy_nonoverlapping(SEG_PREFIX.as_ptr(), dst.add(p), SEG_PREFIX.len());
+        p += SEG_PREFIX.len();
+        std::ptr::copy_nonoverlapping(num_bytes.as_ptr(), dst.add(p), num_bytes.len());
+        p += num_bytes.len();
+        std::ptr::copy_nonoverlapping(rest.as_ptr(), dst.add(p), rest.len());
+        p += rest.len();
+        *dst.add(p) = b'\n';
+        p += 1;
+        std::ptr::copy_nonoverlapping(seq.as_ptr(), dst.add(p), seq.len());
+        p += seq.len();
+        std::ptr::copy_nonoverlapping(b"\n+\n".as_ptr(), dst.add(p), 3);
+        p += 3;
+    }
+    simd::raw_to_phred33_clamped_uninit(phred_raw, &mut spare[p..p + phred_raw.len()]);
+    p += phred_raw.len();
+    spare[p].write(b'\n');
+    p += 1;
+    debug_assert_eq!(p, total);
+    // SAFETY: all `total` bytes in `spare[..total]` have been initialized above.
+    unsafe {
+        out.set_len(start + total);
+    }
 }
 
 #[inline]
-fn push_usize(out: &mut Vec<u8>, mut n: usize) {
-    let mut buf = [0u8; 20];
+fn format_usize(mut n: usize, buf: &mut [u8; 20]) -> &[u8] {
     let mut i = buf.len();
     loop {
         i -= 1;
@@ -109,7 +164,7 @@ fn push_usize(out: &mut Vec<u8>, mut n: usize) {
             break;
         }
     }
-    out.extend_from_slice(&buf[i..]);
+    &buf[i..]
 }
 
 /// FASTQ writer over any [`Write`], with optional compression.

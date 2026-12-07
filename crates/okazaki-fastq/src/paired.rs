@@ -9,34 +9,135 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use std::{fmt, thread};
 
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, Sender};
 
-use crate::parallel::{CallbackPanic, ParallelReader, default_pool, recv_while_helping};
-use crate::reader::{Reader, RecordBatch};
-use crate::record::{Record, RecordRef};
+use crate::parallel::{
+    BatchBacking, BgzfBatchReader, CallbackPanic, ParallelReader, Splitter, ZeroCopyBatch,
+    ZeroCopyRangeIter, default_pool, recv_while_helping,
+};
+use crate::reader::{Compression, Reader, RecordBatch};
+use crate::record::{FastqSpan, Record, RecordRef};
 
 /// Bytes of decompressed input per batch read from one file.
 const BATCH_BYTES: usize = 1 << 20;
 
 /// Batches of one file buffered ahead of the pairing step.
-const BATCHES_AHEAD: usize = 4;
+pub(crate) const BATCHES_AHEAD: usize = 4;
+
+/// Pool size from which BGZF files are inflated and speculatively scanned on the pool.
+pub(crate) const PARALLEL_BGZF_THREADS: usize = 4;
 
 /// Pool size from which each file is decompressed by the parallel gzip decoder instead of one
 /// thread per file.
 const PARALLEL_GZ_THREADS: usize = 12;
 
-/// Reads of one file inside a shared [`RecordBatch`].
+/// A [`RecordBatch`] returned to its scanner thread for reuse once all references drop.
+pub(crate) struct RecycledBatch {
+    batch: Option<RecordBatch>,
+    recycle_tx: Sender<RecordBatch>,
+}
+
+impl RecycledBatch {
+    fn new(batch: RecordBatch, recycle_tx: Sender<RecordBatch>) -> Self {
+        Self {
+            batch: Some(batch),
+            recycle_tx,
+        }
+    }
+
+    #[inline]
+    fn get(&self) -> &RecordBatch {
+        self.batch.as_ref().expect("RecycledBatch dropped")
+    }
+}
+
+impl Drop for RecycledBatch {
+    fn drop(&mut self) {
+        if let Some(mut batch) = self.batch.take() {
+            batch.clear();
+            let _ = self.recycle_tx.try_send(batch);
+        }
+    }
+}
+
+/// One scanned batch of FASTQ records from either a streaming reader or a parallel BGZF reader.
+pub(crate) enum MateBatch {
+    Recycled(RecycledBatch),
+    ZeroCopy(ZeroCopyBatch),
+}
+
+impl MateBatch {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Recycled(b) => b.get().len(),
+            Self::ZeroCopy(b) => b.len(),
+        }
+    }
+
+    #[inline]
+    fn iter_range(&self, range: Range<usize>) -> MateBatchIter<'_> {
+        match self {
+            Self::Recycled(b) => {
+                let (spans, data) = b.get().spans_and_data(range);
+                MateBatchIter::Spans {
+                    data,
+                    spans: spans.iter(),
+                }
+            },
+            Self::ZeroCopy(b) => MateBatchIter::ZeroCopy(b.iter_range(range)),
+        }
+    }
+}
+
+enum MateBatchIter<'a> {
+    Spans {
+        data: &'a [u8],
+        spans: std::slice::Iter<'a, FastqSpan>,
+    },
+    ZeroCopy(ZeroCopyRangeIter<'a>),
+}
+
+impl<'a> Iterator for MateBatchIter<'a> {
+    type Item = RecordRef<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Spans { data, spans } => spans.next().map(|s| s.slice(data)),
+            Self::ZeroCopy(iter) => iter.next(),
+        }
+    }
+}
+
+/// Reads of one file inside a shared [`MateBatch`].
 #[derive(Clone)]
-struct Part {
-    batch: Arc<RecordBatch>,
-    range: Range<usize>,
+pub(crate) struct Part {
+    pub(crate) batch: Arc<MateBatch>,
+    pub(crate) range: Range<usize>,
+}
+
+/// One or more [`Part`] slices making up one stream of a synchronized batch.
+pub(crate) enum Parts {
+    One(Part),
+    Many(Vec<Part>),
+}
+
+impl Parts {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[Part] {
+        match self {
+            Self::One(part) => std::slice::from_ref(part),
+            Self::Many(parts) => parts.as_slice(),
+        }
+    }
 }
 
 /// Records of both files of a pair, in input order: record `i` of R1 is the mate of record `i`
 /// of R2.
 pub struct PairedBatch {
-    r1: Vec<Part>,
-    r2: Vec<Part>,
+    r1: Parts,
+    r2: Parts,
     len: usize,
 }
 
@@ -63,28 +164,115 @@ impl PairedBatch {
 
     /// Iterates over the R1 records.
     pub fn r1(&self) -> impl Iterator<Item = RecordRef<'_>> {
-        records(&self.r1)
+        PartsIter::new(&self.r1)
     }
 
     /// Iterates over the R2 records.
     pub fn r2(&self) -> impl Iterator<Item = RecordRef<'_>> {
-        records(&self.r2)
+        PartsIter::new(&self.r2)
     }
 
     /// Iterates over the pairs as `(R1 record, R2 record)`.
     pub fn iter(&self) -> impl Iterator<Item = (RecordRef<'_>, RecordRef<'_>)> {
-        self.r1().zip(self.r2())
+        match (&self.r1, &self.r2) {
+            (Parts::One(p1), Parts::One(p2)) => match (p1.batch.as_ref(), p2.batch.as_ref()) {
+                (MateBatch::Recycled(b1), MateBatch::Recycled(b2)) => {
+                    let (s1, d1) = b1.get().spans_and_data(p1.range.clone());
+                    let (s2, d2) = b2.get().spans_and_data(p2.range.clone());
+                    PairedIter::One {
+                        data1: d1,
+                        spans1: s1.iter(),
+                        data2: d2,
+                        spans2: s2.iter(),
+                    }
+                },
+                _ => PairedIter::Many {
+                    r1: PartsIter::new(&self.r1),
+                    r2: PartsIter::new(&self.r2),
+                },
+            },
+            _ => PairedIter::Many {
+                r1: PartsIter::new(&self.r1),
+                r2: PartsIter::new(&self.r2),
+            },
+        }
     }
 }
 
-fn records(parts: &[Part]) -> impl Iterator<Item = RecordRef<'_>> {
-    parts
-        .iter()
-        .flat_map(|p| p.batch.iter_range(p.range.clone()))
+pub(crate) struct PartsIter<'a> {
+    parts: &'a [Part],
+    current: MateBatchIter<'a>,
+}
+
+impl<'a> PartsIter<'a> {
+    #[inline]
+    pub(crate) fn new(parts: &'a Parts) -> Self {
+        let slice = parts.as_slice();
+        if let Some((first, rest)) = slice.split_first() {
+            Self {
+                parts: rest,
+                current: first.batch.iter_range(first.range.clone()),
+            }
+        } else {
+            Self {
+                parts: &[],
+                current: MateBatchIter::Spans {
+                    data: &[],
+                    spans: [].iter(),
+                },
+            }
+        }
+    }
+}
+
+impl<'a> Iterator for PartsIter<'a> {
+    type Item = RecordRef<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(rec) = self.current.next() {
+                return Some(rec);
+            }
+            let (first, rest) = self.parts.split_first()?;
+            self.parts = rest;
+            self.current = first.batch.iter_range(first.range.clone());
+        }
+    }
+}
+
+enum PairedIter<'a> {
+    One {
+        data1: &'a [u8],
+        spans1: std::slice::Iter<'a, FastqSpan>,
+        data2: &'a [u8],
+        spans2: std::slice::Iter<'a, FastqSpan>,
+    },
+    Many {
+        r1: PartsIter<'a>,
+        r2: PartsIter<'a>,
+    },
+}
+
+impl<'a> Iterator for PairedIter<'a> {
+    type Item = (RecordRef<'a>, RecordRef<'a>);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::One {
+                data1,
+                spans1,
+                data2,
+                spans2,
+            } => Some((spans1.next()?.slice(data1), spans2.next()?.slice(data2))),
+            Self::Many { r1, r2 } => Some((r1.next()?, r2.next()?)),
+        }
+    }
 }
 
 /// Read identifier without a trailing `/1` or `/2` mate suffix.
-fn pair_id(id: &[u8]) -> &[u8] {
+pub(crate) fn pair_id(id: &[u8]) -> &[u8] {
     match id {
         [rest @ .., b'/', b'1' | b'2'] => rest,
         _ => id,
@@ -231,9 +419,11 @@ impl PairedReader {
 
     /// Reads both files to the end and calls `f` on batches of read pairs, in parallel on `pool`.
     ///
-    /// Each file is decompressed and scanned on its own thread. With a pool of at least twelve
-    /// threads, plain gzip files are also inflated in parallel on `pool`, under the conditions
-    /// listed for [`ParallelReader::par_for_each_batch_on_pool`]. `f` is called
+    /// Each file is decompressed and scanned on its own coordinator thread. With a pool of at
+    /// least four threads, BGZF files are inflated and speculatively scanned in parallel on
+    /// `pool`. With a pool of at least twelve threads, plain gzip files are also inflated in
+    /// parallel on `pool`, under the conditions listed for
+    /// [`ParallelReader::par_for_each_batch_on_pool`]. `f` is called
     /// concurrently, with batches in no particular order; pairs within a batch are in input
     /// order, and every pair is delivered exactly once. May be called from a worker thread of
     /// `pool`. If `f` panics, processing stops as after an error and the panic resumes on the
@@ -255,12 +445,14 @@ impl PairedReader {
     where
         F: Fn(&PairedBatch) -> io::Result<()> + Sync,
     {
-        let parallel = pool.current_num_threads() >= PARALLEL_GZ_THREADS;
+        let workers = pool.current_num_threads().max(1);
+        let max_in_flight = (workers * 2).max(4);
+        let recycle_cap = max_in_flight + BATCHES_AHEAD + 4;
         // Declared before the receivers so that, on every return path, the receivers are dropped
         // first (unblocking the scanners) and the scanner threads are then stopped and joined.
         let mut scanners = Scanners::default();
-        let rx1 = scanners.spawn(self.r1.decoded_stream(pool, parallel)?)?;
-        let rx2 = scanners.spawn(self.r2.decoded_stream(pool, parallel)?)?;
+        let rx1 = scanners.spawn_reader(&self.r1, pool, recycle_cap, 2)?;
+        let rx2 = scanners.spawn_reader(&self.r2, pool, recycle_cap, 2)?;
         let panic = CallbackPanic::default();
 
         let aborted = AtomicBool::new(false);
@@ -273,8 +465,6 @@ impl PairedReader {
             }
         };
         let check = self.check_names;
-        let workers = pool.current_num_threads().max(1);
-        let max_in_flight = (workers * 2).max(4);
         let on_pool = pool.current_thread_index().is_some();
         let in_flight = InFlight::new();
 
@@ -324,6 +514,9 @@ impl PairedReader {
                     }
                     if check {
                         for (i, (a, b)) in batch.iter().enumerate() {
+                            if a.head() == b.head() {
+                                continue;
+                            }
                             if pair_id(a.id()) != pair_id(b.id()) {
                                 fail(name_mismatch(first + i as u64 + 1, a.id(), b.id()));
                                 return;
@@ -425,7 +618,7 @@ impl Pairs {
         }
         self.pairs += 1;
         let (a, b) = (r1.as_ref(), r2.as_ref());
-        if self.check_names && pair_id(a.id()) != pair_id(b.id()) {
+        if self.check_names && a.head() != b.head() && pair_id(a.id()) != pair_id(b.id()) {
             return Err(name_mismatch(self.pairs, a.id(), b.id()));
         }
         Ok(true)
@@ -450,18 +643,42 @@ impl Iterator for Pairs {
 
 /// Scanner threads of one call; dropping this stops and joins them.
 #[derive(Default)]
-struct Scanners {
+pub(crate) struct Scanners {
     stop: Arc<AtomicBool>,
     handles: Vec<thread::JoinHandle<()>>,
 }
 
+/// Channel receiving scanned batches from a stream scanner thread.
+pub(crate) type BatchRx = Receiver<io::Result<Arc<MateBatch>>>;
+
 impl Scanners {
-    /// Scans `stream` into batches on a dedicated thread.
-    fn spawn(
+    /// Opens and scans `reader` on a background coordinator thread, using parallel BGZF
+    /// inflation and speculative record scanning on `pool` when `reader` is BGZF and `pool` has
+    /// at least [`PARALLEL_BGZF_THREADS`] threads. `streams` is the number of files read
+    /// together on `pool`; parallel gzip decoding splits its memory budget between them.
+    pub(crate) fn spawn_reader(
         &mut self,
-        stream: Box<dyn Read + Send>,
-    ) -> io::Result<Receiver<io::Result<RecordBatch>>> {
-        let (rx, handle) = spawn_scanner(stream, Arc::clone(&self.stop))?;
+        reader: &ParallelReader,
+        pool: &Arc<rayon::ThreadPool>,
+        recycle_cap: usize,
+        streams: usize,
+    ) -> io::Result<BatchRx> {
+        if reader.compression() == Compression::Bgzf
+            && pool.current_num_threads() >= PARALLEL_BGZF_THREADS
+        {
+            let bgzf = reader.bgzf_batch_reader_on_pool(pool)?;
+            let (rx, handle) = spawn_bgzf_scanner(bgzf, Arc::clone(&self.stop))?;
+            self.handles.push(handle);
+            return Ok(rx);
+        }
+        let parallel_gz = pool.current_num_threads() >= PARALLEL_GZ_THREADS;
+        let stream = reader.decoded_stream(pool, parallel_gz, streams)?;
+        self.spawn(stream, recycle_cap)
+    }
+
+    /// Scans `stream` into batches on a dedicated thread.
+    fn spawn(&mut self, stream: Box<dyn Read + Send>, recycle_cap: usize) -> io::Result<BatchRx> {
+        let (rx, handle) = spawn_scanner(stream, Arc::clone(&self.stop), recycle_cap)?;
         self.handles.push(handle);
         Ok(rx)
     }
@@ -469,7 +686,7 @@ impl Scanners {
     /// Stops the threads and waits for them; returns `false` if one of them panicked. A scanner
     /// blocked on a full channel ends once its receiver is dropped; one blocked on input ends
     /// after its current read.
-    fn join(&mut self) -> bool {
+    pub(crate) fn join(&mut self) -> bool {
         self.stop.store(true, Ordering::Relaxed);
         let mut ok = true;
         for h in self.handles.drain(..) {
@@ -485,12 +702,69 @@ impl Drop for Scanners {
     }
 }
 
-/// Scans `stream` into batches on a dedicated thread.
+/// Consumes inflated and speculatively scanned BGZF batches from `bgzf`, resolving seams into
+/// [`ZeroCopyBatch`]es on a dedicated coordinator thread.
+fn spawn_bgzf_scanner(
+    mut bgzf: BgzfBatchReader,
+    stop: Arc<AtomicBool>,
+) -> io::Result<(BatchRx, thread::JoinHandle<()>)> {
+    let (tx, rx) = crossbeam_channel::bounded(BATCHES_AHEAD);
+    let handle = thread::Builder::new()
+        .name("okazaki-fq-bgzf".into())
+        .spawn(move || {
+            let mut splitter = Splitter::new(true);
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let owned = match bgzf.next_owned_batch() {
+                    Ok(Some(b)) => b,
+                    Ok(None) => {
+                        match splitter.finish() {
+                            Ok(Some(batch)) => {
+                                let _ = tx.send(Ok(Arc::new(MateBatch::ZeroCopy(batch))));
+                            },
+                            Ok(None) => {},
+                            Err(e) => {
+                                let _ = tx.send(Err(e));
+                            },
+                        }
+                        break;
+                    },
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    },
+                };
+                let backing = BatchBacking::Bgzf {
+                    batch: owned,
+                    chain: 0..0,
+                };
+                match splitter.split(backing) {
+                    Ok(Some(batch)) => {
+                        if tx.send(Ok(Arc::new(MateBatch::ZeroCopy(batch)))).is_err() {
+                            break;
+                        }
+                    },
+                    Ok(None) => {},
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    },
+                }
+            }
+        })?;
+    Ok((rx, handle))
+}
+
+/// Scans `stream` into batches on a dedicated thread, reusing returned [`RecordBatch`] buffers.
 fn spawn_scanner(
     stream: Box<dyn Read + Send>,
     stop: Arc<AtomicBool>,
-) -> io::Result<(Receiver<io::Result<RecordBatch>>, thread::JoinHandle<()>)> {
+    recycle_cap: usize,
+) -> io::Result<(BatchRx, thread::JoinHandle<()>)> {
     let (tx, rx) = crossbeam_channel::bounded(BATCHES_AHEAD);
+    let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<RecordBatch>(recycle_cap);
     let handle = thread::Builder::new()
         .name("okazaki-fq-mate".into())
         .spawn(move || {
@@ -499,11 +773,17 @@ fn spawn_scanner(
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let mut batch = RecordBatch::with_capacity(BATCH_BYTES + (64 << 10), 4096);
+                let mut batch = recycle_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| RecordBatch::with_capacity(BATCH_BYTES, 4096));
                 match reader.read_batch(&mut batch) {
                     Ok(0) => break,
                     Ok(_) => {
-                        if tx.send(Ok(batch)).is_err() {
+                        let recycled = Arc::new(MateBatch::Recycled(RecycledBatch::new(
+                            batch,
+                            recycle_tx.clone(),
+                        )));
+                        if tx.send(Ok(recycled)).is_err() {
                             break;
                         }
                     },
@@ -517,16 +797,16 @@ fn spawn_scanner(
     Ok((rx, handle))
 }
 
-/// Records of one file received but not yet paired.
-struct Queue<'a> {
-    rx: &'a Receiver<io::Result<RecordBatch>>,
+/// Records of one file received but not yet synchronized.
+pub(crate) struct Queue<'a> {
+    rx: &'a BatchRx,
     parts: VecDeque<Part>,
     available: usize,
     done: bool,
 }
 
 impl<'a> Queue<'a> {
-    fn new(rx: &'a Receiver<io::Result<RecordBatch>>) -> Self {
+    pub(crate) fn new(rx: &'a BatchRx) -> Self {
         Self {
             rx,
             parts: VecDeque::new(),
@@ -537,17 +817,14 @@ impl<'a> Queue<'a> {
 
     /// Receives batches until at least one record is queued or the file ends; returns the
     /// number of queued records.
-    fn fill(&mut self) -> io::Result<usize> {
+    pub(crate) fn fill(&mut self) -> io::Result<usize> {
         while self.available == 0 && !self.done {
             match recv_while_helping(self.rx) {
                 Ok(Ok(batch)) => {
                     let n = batch.len();
                     if n > 0 {
                         self.available += n;
-                        self.parts.push_back(Part {
-                            batch: Arc::new(batch),
-                            range: 0..n,
-                        });
+                        self.parts.push_back(Part { batch, range: 0..n });
                     }
                 },
                 Ok(Err(e)) => return Err(e),
@@ -558,9 +835,21 @@ impl<'a> Queue<'a> {
     }
 
     /// Removes the first `n` queued records (`n <= available`).
-    fn take(&mut self, mut n: usize) -> Vec<Part> {
+    pub(crate) fn take(&mut self, mut n: usize) -> Parts {
         self.available -= n;
-        let mut out = Vec::new();
+        let front = self.parts.front_mut().expect("n <= available");
+        if front.range.len() == n {
+            return Parts::One(self.parts.pop_front().expect("front exists"));
+        }
+        if front.range.len() > n {
+            let part = Part {
+                batch: Arc::clone(&front.batch),
+                range: front.range.start..front.range.start + n,
+            };
+            front.range.start += n;
+            return Parts::One(part);
+        }
+        let mut out = Vec::with_capacity(2);
         while n > 0 {
             let front = self.parts.front_mut().expect("n <= available");
             let k = front.range.len().min(n);
@@ -574,28 +863,30 @@ impl<'a> Queue<'a> {
                 self.parts.pop_front();
             }
         }
-        out
+        Parts::Many(out)
     }
 }
 
-/// Bounds the number of [`PairedBatch`]es spawned on the pool at once.
-struct InFlight {
+/// Bounds the number of synchronized batches spawned on the pool at once.
+pub(crate) struct InFlight {
     count: AtomicUsize,
+    waiting: AtomicBool,
     wait: Mutex<()>,
     cvar: Condvar,
 }
 
 impl InFlight {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             count: AtomicUsize::new(0),
+            waiting: AtomicBool::new(false),
             wait: Mutex::new(()),
             cvar: Condvar::new(),
         }
     }
 
     /// Waits until fewer than `limit` batches are in flight, or `aborted` is set.
-    fn acquire<'a>(
+    pub(crate) fn acquire<'a>(
         &'a self,
         limit: usize,
         on_pool: bool,
@@ -618,29 +909,34 @@ impl InFlight {
                     .wait
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if self.count.load(Ordering::Acquire) >= limit && !aborted.load(Ordering::Relaxed) {
+                self.waiting.store(true, Ordering::SeqCst);
+                if self.count.load(Ordering::SeqCst) >= limit && !aborted.load(Ordering::Relaxed) {
                     let _guard = self
                         .cvar
                         .wait(guard)
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
+                self.waiting.store(false, Ordering::Release);
             }
         }
     }
 }
 
 /// Releases one in-flight batch slot on drop, waking a waiting coordinator.
-struct InFlightGuard<'a>(&'a InFlight);
+pub(crate) struct InFlightGuard<'a>(&'a InFlight);
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        self.0.count.fetch_sub(1, Ordering::AcqRel);
-        let _guard = self
-            .0
-            .wait
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.0.cvar.notify_one();
+        self.0.count.fetch_sub(1, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.0.waiting.load(Ordering::Acquire) {
+            let _guard = self
+                .0
+                .wait
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.0.cvar.notify_one();
+        }
     }
 }
 

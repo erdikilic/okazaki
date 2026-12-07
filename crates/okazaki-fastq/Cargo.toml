@@ -20,7 +20,7 @@ zstd = ["dep:zstd", "async-compression?/zstd"]
 
 [dependencies]
 async-compression = { workspace = true, optional = true, features = ["gzip"] }
-okazaki-bgzf = { path = "../okazaki-bgzf", version = "0.1", default-features = false, features = ["parallel-gz"] }
+okazaki-bgzf = { path = "../okazaki-bgzf", version = "0.2.0", default-features = false, features = ["parallel-gz"] }
 okazaki-sam.workspace = true
 crossbeam-channel.workspace = true
 flate2.workspace = true

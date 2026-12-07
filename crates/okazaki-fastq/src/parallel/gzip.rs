@@ -9,14 +9,97 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::dispatch::complete_seam_record;
-use super::{BatchBacking, PARALLEL_GZ_MIN_THREADS, ParallelReader, ZeroCopyBatch};
+use super::{BatchBacking, BorrowedSlice, PARALLEL_GZ_MIN_THREADS, ParallelReader, ZeroCopyBatch};
 use crate::error::{ParseError, ParseErrorKind};
 use crate::reader::COMPRESSED_INPUT_BUF;
 use crate::record::FastqSpan;
 use crate::scan::{FastqSyncScanner, is_blank_tail, scan_fastq_chunk};
 
 /// Maximum bytes kept from the start of an aligned chunk to diagnose malformed seams.
-const SYNC_HEAD_PREVIEW: usize = 4096;
+pub(super) const SYNC_HEAD_PREVIEW: usize = 4096;
+
+/// Threshold at which unaligned seam carry buffers are incrementally scanned to emit complete
+/// leading records and keep carry memory bounded.
+pub(super) const SEAM_DRAIN_THRESHOLD: usize = 2 << 20;
+
+/// Unit of seam work scheduled onto the Rayon pool.
+pub(super) enum SeamJob {
+    /// Raw seam bytes (must consist of whole records) to scan and validate with [`parse_seam`].
+    Raw {
+        buf: Vec<u8>,
+        is_eof: bool,
+        next_head: Vec<u8>,
+    },
+    /// Pre-scanned complete records drained from an unaligned carry buffer.
+    Parsed {
+        data: Vec<u8>,
+        spans: Vec<FastqSpan>,
+    },
+}
+
+impl SeamJob {
+    pub(super) fn run<F>(self, f: &F) -> io::Result<()>
+    where
+        F: Fn(&ZeroCopyBatch) -> io::Result<()>,
+    {
+        match self {
+            Self::Raw {
+                buf,
+                is_eof,
+                next_head,
+            } => parse_seam(buf, is_eof, &next_head, f),
+            Self::Parsed { data, spans } => {
+                if spans.is_empty() {
+                    return Ok(());
+                }
+                let batch = ZeroCopyBatch {
+                    seam_data: data,
+                    seam_spans: spans,
+                    backing: None,
+                    backing_spans: Vec::new(),
+                };
+                f(&batch)
+            },
+        }
+    }
+}
+
+/// Incrementally scans complete records off the front of `carry` whenever it reaches `threshold`,
+/// pushing pre-parsed [`SeamJob::Parsed`] batches into `out` and keeping only the trailing
+/// incomplete bytes in `carry`.
+///
+/// Fails with [`ParseErrorKind::RecordTooLarge`] only when a single incomplete record itself
+/// exceeds `u32::MAX` bytes.
+pub(super) fn drain_carry_prefix(
+    carry: &mut Vec<u8>,
+    out: &mut Vec<SeamJob>,
+    threshold: usize,
+) -> io::Result<()> {
+    let threshold = threshold.max(1);
+    while carry.len() >= threshold {
+        let limit = carry.len().min(u32::MAX as usize);
+        let mut spans = Vec::with_capacity(256);
+        let consumed =
+            scan_fastq_chunk(&carry[..limit], &mut spans, false).map_err(|e| e.at(None))?;
+        if consumed == 0 {
+            if carry.len() > u32::MAX as usize {
+                return Err(
+                    ParseError::new(ParseErrorKind::RecordTooLarge, None, None, None).into(),
+                );
+            }
+            break;
+        }
+        let trailing = carry.split_off(consumed);
+        let complete = std::mem::replace(carry, trailing);
+        if !spans.is_empty() {
+            out.push(SeamJob::Parsed {
+                data: complete,
+                spans,
+            });
+        }
+    }
+    Ok(())
+}
 
 struct GzFastqChunkState {
     aligned: bool,
@@ -24,7 +107,7 @@ struct GzFastqChunkState {
     sync: FastqSyncScanner,
     sync_head: Vec<u8>,
     carry: Vec<u8>,
-    slab_buf: Vec<u8>,
+    seam_buf: Vec<u8>,
     spans_scratch: Vec<FastqSpan>,
     seam_spans_scratch: Vec<FastqSpan>,
 }
@@ -45,7 +128,7 @@ where
             sync: FastqSyncScanner::default(),
             sync_head: Vec::new(),
             carry: Vec::with_capacity(64 * 1024),
-            slab_buf: Vec::with_capacity(1 << 20),
+            seam_buf: Vec::with_capacity(64 * 1024),
             spans_scratch: Vec::with_capacity(256),
             seam_spans_scratch: Vec::with_capacity(4),
         }
@@ -71,7 +154,7 @@ where
         };
 
         let mut start_in_slab = 0usize;
-        let mut seam_data = Vec::new();
+        st.seam_buf.clear();
         st.seam_spans_scratch.clear();
 
         if st.carry.first().is_some_and(|&b| b != b'@') {
@@ -86,8 +169,9 @@ where
             match complete_seam_record(&mut st.carry, slice) {
                 Some(used) => {
                     start_in_slab = used;
-                    seam_data = std::mem::take(&mut st.carry);
-                    if seam_data.len() > self.max_record_bytes {
+                    // Swap with the cleared reusable seam buffer so `st.carry` retains capacity.
+                    std::mem::swap(&mut st.carry, &mut st.seam_buf);
+                    if st.seam_buf.len() > self.max_record_bytes {
                         return Err(ParseError::new(
                             ParseErrorKind::RecordTooLarge,
                             None,
@@ -96,10 +180,10 @@ where
                         )
                         .into());
                     }
-                    let c = scan_fastq_chunk(&seam_data, &mut st.seam_spans_scratch, false)
+                    let c = scan_fastq_chunk(&st.seam_buf, &mut st.seam_spans_scratch, false)
                         .map_err(|e| e.at(None))?;
-                    if c < seam_data.len() {
-                        st.carry.extend_from_slice(&seam_data[c..]);
+                    if c < st.seam_buf.len() {
+                        st.carry.extend_from_slice(&st.seam_buf[c..]);
                     }
                 },
                 None => {
@@ -140,23 +224,25 @@ where
         let backing = if st.spans_scratch.is_empty() {
             None
         } else {
-            st.slab_buf.clear();
-            st.slab_buf.extend_from_slice(&sub[..consumed]);
-            Some(BatchBacking::BorrowedCopy(std::mem::take(&mut st.slab_buf)))
+            // SAFETY: `batch` lives only on this stack frame, is passed by shared reference to the
+            // synchronous callback `self.f`, and is dropped before `on_slab` returns, so
+            // `&sub[..consumed]` outlives `batch` even if `self.f` panics.
+            Some(BatchBacking::BorrowedSlice(unsafe {
+                BorrowedSlice::from_slice(&sub[..consumed])
+            }))
         };
 
-        let mut batch = ZeroCopyBatch {
-            seam_data,
+        let batch = ZeroCopyBatch {
+            seam_data: std::mem::take(&mut st.seam_buf),
             seam_spans: std::mem::take(&mut st.seam_spans_scratch),
             backing,
             backing_spans: std::mem::take(&mut st.spans_scratch),
         };
         let res = (self.f)(&batch);
+        st.seam_buf = batch.seam_data;
         st.seam_spans_scratch = batch.seam_spans;
         st.spans_scratch = batch.backing_spans;
-        if let Some(BatchBacking::BorrowedCopy(ref mut v)) = batch.backing {
-            st.slab_buf = std::mem::take(v);
-        }
+        drop(batch.backing);
         res
     }
 }
@@ -229,41 +315,48 @@ impl ParallelReader {
                     }
                     // Each seam is `previous chunk's trailing partial record + lead_in` and must
                     // consist of whole records.
-                    let mut seam_batches: Vec<(Vec<u8>, bool, Vec<u8>)> =
-                        Vec::with_capacity(seam_results.len());
+                    let mut seam_batches: Vec<SeamJob> =
+                        Vec::with_capacity(seam_results.len() + usize::from(is_last_window));
                     for state in seam_results {
                         let mut combined = std::mem::take(&mut prev_trailing_carry);
                         combined.extend_from_slice(&state.lead_in);
                         if state.aligned {
-                            seam_batches.push((combined, false, state.sync_head));
+                            if !combined.is_empty() {
+                                seam_batches.push(SeamJob::Raw {
+                                    buf: combined,
+                                    is_eof: false,
+                                    next_head: state.sync_head,
+                                });
+                            }
                             prev_trailing_carry = state.carry;
                         } else {
-                            // No record start was found in this chunk; it joins the next seam.
+                            // No record start was confirmed in this chunk; drain complete leading
+                            // records once the carry buffer grows large so memory stays bounded.
                             combined.extend_from_slice(&state.carry);
                             prev_trailing_carry = combined;
+                            drain_carry_prefix(
+                                &mut prev_trailing_carry,
+                                &mut seam_batches,
+                                SEAM_DRAIN_THRESHOLD,
+                            )?;
                         }
                     }
                     if is_last_window && !prev_trailing_carry.is_empty() {
-                        seam_batches.push((
-                            std::mem::take(&mut prev_trailing_carry),
-                            true,
-                            Vec::new(),
-                        ));
+                        seam_batches.push(SeamJob::Raw {
+                            buf: std::mem::take(&mut prev_trailing_carry),
+                            is_eof: true,
+                            next_head: Vec::new(),
+                        });
                     }
 
-                    for (seam_buf, is_eof, next_head) in seam_batches {
-                        if seam_buf.is_empty() {
-                            continue;
-                        }
+                    for job in seam_batches {
                         let (aborted, seam_error, seam_panic) =
                             (&aborted, &seam_error, &seam_panic);
                         scope.spawn(move |_| {
                             if aborted.load(Ordering::Acquire) {
                                 return;
                             }
-                            let r = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                parse_seam(seam_buf, is_eof, &next_head, f)
-                            }));
+                            let r = std::panic::catch_unwind(AssertUnwindSafe(|| job.run(f)));
                             let e = match r {
                                 Ok(Ok(())) => return,
                                 Ok(Err(e)) => e,
@@ -295,12 +388,33 @@ impl ParallelReader {
 }
 
 /// Parses one seam buffer, which must consist of whole records, and hands its records to `f`.
-fn parse_seam<F>(seam_buf: Vec<u8>, is_eof: bool, next_head: &[u8], f: &F) -> io::Result<()>
+pub(super) fn parse_seam<F>(
+    mut seam_buf: Vec<u8>,
+    is_eof: bool,
+    next_head: &[u8],
+    f: &F,
+) -> io::Result<()>
 where
     F: Fn(&ZeroCopyBatch) -> io::Result<()>,
 {
-    if seam_buf.len() > u32::MAX as usize {
-        return Err(ParseError::new(ParseErrorKind::RecordTooLarge, None, None, None).into());
+    while seam_buf.len() > u32::MAX as usize {
+        let mut spans = Vec::with_capacity(256);
+        let consumed = scan_fastq_chunk(&seam_buf[..u32::MAX as usize], &mut spans, false)
+            .map_err(|e| e.at(None))?;
+        if consumed == 0 {
+            return Err(ParseError::new(ParseErrorKind::RecordTooLarge, None, None, None).into());
+        }
+        let trailing = seam_buf.split_off(consumed);
+        let complete = std::mem::replace(&mut seam_buf, trailing);
+        if !spans.is_empty() {
+            let batch = ZeroCopyBatch {
+                seam_data: complete,
+                seam_spans: spans,
+                backing: None,
+                backing_spans: Vec::new(),
+            };
+            f(&batch)?;
+        }
     }
     let mut spans = Vec::with_capacity(256);
     let consumed = scan_fastq_chunk(&seam_buf, &mut spans, is_eof).map_err(|e| e.at(None))?;
@@ -408,5 +522,78 @@ mod tests {
             }
         );
         assert_eq!(pe.name(), Some(&b"r1"[..]));
+    }
+
+    #[test]
+    fn drain_carry_prefix_bounds_memory_for_long_unaligned_records() {
+        // Construct six ~1.2 MiB records (~7.2 MiB total) and feed them in 2 MiB unaligned slices.
+        let seq_len = 600_000usize;
+        let seq = vec![b'A'; seq_len];
+        let qual = vec![b'I'; seq_len];
+        let mut stream = Vec::new();
+        for i in 0..6usize {
+            stream.extend_from_slice(format!("@long_{i}\n").as_bytes());
+            stream.extend_from_slice(&seq);
+            stream.extend_from_slice(b"\n+\n");
+            stream.extend_from_slice(&qual);
+            stream.push(b'\n');
+        }
+        let rec_len = stream.len() / 6;
+        assert!(rec_len > 1_200_000);
+
+        let mut carry = Vec::new();
+        let mut max_carry_after_drain = 0usize;
+        let ids: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+        for chunk in stream.chunks(SEAM_DRAIN_THRESHOLD) {
+            carry.extend_from_slice(chunk);
+            let triggered_drain = carry.len() >= SEAM_DRAIN_THRESHOLD;
+            let mut jobs = Vec::new();
+            drain_carry_prefix(&mut carry, &mut jobs, SEAM_DRAIN_THRESHOLD).unwrap();
+            if triggered_drain {
+                assert!(
+                    carry.len() < rec_len,
+                    "drained carry retained {} bytes (record len {rec_len})",
+                    carry.len()
+                );
+            }
+            max_carry_after_drain = max_carry_after_drain.max(carry.len());
+            for job in jobs {
+                job.run(&|batch| {
+                    let mut guard = ids.lock().unwrap();
+                    for rec in batch.iter() {
+                        guard.push(rec.id().to_vec());
+                        assert_eq!(rec.sequence().len(), seq_len);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+        if !carry.is_empty() {
+            parse_seam(carry, true, &[], &|batch| {
+                let mut guard = ids.lock().unwrap();
+                for rec in batch.iter() {
+                    guard.push(rec.id().to_vec());
+                    assert_eq!(rec.sequence().len(), seq_len);
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        let ids = ids.into_inner().unwrap();
+        assert_eq!(ids.len(), 6);
+        assert_eq!(
+            ids,
+            (0..6)
+                .map(|i| format!("long_{i}").into_bytes())
+                .collect::<Vec<_>>()
+        );
+        // Carry never grows to the multi-chunk stream size and stays below the drain threshold.
+        assert!(
+            max_carry_after_drain < SEAM_DRAIN_THRESHOLD,
+            "carry grew to {max_carry_after_drain} bytes (threshold {SEAM_DRAIN_THRESHOLD})"
+        );
     }
 }

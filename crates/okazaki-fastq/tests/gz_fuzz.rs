@@ -272,7 +272,11 @@ fn gen_config(r: &mut Rng) -> ParallelGzConfig {
     cfg = cfg.set_min_chunk_bytes(4_096);
     let default_markers = cfg.max_marker_symbols();
     cfg = cfg.set_max_marker_symbols(r.pick(&[default_markers, 0, 4_096, 65_536]));
-    cfg.set_delivery_mode(r.pick(&[DeliveryMode::Resolve, DeliveryMode::Redecode]))
+    cfg.set_delivery_mode(r.pick(&[
+        DeliveryMode::Resolve,
+        DeliveryMode::Redecode,
+        DeliveryMode::Auto,
+    ]))
 }
 
 fn oracle(raw: &[u8]) -> Vec<Rec> {

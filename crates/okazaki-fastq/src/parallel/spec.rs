@@ -33,7 +33,7 @@ pub(super) const TAIL: u32 = 1;
 pub(super) const INVALID: u32 = 2;
 
 /// Number of marks per record.
-pub(super) const SPAN_WORDS: usize = 6;
+pub(super) const SPAN_WORDS: usize = 4;
 /// Consecutive records required to accept a start (fewer if the batch ends first).
 const START_CONFIRM_RECORDS: usize = 3;
 
@@ -42,11 +42,9 @@ const START_CONFIRM_RECORDS: usize = 3;
 fn push_span(marks: &mut Vec<u32>, span: FastqSpan) {
     marks.extend_from_slice(&[
         span.head_start,
-        span.head_end,
         span.seq_start,
-        span.seq_end,
         span.qual_start,
-        span.qual_end,
+        span.seq_len,
     ]);
 }
 
@@ -55,36 +53,64 @@ fn push_span(marks: &mut Vec<u32>, span: FastqSpan) {
 pub(super) fn span_at(words: &[u32; SPAN_WORDS]) -> FastqSpan {
     FastqSpan {
         head_start: words[0],
-        head_end: words[1],
-        seq_start: words[2],
-        seq_end: words[3],
-        qual_start: words[4],
-        qual_end: words[5],
+        seq_start: words[1],
+        qual_start: words[2],
+        seq_len: words[3],
     }
 }
 
-/// Returns `true` if [`START_CONFIRM_RECORDS`] valid records follow each other from `pos`, or at
-/// least one does and the chain then reaches the end of `data` without a complete record.
-fn confirms_start(data: &[u8], pos: usize) -> bool {
+/// Confirmed prefix of a record chain returned by [`confirms_start`].
+struct ConfirmedStart {
+    spans: [FastqSpan; START_CONFIRM_RECORDS],
+    len: usize,
+    end: usize,
+}
+
+/// Returns the confirmed spans and end offset if [`START_CONFIRM_RECORDS`] valid records follow
+/// each other from `pos`, or at least one does and the chain then reaches the end of `data`
+/// without a complete record.
+fn confirms_start(data: &[u8], pos: usize) -> Option<ConfirmedStart> {
+    let mut spans = [FastqSpan {
+        head_start: 0,
+        seq_start: 0,
+        qual_start: 0,
+        seq_len: 0,
+    }; START_CONFIRM_RECORDS];
     let mut p = pos;
-    for i in 0..START_CONFIRM_RECORDS {
+    for (i, slot) in spans.iter_mut().enumerate() {
         match next_record(data, p, false) {
-            Ok(Some((_, end))) => p = end,
-            Ok(None) => return i > 0,
-            Err(_) => return false,
+            Ok(Some((span, end))) => {
+                *slot = span;
+                p = end;
+            },
+            Ok(None) => {
+                return (i > 0).then_some(ConfirmedStart {
+                    spans,
+                    len: i,
+                    end: p,
+                });
+            },
+            Err(_) => return None,
         }
     }
-    true
+    Some(ConfirmedStart {
+        spans,
+        len: START_CONFIRM_RECORDS,
+        end: p,
+    })
 }
 
-/// Returns the first line start of `data` (offset 0 or just after a newline) that begins with
-/// `@` and confirms as a record start. A quality line beginning with `@` almost never confirms:
-/// the line after next would have to begin with `+` and the following lines match in length.
-fn find_start(data: &[u8]) -> Option<usize> {
+/// Returns the confirmed spans at the first line start of `data` (offset 0 or just after a
+/// newline) that begins with `@` and confirms as a record start. A quality line beginning with
+/// `@` almost never confirms: the line after next would have to begin with `+` and the following
+/// lines match in length.
+fn find_start(data: &[u8]) -> Option<ConfirmedStart> {
     let mut p = 0usize;
     loop {
-        if data.get(p) == Some(&b'@') && confirms_start(data, p) {
-            return Some(p);
+        if data.get(p) == Some(&b'@')
+            && let Some(confirmed) = confirms_start(data, p)
+        {
+            return Some(confirmed);
         }
         p += memchr::memchr(b'\n', data.get(p..)?)? + 1;
     }
@@ -94,28 +120,33 @@ fn find_start(data: &[u8]) -> Option<usize> {
 /// to `marks` in the layout described in the module documentation.
 pub(super) fn scan_batch(data: &[u8], marks: &mut Vec<u32>) {
     marks.clear();
-    let start = if u32::try_from(data.len()).is_ok() {
+    let confirmed = if u32::try_from(data.len()).is_ok() {
         find_start(data)
     } else {
         None
     };
-    let Some(start) = start else {
+    let Some(confirmed) = confirmed else {
         marks.push(NO_START);
         return;
     };
     marks.extend_from_slice(&[TAIL, 0]);
-    let mut pos = start;
-    loop {
-        match next_record(data, pos, false) {
-            Ok(Some((span, end))) => {
-                push_span(marks, span);
-                pos = end;
-            },
-            Ok(None) => break,
-            Err(_) => {
-                marks[0] = INVALID;
-                break;
-            },
+    for &span in &confirmed.spans[..confirmed.len] {
+        push_span(marks, span);
+    }
+    let mut pos = confirmed.end;
+    if confirmed.len == START_CONFIRM_RECORDS {
+        loop {
+            match next_record(data, pos, false) {
+                Ok(Some((span, end))) => {
+                    push_span(marks, span);
+                    pos = end;
+                },
+                Ok(None) => break,
+                Err(_) => {
+                    marks[0] = INVALID;
+                    break;
+                },
+            }
         }
     }
     // `data.len()` fits in u32, so every offset does.

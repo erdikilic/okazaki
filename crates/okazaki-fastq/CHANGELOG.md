@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.0 - 2026-12-07
+
+### Added
+
+  * Multi-line FASTQ (`set_multiline`) in the sync and async readers.
+  * `MultiReader` for 3+ synchronized files.
+  * Parallel BGZF in `PairedReader`; parallel scanning of plain `.fastq` files.
+
+### Changed
+
+  * Parallel gzip uses `DeliveryMode::Auto` by default.
+  * Paired `.fastq.gz` reading splits the parallel gzip memory budget between the mates.
+
+### Performance
+
+  * Smaller records, fewer copies and faster SIMD kernels.
+
 ## 0.1.1 - 2026-12-07
 
 ### Changed

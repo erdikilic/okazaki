@@ -20,6 +20,8 @@
 //!   such as `stdin`.
 //! - [`PairedReader`]: paired-end R1/R2 files read in step, with [`PairedBatch`]es of mates
 //!   processed in parallel, or pair by pair with [`Pairs`].
+//! - [`MultiReader`]: `N`-way synchronized FASTQ files (such as `I1 + R1 + R2`), read sequentially
+//!   with [`MultiRecords`] or in parallel with [`MultiBatch`].
 //! - [`RecordRef`] / [`Record`]: borrowed and owned FASTQ records.
 //! - [`Writer`] and [`WriterBuilder`]: FASTQ output, plain or compressed as BGZF (on one or several
 //!   threads), gzip or Zstandard, with the formatting functions [`append_fastq_ascii`],
@@ -300,6 +302,7 @@
 #[cfg(feature = "async")]
 pub mod r#async;
 mod error;
+mod multi;
 mod paired;
 mod parallel;
 mod reader;
@@ -309,6 +312,7 @@ pub mod simd;
 mod writer;
 
 pub use error::{ParseError, ParseErrorKind};
+pub use multi::{MultiBatch, MultiReader, MultiRecords};
 pub use okazaki_bgzf::CompressionLevel;
 pub use paired::{PairedBatch, PairedReader, Pairs};
 pub use parallel::{ParallelReader, ZeroCopyBatch};

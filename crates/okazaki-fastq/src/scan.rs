@@ -266,11 +266,9 @@ pub(crate) fn next_record(
 
     let span = FastqSpan {
         head_start: head_start as u32,
-        head_end: head_end as u32,
         seq_start: seq_start as u32,
-        seq_end: seq_end as u32,
         qual_start: qual_start as u32,
-        qual_end: qual_end as u32,
+        seq_len: seq_len as u32,
     };
     Ok(Some((span, next_pos)))
 }
@@ -492,6 +490,6 @@ mod tests {
         assert!(consumed <= u32::MAX as usize);
         assert!(consumed < buf.len());
         let last = spans.last().unwrap();
-        assert_eq!(last.qual_end as usize + 1, consumed);
+        assert_eq!(last.qual_end() + 1, consumed);
     }
 }

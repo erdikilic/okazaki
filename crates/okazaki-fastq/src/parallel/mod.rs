@@ -22,10 +22,12 @@ use crate::record::{FastqSpan, RecordRef};
 
 mod dispatch;
 mod gzip;
+mod plain;
 mod pool;
 mod spec;
 mod transform;
 
+pub(crate) use dispatch::Splitter;
 pub(crate) use pool::{CallbackPanic, default_pool, recv_while_helping};
 
 /// Size of the slabs plain, gzip and Zstandard input is read into.
@@ -45,7 +47,44 @@ fn default_parallel_gz_config() -> ParallelGzConfig {
     ParallelGzConfig::default().set_min_parallel_bytes(PARALLEL_GZ_MIN_BYTES)
 }
 
-enum BatchBacking {
+/// Non-owning read-only slice backing for a stack-scoped [`ZeroCopyBatch`].
+///
+/// Constructed only inside a synchronous callback scope and dropped before the borrowed slice
+/// expires.
+pub(super) struct BorrowedSlice {
+    ptr: *const u8,
+    len: usize,
+}
+
+impl BorrowedSlice {
+    /// Creates a backing referencing `slice`.
+    ///
+    /// # Safety
+    ///
+    /// `slice` must remain valid and immutable for the entire lifetime of the returned
+    /// `BorrowedSlice` (and any [`ZeroCopyBatch`] holding it).
+    #[inline]
+    pub(super) unsafe fn from_slice(slice: &[u8]) -> Self {
+        Self {
+            ptr: slice.as_ptr(),
+            len: slice.len(),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: the constructor invariant guarantees `self.ptr` is valid for `self.len`
+        // immutable bytes for the lifetime of `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+// SAFETY: `BorrowedSlice` grants only immutable `&[u8]` access to bytes that outlive it.
+unsafe impl Send for BorrowedSlice {}
+// SAFETY: `BorrowedSlice` grants only immutable `&[u8]` access to bytes that outlive it.
+unsafe impl Sync for BorrowedSlice {}
+
+pub(crate) enum BatchBacking {
     /// An inflated BGZF batch and the records of its scan marks delivered with it, as a range for
     /// [`spec::chain_records`].
     Bgzf {
@@ -57,6 +96,8 @@ enum BatchBacking {
         len: usize,
         recycle_tx: Sender<Vec<u8>>,
     },
+    BorrowedSlice(BorrowedSlice),
+    #[cfg(test)]
     BorrowedCopy(Vec<u8>),
 }
 
@@ -66,6 +107,8 @@ impl BatchBacking {
         match self {
             BatchBacking::Bgzf { batch, .. } => batch.data(),
             BatchBacking::Slab { buf, len, .. } => &buf[..*len],
+            BatchBacking::BorrowedSlice(slice) => slice.as_slice(),
+            #[cfg(test)]
             BatchBacking::BorrowedCopy(buf) => buf.as_slice(),
         }
     }
@@ -140,23 +183,97 @@ impl ZeroCopyBatch {
         self.len() == 0
     }
 
+    /// Approximate byte length of the FASTQ text backing the records in this batch.
+    #[inline]
+    pub(super) fn byte_len(&self) -> usize {
+        let seam = if self.seam_spans.is_empty() {
+            0
+        } else {
+            self.seam_data.len()
+        };
+        let has_backing = !self.backing_spans.is_empty()
+            || self.backing.as_ref().is_some_and(|b| b.chain_len() > 0);
+        let back = if has_backing {
+            self.backing.as_ref().map_or(0, |b| b.as_slice().len())
+        } else {
+            0
+        };
+        seam + back
+    }
+
     /// Iterates over the records of the batch in input order.
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = RecordRef<'_>> {
-        let seam_data = &self.seam_data;
-        let seam_iter = self.seam_spans.iter().map(move |s| s.slice(seam_data));
-        let back_slice: &[u8] = self.backing.as_ref().map_or(&[], BatchBacking::as_slice);
-        let back_iter = self.backing_spans.iter().map(move |s| s.slice(back_slice));
-        let chain_spans = self
+        self.iter_range(0..self.len())
+    }
+
+    /// Iterates over the subslice `range` of records in this batch in input order.
+    #[inline]
+    pub(crate) fn iter_range(&self, range: Range<usize>) -> ZeroCopyRangeIter<'_> {
+        let seam_len = self.seam_spans.len();
+        let back_len = self.backing_spans.len();
+        let chain_all = self
             .backing
             .as_ref()
             .map_or(&[][..], BatchBacking::chain_spans);
-        let chain_iter = chain_spans
-            .iter()
-            .map(move |w| spec::span_at(w).slice(back_slice));
-        seam_iter.chain(back_iter).chain(chain_iter)
+
+        let seam_start = range.start.min(seam_len);
+        let seam_end = range.end.min(seam_len);
+
+        let back_start = range.start.saturating_sub(seam_len).min(back_len);
+        let back_end = range.end.saturating_sub(seam_len).min(back_len);
+
+        let chain_offset = seam_len + back_len;
+        let chain_start = range
+            .start
+            .saturating_sub(chain_offset)
+            .min(chain_all.len());
+        let chain_end = range.end.saturating_sub(chain_offset).min(chain_all.len());
+
+        let back_slice: &[u8] = self.backing.as_ref().map_or(&[], BatchBacking::as_slice);
+        ZeroCopyRangeIter {
+            seam_data: &self.seam_data,
+            seam_spans: self.seam_spans[seam_start..seam_end].iter(),
+            back_data: back_slice,
+            back_spans: self.backing_spans[back_start..back_end].iter(),
+            chain_spans: chain_all[chain_start..chain_end].iter(),
+        }
     }
 }
+
+/// Iterator over a subrange of records in a [`ZeroCopyBatch`].
+pub(crate) struct ZeroCopyRangeIter<'a> {
+    seam_data: &'a [u8],
+    seam_spans: std::slice::Iter<'a, FastqSpan>,
+    back_data: &'a [u8],
+    back_spans: std::slice::Iter<'a, FastqSpan>,
+    chain_spans: std::slice::Iter<'a, [u32; spec::SPAN_WORDS]>,
+}
+
+impl<'a> Iterator for ZeroCopyRangeIter<'a> {
+    type Item = RecordRef<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(s) = self.seam_spans.next() {
+            return Some(s.slice(self.seam_data));
+        }
+        if let Some(s) = self.back_spans.next() {
+            return Some(s.slice(self.back_data));
+        }
+        self.chain_spans
+            .next()
+            .map(|w| spec::span_at(w).slice(self.back_data))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.seam_spans.len() + self.back_spans.len() + self.chain_spans.len();
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for ZeroCopyRangeIter<'_> {}
 
 /// FASTQ reader with plain / BGZF / gzip / Zstandard detection and parallel batch processing
 /// on a [`rayon::ThreadPool`].
@@ -247,13 +364,17 @@ impl ParallelReader {
     /// Sets the tuning of the parallel plain-gzip decoder. The default is
     /// [`ParallelGzConfig::default`] with a [`min_parallel_bytes`] of 64 MiB.
     ///
-    /// The default [`DeliveryMode::Resolve`] decodes each chunk once and suits most input.
-    /// [`DeliveryMode::Redecode`] (opt-in, set with [`ParallelGzConfig::set_delivery_mode`])
-    /// decodes each chunk twice but lowers memory traffic, which helps on highly compressed FASTQ
-    /// (such as long reads with binned qualities) read on many threads; see [`DeliveryMode`].
+    /// The default [`DeliveryMode::Auto`] picks, once per file, between
+    /// [`DeliveryMode::Resolve`], which decodes each chunk once and suits most input, and
+    /// [`DeliveryMode::Redecode`], which decodes each chunk twice but lowers memory traffic and
+    /// helps on highly compressed FASTQ (such as long reads with binned qualities) read on many
+    /// threads. It decides from the compression ratio of the first 64 KiB of compressed data and
+    /// the thread count. Set a fixed mode with [`ParallelGzConfig::set_delivery_mode`]; see
+    /// [`DeliveryMode`].
     ///
     /// [`min_parallel_bytes`]: ParallelGzConfig::min_parallel_bytes
     /// [`DeliveryMode`]: okazaki_bgzf::parallel_gz::DeliveryMode
+    /// [`DeliveryMode::Auto`]: okazaki_bgzf::parallel_gz::DeliveryMode::Auto
     /// [`DeliveryMode::Resolve`]: okazaki_bgzf::parallel_gz::DeliveryMode::Resolve
     /// [`DeliveryMode::Redecode`]: okazaki_bgzf::parallel_gz::DeliveryMode::Redecode
     #[must_use]
@@ -337,8 +458,9 @@ impl ParallelReader {
     /// - BGZF: a [`okazaki_bgzf::BatchReader`] inflates blocks on `pool` into [`OwnedBatch`]
     ///   buffers, and records are parsed in place. Regular files are read by the inflate tasks with
     ///   positioned reads; non-seekable input is read on a dedicated I/O thread.
-    /// - Plain: a dedicated I/O thread reads recycled 1 MiB slabs, and records are parsed on
-    ///   `pool`.
+    /// - Plain: regular files of at least 4 MiB on pools of two or more threads are read directly
+    ///   by workers with positioned reads (~2 MiB ranges) and parsed in place; smaller files and
+    ///   non-seekable streams are read on a dedicated I/O thread into recycled 1 MiB slabs.
     /// - Gzip (regular files): speculative parallel inflate on `pool`
     ///   ([`okazaki_bgzf::parallel_gz`]), single- and multi-member. Pools of fewer than three
     ///   threads, files below 64 MiB, files without a split point near the start, and non-seekable
@@ -401,9 +523,10 @@ impl ParallelReader {
             Compression::Gzip if !ordered => self.par_for_each_gzip(pool, |b| f(0, b)),
             Compression::Gzip => {
                 let parallel = pool.current_num_threads() >= PARALLEL_GZ_MIN_THREADS;
-                let stream = self.decoded_stream(pool, parallel)?;
+                let stream = self.decoded_stream(pool, parallel, 1)?;
                 self.par_for_each_slab_reader(stream, pool, f, admit)
             },
+            Compression::Plain if !ordered => self.par_for_each_plain(pool, |b| f(0, b)),
             Compression::Plain => self.par_for_each_slab_reader(self.raw_stream()?, pool, f, admit),
             Compression::Zstd => {
                 let stream = zstd_decoder(self.raw_stream()?)?;
@@ -418,20 +541,30 @@ impl ParallelReader {
     /// [`okazaki_bgzf::parallel_gz::Reader`], which inflates on `pool` when the parallel decoder
     /// accepts the file; otherwise the input is decompressed sequentially by the reader of the
     /// stream, as in [`sequential_reader`](Self::sequential_reader).
+    ///
+    /// `streams` is the number of inputs decoded on `pool` at the same time (the mates of a
+    /// paired or multi-file read). Each gets that share of the configured symbol memory, so
+    /// reading several files together stays within one file's memory budget.
     pub(crate) fn decoded_stream(
         &self,
         pool: &Arc<rayon::ThreadPool>,
         parallel: bool,
+        streams: usize,
     ) -> io::Result<Box<dyn Read + Send>> {
         if let (true, true, Compression::Gzip, Some(path)) =
             (parallel, self.regular, self.compression, &self.path)
         {
+            let streams = streams.max(1);
+            let config = if streams > 1 {
+                let share = self.parallel_gz_config.symbol_memory_bytes() / streams;
+                self.parallel_gz_config
+                    .clone()
+                    .set_symbol_memory_bytes(share)
+            } else {
+                self.parallel_gz_config.clone()
+            };
             return Ok(Box::new(
-                okazaki_bgzf::parallel_gz::Reader::from_path_with_config(
-                    path,
-                    pool,
-                    &self.parallel_gz_config,
-                )?,
+                okazaki_bgzf::parallel_gz::Reader::from_path_with_config(path, pool, &config)?,
             ));
         }
         decoder(
@@ -440,6 +573,27 @@ impl ParallelReader {
             None,
             self.require_eof_block,
         )
+    }
+
+    /// Opens a BGZF batch reader inflating and speculatively scanning records on `pool`.
+    pub(crate) fn bgzf_batch_reader_on_pool(
+        &self,
+        pool: &Arc<rayon::ThreadPool>,
+    ) -> io::Result<BgzfBatchReader> {
+        let mut builder = okazaki_bgzf::ReaderBuilder::new()
+            .set_rayon_pool(Arc::clone(pool))
+            .set_batch_scanner(Arc::new(spec::scan_batch))
+            .set_require_eof_block(self.require_eof_block);
+        if let Some(blocks) = self.bgzf_blocks_per_batch {
+            builder = builder.set_blocks_per_batch(blocks);
+        }
+        if let (true, Some(path)) = (self.regular, &self.path) {
+            let file = File::open(path)?;
+            return Ok(BgzfBatchReader::File(builder.build_batch_reader(file)));
+        }
+        Ok(BgzfBatchReader::Stream(
+            builder.build_batch_reader(self.raw_stream()?),
+        ))
     }
 
     /// Returns a [`Reader`] that decompresses and parses the input on the calling thread.
@@ -462,5 +616,20 @@ impl ParallelReader {
             self.require_eof_block,
         )?;
         Ok(Reader::new(stream).with_detected(self.compression))
+    }
+}
+
+/// Type-erased [`okazaki_bgzf::BatchReader`] preserving the `File` positioned-read fast path.
+pub(crate) enum BgzfBatchReader {
+    File(okazaki_bgzf::BatchReader<File>),
+    Stream(okazaki_bgzf::BatchReader<Box<dyn Read + Send>>),
+}
+
+impl BgzfBatchReader {
+    pub(crate) fn next_owned_batch(&mut self) -> io::Result<Option<OwnedBatch>> {
+        match self {
+            Self::File(r) => r.next_owned_batch(),
+            Self::Stream(r) => r.next_owned_batch(),
+        }
     }
 }

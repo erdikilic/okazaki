@@ -356,3 +356,116 @@ fn read_batch_fills_from_short_reads_like_the_sync_reader() {
     assert_eq!(n_sync, 200);
     assert_eq!(n_async, n_sync);
 }
+
+/// Line-wrapped FASTQ with CRLF lines, empty sequences and quality lines starting with `@` or
+/// `+`, then `tail`.
+fn multiline_fastq(tail: &[u8]) -> Vec<u8> {
+    let mut text = Vec::new();
+    for i in 0..300 {
+        match i % 4 {
+            0 => writeln!(text, "@w{i} d\nACGT\nTGCA\nGG\n+\nIIII\n@III\n+!").unwrap(),
+            1 => write!(text, "@c{i}\r\nAA\r\nCC\r\n+\r\n@#\r\nII\r\n").unwrap(),
+            2 => writeln!(text, "@e{i}\n+\n").unwrap(),
+            _ => writeln!(text, "@s{i}\nACGTACGT\n+\nIIIIIIII").unwrap(),
+        }
+    }
+    text.extend_from_slice(tail);
+    text
+}
+
+fn read_sync_multiline(text: &[u8]) -> (Vec<Rec>, Option<String>) {
+    let mut reader = Reader::new(Cursor::new(text));
+    reader.set_multiline(true);
+    let mut rec = Record::default();
+    let mut out = Vec::new();
+    loop {
+        match reader.read_record(&mut rec) {
+            Ok(true) => out.push((
+                rec.head.clone(),
+                rec.sequence.clone(),
+                rec.quality_scores.clone(),
+            )),
+            Ok(false) => return (out, None),
+            Err(e) => return (out, Some(e.to_string())),
+        }
+    }
+}
+
+#[test]
+fn multiline_matches_the_sync_reader_on_short_reads() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for tail in [&b""[..], b"@bad\nAC\n+\nI\n@x\n", b"@cut\nACGT\n+\nII"] {
+        let text = multiline_fastq(tail);
+        let (expected, expected_err) = read_sync_multiline(&text);
+        assert!(expected.len() >= 300);
+
+        let (got, err) = rt.block_on(async {
+            let mut reader = AsyncReader::new(Trickle {
+                data: text.clone(),
+                pos: 0,
+            });
+            reader.set_multiline(true);
+            assert!(reader.multiline());
+            let mut rec = Record::default();
+            let mut out = Vec::new();
+            loop {
+                match reader.read_record(&mut rec).await {
+                    Ok(true) => out.push((
+                        rec.head.clone(),
+                        rec.sequence.clone(),
+                        rec.quality_scores.clone(),
+                    )),
+                    Ok(false) => return (out, None),
+                    Err(e) => return (out, Some(e.to_string())),
+                }
+            }
+        });
+        assert_eq!(got, expected);
+        assert_eq!(err, expected_err);
+
+        let (batched, batch_err) = rt.block_on(async {
+            let mut reader = AsyncReader::new(Trickle {
+                data: text.clone(),
+                pos: 0,
+            });
+            reader.set_multiline(true);
+            let mut batch = RecordBatch::default();
+            let mut out = Vec::new();
+            loop {
+                match reader.read_batch(&mut batch).await {
+                    Ok(0) => return (out, None),
+                    Ok(_) => out.extend(batch.iter().map(|r| {
+                        (
+                            r.head().to_vec(),
+                            r.sequence().to_vec(),
+                            r.quality_scores().to_vec(),
+                        )
+                    })),
+                    Err(e) => return (out, Some(e.to_string())),
+                }
+            }
+        });
+        assert_eq!(batched, expected);
+        assert_eq!(batch_err, expected_err);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn set_multiline_mid_stream_continues_after_buffered_records() {
+    let text = b"@r1\nACGT\n+\nIIII\n@r2\nAC\nGT\n+\nIIII\n@r3\nA\n+\n@\n";
+    let mut reader = AsyncReader::new(&text[..]);
+    let mut rec = Record::default();
+    assert!(reader.read_record(&mut rec).await.unwrap());
+    assert_eq!(rec.as_ref().id(), b"r1");
+    reader.set_multiline(true);
+    assert!(reader.read_record(&mut rec).await.unwrap());
+    assert_eq!(
+        (rec.as_ref().sequence(), rec.as_ref().quality_scores()),
+        (&b"ACGT"[..], &b"IIII"[..])
+    );
+    assert!(reader.read_record(&mut rec).await.unwrap());
+    assert_eq!(rec.as_ref().quality_scores(), b"@");
+    assert!(!reader.read_record(&mut rec).await.unwrap());
+}

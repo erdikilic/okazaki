@@ -323,3 +323,46 @@ fn r1_error_returns_promptly_without_consuming_r2() {
         .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
 }
+
+#[test]
+fn pairs_match_for_bgzf_across_small_and_large_pools() {
+    fn bgzf(data: &[u8]) -> Vec<u8> {
+        let mut w =
+            okazaki_bgzf::Writer::with_level(Vec::new(), okazaki_bgzf::CompressionLevel::FAST);
+        w.write_all(data).unwrap();
+        w.finish().unwrap()
+    }
+
+    let (t1, t2) = pair_texts(20_000, true);
+    let expected: Vec<_> = ids(&t1).into_iter().zip(ids(&t2)).collect();
+    let (a, b) = (
+        tmp("bgz1.fq.bgz", &bgzf(&t1)),
+        tmp("bgz2.fq.bgz", &bgzf(&t2)),
+    );
+
+    // Exercises both streaming BGZF (< 4 threads) and parallel pool BGZF (>= 4 threads).
+    for threads in [1, 2, 4, 8] {
+        assert_eq!(
+            collect(&a, &b, threads).unwrap(),
+            expected,
+            "bgzf {threads} threads"
+        );
+    }
+
+    // Nested call from inside the pool on parallel BGZF (>= 4 threads) must not deadlock.
+    let p = pool(4);
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    p.install(|| {
+        PairedReader::from_paths(&a, &b)
+            .unwrap()
+            .par_for_each_batch_on_pool(&p, |batch| {
+                count.fetch_add(batch.len(), std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            })
+    })
+    .unwrap();
+    assert_eq!(count.into_inner(), 20_000);
+
+    let _ = std::fs::remove_file(a);
+    let _ = std::fs::remove_file(b);
+}

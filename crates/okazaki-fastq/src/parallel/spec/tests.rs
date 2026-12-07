@@ -15,11 +15,8 @@ fn cold(data: &[u8], start: usize) -> Walk {
     let off = start as u32;
     for s in &mut spans {
         s.head_start += off;
-        s.head_end += off;
         s.seq_start += off;
-        s.seq_end += off;
         s.qual_start += off;
-        s.qual_end += off;
     }
     Ok((spans, start + consumed))
 }
@@ -144,10 +141,7 @@ fn quality_lines_starting_with_at_or_plus_never_change_results() {
     let data = b"@II\n@ab\n+CG\n+xy\n";
     let mut marks = Vec::new();
     scan_batch(data, &mut marks);
-    assert_eq!(
-        chain(&marks),
-        (&[[1, 3, 4, 7, 12, 15]][..], Some(data.len()))
-    );
+    assert_eq!(chain(&marks), (&[[1, 4, 12, 3]][..], Some(data.len())));
     assert_eq!(check(data, &marks, 4), 0);
     let mut data = data.to_vec();
     data.extend_from_slice(b"III\n@c\nA\n+\nI\n");
@@ -240,7 +234,7 @@ fn locate_without_a_meeting_walks_everything() {
     // A chain over offsets the true walk never visits.
     let mut marks = vec![TAIL, data.len() as u32 - 1];
     for s in [1u32, 3, 7] {
-        marks.extend_from_slice(&[s + 1, s + 2, s + 2, s + 2, s + 2, s + 2]);
+        marks.extend_from_slice(&[s + 1, s + 2, s + 2, 0]);
     }
     assert_eq!(check(&data, &marks, 0), starts.len());
     assert_eq!(check(&data, &[NO_START], 0), starts.len());

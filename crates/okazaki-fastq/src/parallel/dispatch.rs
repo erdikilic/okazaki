@@ -215,11 +215,10 @@ fn record_err(aborted: &AtomicBool, first_err: &Mutex<Option<io::Error>>, e: io:
     }
 }
 
-/// Completes the partial FASTQ record in `carry` with the lines it lacks from the start of `data`
-/// and returns the number of bytes of `data` taken (0 if `carry` already holds four lines), or
-/// `None`, leaving `carry` unchanged, if `data` does not contain enough newlines.
-pub(super) fn complete_seam_record(carry: &mut Vec<u8>, data: &[u8]) -> Option<usize> {
-    // Count how many '\n' are already in `carry` (a complete FASTQ record has 4 lines = 4 '\n').
+/// Returns the number of bytes from the start of `data` needed to complete the 4-line FASTQ
+/// record already begun in `carry` (0 if `carry` already holds four lines), or `None` if `data`
+/// does not contain enough newlines.
+fn seam_record_take_len(carry: &[u8], data: &[u8]) -> Option<usize> {
     let mut existing_nls = 0usize;
     let mut p = 0;
     while let Some(rel) = memchr::memchr(b'\n', &carry[p..]) {
@@ -235,6 +234,14 @@ pub(super) fn complete_seam_record(carry: &mut Vec<u8>, data: &[u8]) -> Option<u
         let rel = memchr::memchr(b'\n', &data[dpos..])?;
         dpos += rel + 1;
     }
+    Some(dpos)
+}
+
+/// Completes the partial FASTQ record in `carry` with the lines it lacks from the start of `data`
+/// and returns the number of bytes of `data` taken (0 if `carry` already holds four lines), or
+/// `None`, leaving `carry` unchanged, if `data` does not contain enough newlines.
+pub(super) fn complete_seam_record(carry: &mut Vec<u8>, data: &[u8]) -> Option<usize> {
+    let dpos = seam_record_take_len(carry, data)?;
     carry.extend_from_slice(&data[..dpos]);
     Some(dpos)
 }
@@ -244,7 +251,7 @@ pub(super) fn complete_seam_record(carry: &mut Vec<u8>, data: &[u8]) -> Option<u
 /// A record that straddles two buffers is completed in the seam buffer; the records after it are
 /// located in place with [`locate`], from the marks of [`scan_batch`] on BGZF batches when
 /// `use_marks` is set.
-pub(super) struct Splitter {
+pub(crate) struct Splitter {
     /// Bytes of the record, or the blank lines, that straddle into the next buffer.
     carry: Vec<u8>,
     /// Maximum byte length of a single carried record (default `u32::MAX`).
@@ -261,7 +268,7 @@ impl Splitter {
     /// Creates a splitter at the start of the input. `use_marks` must only be set if the marks
     /// of every BGZF batch passed to [`split`](Self::split) are empty or written by
     /// [`scan_batch`] for the batch.
-    pub(super) fn new(use_marks: bool) -> Self {
+    pub(crate) fn new(use_marks: bool) -> Self {
         Self::with_max_record_bytes(use_marks, u32::MAX as usize)
     }
 
@@ -292,7 +299,7 @@ impl Splitter {
     ///
     /// Returns the [`ParseError`] of the first invalid record; no records of `backing` are
     /// returned then.
-    pub(super) fn split(&mut self, mut backing: BatchBacking) -> io::Result<Option<ZeroCopyBatch>> {
+    pub(crate) fn split(&mut self, mut backing: BatchBacking) -> io::Result<Option<ZeroCopyBatch>> {
         let data = backing.as_slice();
         let mut start_in_backing = 0usize;
         let mut seam_data = Vec::new();
@@ -314,7 +321,7 @@ impl Splitter {
         }
 
         if !self.carry.is_empty() {
-            let Some(used) = complete_seam_record(&mut self.carry, data) else {
+            let Some(used) = seam_record_take_len(&self.carry, data) else {
                 // A single record spans the entire buffer; accumulate it and continue.
                 if self.carry.len().saturating_add(data.len()) > self.max_record_bytes {
                     return Err(self.record_too_large().into());
@@ -323,9 +330,21 @@ impl Splitter {
                 return Ok(None);
             };
             start_in_backing = used;
-            seam_data = std::mem::take(&mut self.carry);
-            if seam_data.len() > self.max_record_bytes {
+            let total = self.carry.len().saturating_add(used);
+            if total > self.max_record_bytes {
                 return Err(self.record_too_large().into());
+            }
+            if self.carry.len() > 64 * 1024 {
+                // Move unusually large carried records without cloning them.
+                self.carry.extend_from_slice(&data[..used]);
+                seam_data = std::mem::take(&mut self.carry);
+            } else {
+                // Copy compact seam records into an exact-sized buffer so `self.carry` keeps its
+                // capacity across batches.
+                seam_data = Vec::with_capacity(total);
+                seam_data.extend_from_slice(&self.carry);
+                seam_data.extend_from_slice(&data[..used]);
+                self.carry.clear();
             }
             let consumed = scan_fastq_chunk(&seam_data, &mut seam_spans, false)
                 .map_err(|e| e.at(Some(self.records)))?;
@@ -341,14 +360,21 @@ impl Splitter {
             BatchBacking::Bgzf { batch, .. } if self.use_marks => batch.scan_marks(),
             _ => &[],
         };
-        let mut backing_spans = Vec::with_capacity(self.spans_capacity);
+        let has_marks = self.use_marks && !marks.is_empty();
+        let mut backing_spans = if has_marks {
+            Vec::new()
+        } else {
+            Vec::with_capacity(self.spans_capacity)
+        };
         let located = locate(data, marks, start_in_backing, &mut backing_spans)
             .map_err(|e| e.at(Some(self.records)))?;
         let records = backing_spans.len() + located.chain.len();
         self.records += records as u64;
-        // Consecutive buffers hold similar numbers of records; sizing the next span table from
-        // this one avoids regrowing it record by record.
-        self.spans_capacity = backing_spans.len() + backing_spans.len() / 4 + 16;
+        // Consecutive unmarked buffers hold similar numbers of records; sizing the next span table
+        // from this one avoids regrowing it record by record.
+        if !has_marks {
+            self.spans_capacity = backing_spans.len() + backing_spans.len() / 4 + 16;
+        }
 
         if located.tail < data.len() {
             let tail = &data[located.tail..];
@@ -378,7 +404,7 @@ impl Splitter {
     /// # Errors
     ///
     /// Returns the [`ParseError`] of an incomplete or invalid final record.
-    pub(super) fn finish(&mut self) -> io::Result<Option<ZeroCopyBatch>> {
+    pub(crate) fn finish(&mut self) -> io::Result<Option<ZeroCopyBatch>> {
         if self.carry.is_empty() {
             return Ok(None);
         }

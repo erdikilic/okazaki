@@ -51,7 +51,9 @@ use async_compression::tokio::bufread::GzipDecoder;
 use okazaki_bgzf::r#async::Reader as BgzfReader;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::reader::{Compression, MAGIC_LEN, RecordBatch, ScanState, detect_compression};
+use crate::reader::{
+    Compression, MAGIC_LEN, Multiline, RecordBatch, ScanState, detect_compression,
+};
 use crate::record::{Record, RecordRef};
 use crate::writer::{append_fastq_ascii, append_fastq_phred};
 
@@ -65,11 +67,14 @@ type Decoder = Pin<Box<dyn AsyncRead + Send>>;
 ///
 /// Accepts the same input as [`Reader`](crate::Reader): `\n` and `\r\n` line
 /// endings, an optional header after `+`, a final record without a trailing newline, and blank
-/// lines at the end of the input. On malformed input, every record preceding the defect is
-/// returned first; the error is reported after them and repeated by all later calls.
+/// lines at the end of the input, and with [`set_multiline`](Self::set_multiline) line-wrapped
+/// records. On malformed input, every record preceding the defect is returned first; the error is
+/// reported after them and repeated by all later calls.
 pub struct Reader<R> {
     inner: R,
     state: ScanState,
+    /// Multi-line parser, used when multi-line mode is enabled.
+    ml: Multiline,
 }
 
 impl<R> fmt::Debug for Reader<R> {
@@ -92,7 +97,26 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         Self {
             inner,
             state: ScanState::with_capacity(cap),
+            ml: Multiline::new(),
         }
+    }
+
+    /// Enables or disables multi-line FASTQ parsing (default `false`), as
+    /// [`Reader::set_multiline`](crate::Reader::set_multiline) does for the blocking reader.
+    ///
+    /// When `true`, [`read_record`](Self::read_record) and [`read_batch`](Self::read_batch)
+    /// concatenate line-wrapped sequences up to the `+` separator line and line-wrapped qualities
+    /// until their length matches the sequence length. Multi-line mode can be enabled after
+    /// records have been read; a record that the 4-line parser has already rejected is then
+    /// parsed again in multi-line mode.
+    pub fn set_multiline(&mut self, enabled: bool) {
+        self.ml.set_enabled(&mut self.state, enabled);
+    }
+
+    /// Returns whether multi-line FASTQ parsing is enabled.
+    #[inline]
+    pub fn multiline(&self) -> bool {
+        self.ml.enabled()
     }
 
     /// Returns the inner reader. Data already read into the internal buffer is discarded.
@@ -135,6 +159,13 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     /// Returns the errors listed for
     /// [`Reader::read_record`](crate::Reader::read_record).
     pub async fn read_record(&mut self, dst: &mut Record) -> io::Result<bool> {
+        if let Some(pending) = self.ml.take_pending() {
+            *dst = pending;
+            return Ok(true);
+        }
+        if self.ml.enabled() {
+            return self.read_record_multiline(dst).await;
+        }
         if !self.state.has_pending() && !self.refill_and_scan(false).await? {
             return Ok(false);
         }
@@ -150,15 +181,62 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     /// stalls, records already received wait for more input; [`read_record`](Self::read_record)
     /// returns each record as soon as it is complete.
     ///
+    /// In multi-line mode, records are parsed one at a time and normalized into 4-line records
+    /// in `batch`, as by the blocking [`Reader::read_batch`](crate::Reader::read_batch). If the
+    /// returned future is dropped before it completes, the records already moved into `batch`
+    /// are not returned again.
+    ///
     /// # Errors
     ///
     /// Same as [`read_record`](Self::read_record).
     pub async fn read_batch(&mut self, batch: &mut RecordBatch) -> io::Result<usize> {
         batch.clear();
+        if self.ml.reads_batches() {
+            return self.read_batch_multiline(batch).await;
+        }
         if !self.state.has_pending() && !self.refill_and_scan(true).await? {
             return Ok(0);
         }
         Ok(self.state.take_batch(batch))
+    }
+
+    async fn read_record_multiline(&mut self, dst: &mut Record) -> io::Result<bool> {
+        loop {
+            if let Some(found) = self.ml.read_record(&mut self.state, dst)? {
+                return Ok(found);
+            }
+            loop {
+                match self.inner.read(self.state.spare()).await {
+                    Ok(n) => {
+                        self.state.advance(n);
+                        break;
+                    },
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {},
+                    Err(e) => return Err(self.ml.fail_io(&mut self.state, e)),
+                }
+            }
+        }
+    }
+
+    async fn read_batch_multiline(&mut self, batch: &mut RecordBatch) -> io::Result<usize> {
+        let mut rec = Record::default();
+        loop {
+            let got = match self.ml.take_pending() {
+                Some(pending) => {
+                    rec = pending;
+                    true
+                },
+                None => match self.read_record_multiline(&mut rec).await {
+                    Ok(got) => got,
+                    Err(_) if !batch.is_empty() => break,
+                    Err(e) => return Err(e),
+                },
+            };
+            if !got || !self.ml.push_to_batch(&mut self.state, batch, &mut rec)? {
+                break;
+            }
+        }
+        Ok(batch.len())
     }
 }
 
