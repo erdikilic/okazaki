@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2 - 2026-12-07
+
+### Fixed
+
+  * Reading a BCF record with an empty `GT` vector under a VCF 4.4 header no longer panics.
+
 ## 0.1.1 - 2026-12-07
 
 ### Added

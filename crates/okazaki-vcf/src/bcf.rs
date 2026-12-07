@@ -288,7 +288,7 @@ fn push_genotype(out: &mut String, ty: u8, count: usize, raw: &[u8], explicit_ph
         Element::Int(v) => Some(v),
         Element::Missing | Element::Float(_) => Some(0),
     };
-    if explicit_phase && let Some(first) = code(0) {
+    if explicit_phase && let Some(first) = (count > 0).then(|| code(0)).flatten() {
         let mut ploidy = 1;
         let mut rest_phased = true;
         while let Some(v) = (ploidy < count).then(|| code(ploidy)).flatten() {
@@ -793,6 +793,12 @@ mod tests {
         let mut out = String::new();
         push_genotype(&mut out, TYPE_INT8, codes.len(), codes, explicit_phase);
         out
+    }
+
+    #[test]
+    fn empty_genotype_vectors_print_nothing() {
+        assert_eq!(text(&[], true), "");
+        assert_eq!(text(&[], false), "");
     }
 
     #[test]
