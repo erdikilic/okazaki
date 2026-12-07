@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 - 2026-12-07
+
+### Changed
+
+  * Depends on `okazaki-bgzf` 0.2. No other changes.
+
 ## 0.1.1 - 2026-12-07
 
 ### Fixed
