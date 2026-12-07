@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "okazaki"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "okazaki-bam",
  "okazaki-bgzf",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "okazaki-bam"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossbeam-channel",
  "okazaki-bgzf",
@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "okazaki-bgzf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossbeam-channel",
  "flate2",
@@ -322,11 +322,11 @@ dependencies = [
 
 [[package]]
 name = "okazaki-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "okazaki-cram"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bzip2",
  "flate2",
@@ -340,14 +340,14 @@ dependencies = [
 
 [[package]]
 name = "okazaki-csi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "okazaki-bgzf",
 ]
 
 [[package]]
 name = "okazaki-fasta"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-compression",
  "flate2",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "okazaki-fastq"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-compression",
  "crossbeam-channel",
@@ -373,14 +373,14 @@ dependencies = [
 
 [[package]]
 name = "okazaki-sam"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "memchr",
 ]
 
 [[package]]
 name = "okazaki-vcf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-compression",
  "flate2",
@@ -393,9 +393,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"

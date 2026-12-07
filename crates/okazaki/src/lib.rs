@@ -172,10 +172,9 @@
 //! - `libdeflate` (default): the libdeflate DEFLATE codec (C) for BGZF in `okazaki-bgzf`,
 //!   `okazaki-fastq` and `okazaki-fasta`. It takes precedence over `zlib-rs` when both are enabled.
 //! - `zlib-rs`: the pure-Rust `zlib-rs` DEFLATE codec, used for BGZF when `libdeflate` is disabled.
-//!   Without `libdeflate`, the `bgzf` and `fasta` features need `zlib-rs` (`fastq` and
-//!   `parallel-gz` bring it in themselves); `--no-default-features --features fastq,fasta,zlib-rs`
-//!   builds without C code. The `bam`, `csi`, `vcf` and `cram` crates use libdeflate in every
-//!   build.
+//!   The `bgzf` feature enables `okazaki-bgzf/zlib-rs` as a pure-Rust fallback so
+//!   `--no-default-features --features bgzf` and `--no-default-features --features fastq,fasta`
+//!   build without C code. The `bam`, `csi`, `vcf` and `cram` crates use libdeflate in every build.
 //! - `zstd`: enables `okazaki-fastq/zstd`, reading and writing Zstandard-compressed FASTQ.
 //! - `async`: enables the asynchronous Tokio readers and writers of the enabled crates
 //!   (`bgzf::r#async`, `bam::r#async`, `fastq::r#async`, `fasta::r#async`, `vcf::r#async`).

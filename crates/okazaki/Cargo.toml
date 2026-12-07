@@ -1,7 +1,7 @@
 [package]
 name = "okazaki"
 description = "Fast, parallel BAM, CRAM, SAM, VCF, FASTQ, FASTA and gzip I/O for bioinformatics"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,7 +14,7 @@ categories = ["science::bioinformatics", "compression", "parser-implementations"
 
 [features]
 default = ["bgzf", "sam", "bam", "fastq", "fasta", "parallel-gz", "libdeflate"]
-bgzf = ["dep:okazaki-bgzf", "okazaki-bgzf/rayon"]
+bgzf = ["dep:okazaki-bgzf", "okazaki-bgzf/rayon", "okazaki-bgzf/zlib-rs"]
 sam = ["dep:okazaki-sam"]
 bam = ["dep:okazaki-bam", "bgzf", "csi", "sam"]
 csi = ["dep:okazaki-csi", "bgzf"]

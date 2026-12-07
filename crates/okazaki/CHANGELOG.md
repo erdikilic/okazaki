@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 - 2026-12-07
+
+### Fixed
+
+  * The `bgzf` feature enables the pure-Rust `zlib-rs` codec, so builds without `libdeflate`
+    compile.
+
 ## 0.1.0 - 2026-12-02
 
 Initial release.
