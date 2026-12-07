@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0 - 2026-12-07
+
+### Added
+
+  * `seq` module: `reverse_complement` (and `_into`, `_in_place`; IUPAC, case kept),
+    `count_bases`/`BaseCounts`, `encode_2bit_into`, `decode_2bit_into`, `encode_2bit_kmer`.
+    SIMD on x86 and AArch64.
+
+### Changed
+
+  * `Region::parse_with` reports `Ambiguous` whenever both readings are reference names, and
+    commas in positions are skipped anywhere, as htslib does.
+
 ## 0.1.1 - 2026-12-07
 
 ### Changed

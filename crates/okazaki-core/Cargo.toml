@@ -1,6 +1,6 @@
 [package]
 name = "okazaki-core"
-description = "Genomic regions shared by the okazaki sequencing-data crates"
+description = "Genomic regions and SIMD DNA sequence utilities shared by the okazaki crates"
 version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true

@@ -6,9 +6,9 @@
 //! - `name:start` or `name:start-`: from `start` to the end of the sequence;
 //! - `name:start-end`: bases `start` to `end`, both included.
 //!
-//! Positions are 1-based and may contain thousands separators (`chr1:1,000-2,000`). A name that
-//! itself contains `:` (as in `HLA-A*01:01`) is written in braces (`{HLA-A*01:01}:1-100`), or
-//! resolved against the known reference names with [`Region::parse_with`].
+//! Positions are 1-based; commas in them are skipped, as in htslib (`chr1:1,000-2,000`). A name
+//! that itself contains `:` (as in `HLA-A*01:01`) is written in braces (`{HLA-A*01:01}:1-100`),
+//! or resolved against the known reference names with [`Region::parse_with`].
 
 use std::ops::{Bound, RangeBounds};
 use std::str::FromStr;
@@ -43,8 +43,8 @@ pub enum Error {
         /// 1-based end.
         end: u64,
     },
-    /// The string names a reference sequence both as a whole and as a prefix followed by an
-    /// interval (see [`Region::parse_with`]).
+    /// Both the string and the text before its last `:` are reference sequence names (see
+    /// [`Region::parse_with`]).
     Ambiguous(String),
     /// The name is not one of the known reference sequences (see [`Region::parse_with`]).
     UnknownReference(String),
@@ -61,8 +61,8 @@ impl fmt::Display for Error {
             },
             Self::Ambiguous(s) => write!(
                 f,
-                "ambiguous region {s}: it names a reference sequence and a range on another; \
-                 write the name in braces"
+                "ambiguous region {s}: both it and the text before its last `:` are reference \
+                 sequence names; write the name in braces"
             ),
             Self::UnknownReference(s) => write!(f, "unknown reference sequence: {s}"),
         }
@@ -143,17 +143,20 @@ impl Region {
     }
 
     /// Parses a region string, resolving the name against the reference sequences for which
-    /// `is_reference` returns `true`, as htslib does.
+    /// `is_reference` returns `true`, as htslib's `hts_parse_region` does.
     ///
     /// A string that is a whole reference name selects that sequence, so names containing `:`
     /// need no braces. Otherwise the text before the last `:` must be a reference name and the
     /// text after it an interval. Brace-quoted names (`{name}:1-100`) are accepted as well.
     ///
+    /// The interval uses the syntax of [`FromStr`]; htslib's number suffixes and exponents
+    /// (`10k`, `1e3`) and the `name:-end` form are not accepted.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::UnknownReference`] if no reference name matches,
-    /// [`Error::Ambiguous`] if the string is a reference name and also a reference name
-    /// followed by a valid interval, and the errors of [`FromStr`] for a malformed interval.
+    /// [`Error::Ambiguous`] if both the string and the text before its last `:` are reference
+    /// names, whatever follows the `:`, and the errors of [`FromStr`] for a malformed interval.
     ///
     /// # Examples
     ///
@@ -186,15 +189,14 @@ impl Region {
         }
         let split = s
             .rsplit_once(':')
-            .filter(|(name, _)| !name.is_empty() && is_reference(name))
-            .map(|(name, interval)| {
+            .filter(|(name, _)| !name.is_empty() && is_reference(name));
+        match (is_reference(s), split) {
+            (true, Some(_)) => Err(Error::Ambiguous(s.to_owned())),
+            (true, None) => Self::whole(s),
+            (false, Some((name, interval))) => {
                 let (start, end) = parse_interval(interval)?;
                 Self::from_parts(name, start, end)
-            });
-        match (is_reference(s), split) {
-            (true, Some(Ok(_))) => Err(Error::Ambiguous(s.to_owned())),
-            (true, _) => Self::whole(s),
-            (false, Some(region)) => region,
+            },
             (false, None) => Err(Error::UnknownReference(s.to_owned())),
         }
     }
@@ -239,27 +241,20 @@ impl Region {
     }
 }
 
-/// Parses a position with optional comma separators between digits.
+/// Parses a position of decimal digits, skipping commas as htslib's `hts_parse_decimal` does
+/// (`1,000`, `1,`, `1,,000`). At least one digit is required.
 fn parse_position(s: &str) -> Option<u64> {
-    if s.is_empty() || s.starts_with(',') || s.ends_with(',') {
-        return None;
-    }
     let mut n = 0u64;
-    let mut prev_comma = false;
+    let mut digits = false;
     for b in s.bytes() {
-        if b == b',' {
-            if prev_comma {
-                return None;
-            }
-            prev_comma = true;
-        } else if b.is_ascii_digit() {
+        if b.is_ascii_digit() {
             n = n.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-            prev_comma = false;
-        } else {
+            digits = true;
+        } else if b != b',' {
             return None;
         }
     }
-    Some(n)
+    digits.then_some(n)
 }
 
 /// Parses `start`, `start-` or `start-end`; an empty string is the whole sequence.
@@ -376,11 +371,8 @@ mod tests {
             "chr1:-5",
             "chr1:1-2-3",
             "chr1:,",
-            "chr1:,5",
-            "chr1:1,",
-            "chr1:1,,000",
-            "chr1:1-2,",
-            "chr1:1-2,,000",
+            "chr1:,-5",
+            "chr1:1-,",
             "{a:b",
             "{a}x",
             "chr1:+5",
@@ -391,6 +383,29 @@ mod tests {
             );
         }
         assert!("chr1:99999999999999999999".parse::<Region>().is_err());
+    }
+
+    #[test]
+    fn skips_commas_in_positions() {
+        // samtools 1.24 `view` accepts each of these and selects the same records as the
+        // comma-free form.
+        for (s, start, end) in [
+            ("chr1:1,", 1, None),
+            ("chr1:1,,000", 1000, None),
+            ("chr1:,5", 5, None),
+            ("chr1:5,0", 50, None),
+            ("chr1:1-2,", 1, Some(2)),
+            ("chr1:1-2,,", 1, Some(2)),
+            ("chr1:1-,60", 1, Some(60)),
+            ("chr1:1,,0-1,00,", 10, Some(100)),
+        ] {
+            assert_eq!(s.parse(), Ok(region("chr1", start, end)), "{s}");
+            assert_eq!(
+                Region::parse_with(s, |n| n == "chr1"),
+                Ok(region("chr1", start, end)),
+                "{s}"
+            );
+        }
     }
 
     #[test]
@@ -430,15 +445,19 @@ mod tests {
             Err(Error::InvalidInterval(_))
         ));
 
-        let invalid_interval_names = ["chr1", "chr1:0", "chr1:10-5"];
+        // samtools 1.24 with `chr1` and `chr1:0` in the header:
+        // `[E::hts_parse_region] Range is ambiguous. Use {chr1:0} or {chr1}:0 instead`.
+        let invalid_interval_names = ["chr1", "chr1:0", "chr1:10-5", "chr1:x"];
         let known_invalid = |n: &str| invalid_interval_names.contains(&n);
+        for s in ["chr1:0", "chr1:10-5", "chr1:x"] {
+            assert_eq!(
+                Region::parse_with(s, known_invalid),
+                Err(Error::Ambiguous(s.to_owned()))
+            );
+        }
         assert_eq!(
-            Region::parse_with("chr1:0", known_invalid),
+            Region::parse_with("{chr1:0}", known_invalid),
             Ok(region("chr1:0", 1, None))
-        );
-        assert_eq!(
-            Region::parse_with("chr1:10-5", known_invalid),
-            Ok(region("chr1:10-5", 1, None))
         );
         assert_eq!(
             Region::parse_with("chr1:0", |n| n == "chr1"),

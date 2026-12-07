@@ -5,6 +5,8 @@
 //!   region query (`okazaki-bam`, `okazaki-cram`, `okazaki-vcf`, `okazaki-fasta`). It parses the
 //!   `samtools` region syntax (`chr1`, `chr1:1,000`, `chr1:1,000-2,000`, `{HLA-A*01:01}:1-100`) and
 //!   converts to the 0-based half-open interval used by indexes ([`Region::to_zero_based`]).
+//! - [`seq`]: SIMD-accelerated DNA sequence utilities (full IUPAC reverse complement,
+//!   case-insensitive base counting, and 2-bit DNA/k-mer packing).
 //!
 //! [`region::Error`] converts into [`std::io::Error`] (kind
 //! [`NotFound`](std::io::ErrorKind::NotFound) for an unknown reference sequence,
@@ -37,5 +39,6 @@
 //! The crate has no dependencies and no cargo features.
 
 pub mod region;
+pub mod seq;
 
 pub use region::Region;
