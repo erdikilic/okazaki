@@ -4,10 +4,13 @@
 use std::collections::HashMap;
 use std::io;
 
-use super::records::EncodedSlice;
+use okazaki_sam::Header;
+
+use super::records::{EncodedContainer, EncodedSlice, IndexSpan};
 use crate::codecs::{self, Encoder};
 use crate::container::ContentType;
 use crate::num::{write_itf8, write_ltf8};
+use crate::writer::Version;
 
 /// Number of slices after which a learned codec choice is tried again against all candidates.
 const RETRY_INTERVAL: u32 = 32;
@@ -15,47 +18,103 @@ const RETRY_INTERVAL: u32 = 32;
 /// Blocks smaller than this are always compressed with every candidate.
 const ALWAYS_TRY_BELOW: usize = 4096;
 
+/// Specialization hint describing the kind of external block being compressed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BlockHint<'a> {
+    /// Generic external block eligible for general-purpose codecs.
+    Generic,
+    /// Read name (`RN`) block of NUL-terminated names, also eligible for `tok3`.
+    ReadNames,
+    /// Quality score (`QS`) block with per-read byte lengths, also eligible for `fqzcomp`.
+    QualityScores(&'a [usize]),
+}
+
 /// Picks a codec per block content id by trying all candidates and remembering the winner.
-#[derive(Debug)]
-pub(super) struct CodecChooser {
-    pub(super) candidates: Vec<Encoder>,
-    pub(super) learned: HashMap<i32, (Encoder, u32)>,
+#[derive(Debug, Clone)]
+pub(crate) struct CodecChooser {
+    pub(crate) candidates: Vec<Encoder>,
+    pub(crate) learned: HashMap<i32, (Encoder, u32)>,
+}
+
+fn try_compress_block(
+    encoder: Encoder,
+    hint: BlockHint<'_>,
+    data: &[u8],
+) -> io::Result<Option<Vec<u8>>> {
+    match encoder {
+        Encoder::NameTokeniser => {
+            if matches!(hint, BlockHint::ReadNames) {
+                Ok(Some(codecs::compress(encoder, data)?))
+            } else {
+                Ok(None)
+            }
+        },
+        Encoder::Fqzcomp => {
+            if let BlockHint::QualityScores(lengths) = hint
+                && !lengths.is_empty()
+            {
+                Ok(Some(codecs::compress_fqzcomp(data, lengths)?))
+            } else {
+                Ok(None)
+            }
+        },
+        _ => Ok(Some(codecs::compress(encoder, data)?)),
+    }
 }
 
 impl CodecChooser {
-    pub(super) fn compress(
-        &mut self,
-        content_id: i32,
+    pub(crate) fn compress_with_candidates(
+        candidates: &[Encoder],
+        learned: Option<(Encoder, u32)>,
+        hint: BlockHint<'_>,
         data: &[u8],
-    ) -> io::Result<(Encoder, Vec<u8>)> {
+    ) -> io::Result<(Encoder, Vec<u8>, bool)> {
         if data.is_empty() {
-            return Ok((Encoder::Raw, Vec::new()));
+            return Ok((Encoder::Raw, Vec::new(), false));
         }
-        if let Some((encoder, uses)) = self.learned.get_mut(&content_id)
-            && *uses < RETRY_INTERVAL
+        if let Some((encoder, uses)) = learned
+            && uses < RETRY_INTERVAL
             && data.len() >= ALWAYS_TRY_BELOW
+            && let Some(out) = try_compress_block(encoder, hint, data)?
         {
-            *uses += 1;
-            let out = codecs::compress(*encoder, data)?;
             if out.len() < data.len() {
-                return Ok((*encoder, out));
+                return Ok((encoder, out, false));
             }
-            return Ok((Encoder::Raw, data.to_vec()));
+            return Ok((Encoder::Raw, data.to_vec(), false));
         }
         let mut best = (Encoder::Raw, data.to_vec());
-        for &encoder in &self.candidates {
-            let out = codecs::compress(encoder, data)?;
-            if out.len() < best.1.len() {
+        for &encoder in candidates {
+            if let Some(out) = try_compress_block(encoder, hint, data)?
+                && out.len() < best.1.len()
+            {
                 best = (encoder, out);
             }
         }
-        self.learned.insert(content_id, (best.0, 0));
-        Ok(best)
+        Ok((best.0, best.1, true))
+    }
+
+    pub(crate) fn compress(
+        &mut self,
+        content_id: i32,
+        hint: BlockHint<'_>,
+        data: &[u8],
+    ) -> io::Result<(Encoder, Vec<u8>)> {
+        let learned = self.learned.get(&content_id).copied();
+        let (encoder, packed, retried) =
+            Self::compress_with_candidates(&self.candidates, learned, hint, data)?;
+        if !data.is_empty() {
+            if retried {
+                self.learned.insert(content_id, (encoder, 0));
+            } else if let Some((_, uses)) = self.learned.get_mut(&content_id) {
+                *uses += 1;
+            }
+        }
+        Ok((encoder, packed))
     }
 }
 
 /// The end-of-file container of CRAM 3.
-pub(super) const EOF_CONTAINER: [u8; 38] = [
+pub(crate) const EOF_CONTAINER: [u8; 38] = [
     0x0f, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x0f, 0xe0, 0x45, 0x4f, 0x46, 0x00, 0x00, 0x00,
     0x00, 0x01, 0x00, 0x05, 0xbd, 0xd9, 0x4f, 0x00, 0x01, 0x00, 0x06, 0x06, 0x01, 0x00, 0x01, 0x00,
     0x01, 0x00, 0xee, 0x63, 0x01, 0x4b,
@@ -133,9 +192,7 @@ impl ContainerHeaderFields {
         for l in landmarks {
             write_itf8(dst, l);
         }
-        let mut crc = flate2::Crc::new();
-        crc.update(&dst[start..]);
-        dst.extend_from_slice(&crc.sum().to_le_bytes());
+        dst.extend_from_slice(&crate::num::crc32(&dst[start..]).to_le_bytes());
         Ok(())
     }
 }
@@ -158,9 +215,7 @@ pub(super) fn write_block(
     write_itf8(dst, data_len);
     write_itf8(dst, raw_size);
     dst.extend_from_slice(data);
-    let mut crc = flate2::Crc::new();
-    crc.update(&dst[start..]);
-    dst.extend_from_slice(&crc.sum().to_le_bytes());
+    dst.extend_from_slice(&crate::num::crc32(&dst[start..]).to_le_bytes());
     Ok(())
 }
 
@@ -185,6 +240,121 @@ pub(super) fn write_slice(dst: &mut Vec<u8>, slice: &EncodedSlice) -> io::Result
         )?;
     }
     Ok(1 + slice.blocks.len())
+}
+
+/// Per-slice CRAI metadata ready to be combined with the container's file offset.
+#[derive(Debug)]
+pub(crate) struct SliceIndexMeta {
+    pub(crate) landmark: u64,
+    pub(crate) size: u64,
+    pub(crate) spans: Vec<IndexSpan>,
+}
+
+/// Fully serialized CRAM container bytes together with its CRAI slice metadata.
+#[derive(Debug)]
+pub(crate) struct SerializedContainer {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) record_count: usize,
+    pub(crate) slices: Vec<SliceIndexMeta>,
+}
+
+/// Serializes the CRAM file definition and SAM header container.
+pub(crate) fn encode_file_header(version: Version, header: &Header) -> io::Result<Vec<u8>> {
+    let mut out = b"CRAM".to_vec();
+    out.push(3);
+    out.push(match version {
+        Version::V3_0 => 0,
+        Version::V3_1 => 1,
+    });
+    out.extend_from_slice(&[0; 20]);
+
+    let text = header.to_sam_text();
+    let len = i32::try_from(text.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SAM header too large"))?;
+    let mut data = len.to_le_bytes().to_vec();
+    data.extend_from_slice(&text);
+    let mut block = Vec::new();
+    write_block(
+        &mut block,
+        Encoder::Raw,
+        ContentType::FileHeader,
+        0,
+        data.len(),
+        &data,
+    )?;
+    let fields = ContainerHeaderFields {
+        reference_id: 0,
+        alignment_start: 0,
+        alignment_span: 0,
+        record_count: 0,
+        record_counter: 0,
+        base_count: 0,
+        block_count: 1,
+        landmarks: Vec::new(),
+    };
+    fields.write(&mut out, block.len())?;
+    out.extend_from_slice(&block);
+    Ok(out)
+}
+
+/// Serializes an [`EncodedContainer`] into container bytes and per-slice CRAI metadata.
+pub(crate) fn serialize_container(
+    encoded: EncodedContainer,
+    record_counter: i64,
+) -> io::Result<SerializedContainer> {
+    let mut payload = Vec::new();
+    write_block(
+        &mut payload,
+        Encoder::Raw,
+        ContentType::CompressionHeader,
+        0,
+        encoded.compression_header.len(),
+        &encoded.compression_header,
+    )?;
+    let mut landmarks = Vec::with_capacity(encoded.slices.len());
+    let mut block_count = 1;
+    let mut slice_sizes = Vec::with_capacity(encoded.slices.len());
+    for slice in &encoded.slices {
+        landmarks.push(payload.len());
+        let start = payload.len();
+        block_count += write_slice(&mut payload, slice)?;
+        slice_sizes.push(payload.len() - start);
+    }
+
+    let (reference_id, alignment_start, alignment_span) = container_span(&encoded.slices)?;
+    let record_count: usize = encoded.slices.iter().map(|s| s.record_count).sum();
+    let base_count: i64 = encoded.slices.iter().map(|s| s.base_count).sum();
+    let header = ContainerHeaderFields {
+        reference_id,
+        alignment_start,
+        alignment_span,
+        record_count,
+        record_counter,
+        base_count,
+        block_count,
+        landmarks: landmarks.clone(),
+    };
+    let mut bytes = Vec::with_capacity(payload.len() + 64);
+    header.write(&mut bytes, payload.len())?;
+    bytes.extend_from_slice(&payload);
+
+    let slices = encoded
+        .slices
+        .into_iter()
+        .zip(landmarks)
+        .zip(slice_sizes)
+        .map(|((slice, landmark), size)| SliceIndexMeta {
+            landmark: landmark as u64,
+            size: size as u64,
+            spans: slice.index_spans,
+        })
+        .collect();
+
+    Ok(SerializedContainer {
+        bytes,
+        record_count,
+        slices,
+    })
 }
 
 #[cfg(test)]

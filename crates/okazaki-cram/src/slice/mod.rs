@@ -10,6 +10,8 @@ use crate::compression_header::{CompressionHeader, DataSeries};
 use crate::container::{Block, ContentType};
 use crate::num::{eof, invalid_data, read_itf8, read_itf8_usize, read_ltf8, split_off};
 use crate::record::Record;
+#[cfg(feature = "rayon")]
+use crate::reference::SyncReferenceSource;
 use crate::reference::{ReferenceSource, segment_md5};
 
 mod codec;
@@ -139,6 +141,13 @@ enum Feature {
     Scores(usize, usize),
 }
 
+/// Slice-wide storage for decoded read features and their byte payloads.
+#[derive(Debug, Default)]
+struct SliceArena {
+    features: Vec<(usize, Feature)>,
+    bytes: Vec<u8>,
+}
+
 /// Fields of a record that are needed after decoding to resolve mates and reconstruct bases.
 #[derive(Debug, Default)]
 struct Pending {
@@ -146,9 +155,9 @@ struct Pending {
     read_length: usize,
     mate_distance: Option<usize>,
     has_name: bool,
-    /// Features and their byte arena; empty for unmapped reads.
-    features: Vec<(usize, Feature)>,
-    arena: Vec<u8>,
+    /// Span of this record's read features in [`SliceArena::features`].
+    features_start: usize,
+    features_len: usize,
     /// Bases of unmapped reads; quality scores stored as an array.
     bases: Vec<u8>,
     scores: Vec<u8>,
@@ -159,11 +168,16 @@ struct Pending {
 }
 
 impl Pending {
+    #[inline]
+    fn features<'a>(&self, arena: &'a SliceArena) -> &'a [(usize, Feature)] {
+        &arena.features[self.features_start..self.features_start + self.features_len]
+    }
+
     /// Reference span from the read length and features: deletions and skips add reference
     /// positions, insertions and soft clips remove them.
-    fn reference_span(&self) -> i64 {
+    fn reference_span(&self, arena: &SliceArena) -> i64 {
         let mut span = self.read_length as i64;
-        for &(_, f) in &self.features {
+        for &(_, f) in self.features(arena) {
             match f {
                 Feature::Insertion(_, n) | Feature::SoftClip(_, n) => {
                     span = span.saturating_sub(n as i64);
@@ -191,28 +205,72 @@ struct ReferenceWindows {
 }
 
 impl ReferenceWindows {
-    /// Returns the reference base at 1-based `pos`, or `N` when it is unavailable.
-    fn base(&self, ref_id: Option<usize>, pos: i64) -> u8 {
-        let window = self
-            .embedded
-            .as_ref()
-            .or_else(|| ref_id.and_then(|id| self.windows.get(&id)));
-        window
-            .and_then(|(start, bases)| {
-                let i = usize::try_from(pos - start).ok()?;
-                bases.get(i).copied()
-            })
-            .unwrap_or(b'N')
+    /// Resolves the reference window `(start_1based, bases)` for `ref_id`.
+    #[inline]
+    fn window_for(&self, ref_id: i32) -> Option<(i64, &[u8])> {
+        let window = self.embedded.as_ref().or_else(|| {
+            let id = usize::try_from(ref_id).ok()?;
+            self.windows.get(&id)
+        })?;
+        Some((window.0, window.1.as_slice()))
     }
+}
 
-    /// Returns the `n` reference bases from 1-based `pos`, if all are available.
-    fn segment(&self, ref_id: Option<usize>, pos: i64, n: usize) -> Option<&[u8]> {
-        let (start, bases) = self
-            .embedded
-            .as_ref()
-            .or_else(|| ref_id.and_then(|id| self.windows.get(&id)))?;
-        let i = usize::try_from(pos - start).ok()?;
-        bases.get(i..i.checked_add(n)?)
+/// Returns the reference base at 1-based `pos` within a resolved window, or `N` when absent.
+#[inline]
+fn window_base(window: Option<(i64, &[u8])>, pos: i64) -> u8 {
+    window
+        .and_then(|(start, bases)| {
+            let i = pos
+                .checked_sub(start)
+                .and_then(|d| usize::try_from(d).ok())?;
+            bases.get(i).copied()
+        })
+        .unwrap_or(b'N')
+}
+
+/// Returns the `n` reference bases from 1-based `pos` within a resolved window, if all lie in
+/// bounds.
+#[inline]
+fn window_segment(window: Option<(i64, &[u8])>, pos: i64, n: usize) -> Option<&[u8]> {
+    let (start, bases) = window?;
+    let i = pos
+        .checked_sub(start)
+        .and_then(|d| usize::try_from(d).ok())?;
+    bases.get(i..i.checked_add(n)?)
+}
+
+/// Reference source handle passed into slice decoding and encoding.
+pub(crate) enum ReferenceAccess<'a> {
+    Mutable(&'a mut (dyn ReferenceSource + 'static)),
+    #[cfg(feature = "rayon")]
+    Shared(&'a dyn SyncReferenceSource),
+}
+
+impl ReferenceAccess<'_> {
+    pub(crate) fn fetch_with_header(
+        &mut self,
+        header: &Header,
+        ref_id: usize,
+        start: u64,
+        end: u64,
+        dst: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Mutable(source) => source.fetch_with_header(header, ref_id, start, end, dst),
+            #[cfg(feature = "rayon")]
+            Self::Shared(source) => {
+                let id = i32::try_from(ref_id).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "reference id exceeds i32::MAX")
+                })?;
+                let len = usize::try_from(end.saturating_sub(start)).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "reference range too large")
+                })?;
+                let bases = source.fetch(header, id, start, len)?;
+                dst.extend_from_slice(&bases);
+                Ok(())
+            },
+        }
     }
 }
 
@@ -220,7 +278,7 @@ impl ReferenceWindows {
 pub(crate) struct SliceContext<'a> {
     pub(crate) header: &'a Header,
     pub(crate) compression: &'a CompressionHeader,
-    pub(crate) reference: Option<&'a mut (dyn ReferenceSource + 'static)>,
+    pub(crate) reference: Option<ReferenceAccess<'a>>,
     pub(crate) name_prefix: &'a [u8],
     /// Whether MD and NM are computed for mapped reads that do not store them.
     pub(crate) generate_md_nm: bool,
@@ -336,10 +394,12 @@ impl<'a> Slice<'a> {
         };
         let record_overhead = size_of::<Record>() + size_of::<Pending>();
         streams.charge_bytes(self.header.record_count.saturating_mul(record_overhead))?;
+        let read_groups: Vec<Option<&[u8]>> =
+            ctx.header.read_groups().map(|r| r.get(b"ID")).collect();
         let decoder = RecordDecoder {
             series: &series,
             tag_sets: &tag_sets,
-            header: ctx.header,
+            read_groups: &read_groups,
             compression: ch,
             slice: &self.header,
         };
@@ -347,31 +407,54 @@ impl<'a> Slice<'a> {
         let first = out.len();
         let capacity = self.header.record_count.min(1 << 16);
         let mut pending = Vec::with_capacity(capacity);
+        let mut arena = SliceArena::default();
+        let mut tag_buf = Vec::new();
         out.reserve(capacity);
         let mut prev_start = i64::from(self.header.alignment_start);
         for _ in 0..self.header.record_count {
             let mut record = Record::default();
-            let p = decoder.decode(&mut streams, &mut record, &mut prev_start)?;
+            let p = decoder.decode(
+                &mut streams,
+                &mut record,
+                &mut prev_start,
+                &mut arena,
+                &mut tag_buf,
+            )?;
             out.push(record);
             pending.push(p);
         }
         let records = &mut out[first..];
 
-        let windows = self.reference_windows(ctx, records, &pending, &external_data)?;
+        let windows = self.reference_windows(ctx, records, &pending, &arena, &external_data)?;
         // As in htslib, MD and NM are computed whenever the slice has reference bases: an
         // embedded reference, or an external one (`RR` true).
         let md_nm = ctx.generate_md_nm
             && (windows.embedded.is_some() || ch.preservation.reference_required);
+        let single_ref = self.header.reference_id != -2 || windows.embedded.is_some();
+        let slice_window = if single_ref {
+            windows.window_for(self.header.reference_id)
+        } else {
+            None
+        };
         for (record, p) in records.iter_mut().zip(&mut pending) {
             let reference_length = record
                 .reference_id
                 .filter(|_| md_nm)
                 .and_then(|id| ctx.header.references().get(id))
                 .map(|r| i64::from(r.length));
+            let window = if single_ref {
+                slice_window
+            } else {
+                record
+                    .reference_id
+                    .and_then(|id| i32::try_from(id).ok())
+                    .and_then(|id| windows.window_for(id))
+            };
             finish_record(
                 record,
                 p,
-                &windows,
+                &arena,
+                window,
                 &ch.preservation.substitution_matrix,
                 reference_length,
             )?;
@@ -379,6 +462,7 @@ impl<'a> Slice<'a> {
         resolve_mates(
             records,
             &pending,
+            &arena,
             self.header.record_counter,
             ctx.name_prefix,
         )?;
@@ -390,6 +474,7 @@ impl<'a> Slice<'a> {
         ctx: &mut SliceContext<'_>,
         records: &[Record],
         pending: &[Pending],
+        arena: &SliceArena,
         external: &[(i32, Vec<u8>)],
     ) -> io::Result<ReferenceWindows> {
         let mut windows = ReferenceWindows {
@@ -438,7 +523,7 @@ impl<'a> Slice<'a> {
                 continue;
             };
             let start = i64::from(start);
-            let end = start + p.reference_span().max(1) - 1;
+            let end = start + p.reference_span(arena).max(1) - 1;
             let e = ranges.entry(id).or_insert((start, end));
             e.0 = e.0.min(start);
             e.1 = e.1.max(end);
@@ -459,22 +544,27 @@ impl<'a> Slice<'a> {
             return Ok(windows);
         }
 
-        let source = ctx.reference.as_deref_mut().ok_or_else(|| {
+        let source = ctx.reference.as_mut().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "CRAM slice needs reference sequences but no reference was supplied",
             )
         })?;
         for (id, (start, end)) in ranges {
-            let name = &ctx
-                .header
-                .references()
-                .get(id)
-                .ok_or_else(|| invalid_data(format!("reference id {id} is not in the header")))?
-                .name;
+            if ctx.header.references().get(id).is_none() {
+                return Err(invalid_data(format!(
+                    "reference id {id} is not in the header"
+                )));
+            }
             let mut bases = Vec::new();
             let first = u64::try_from(start.max(1) - 1).unwrap_or(0);
-            source.fetch(name, first, u64::try_from(end).unwrap_or(0), &mut bases)?;
+            source.fetch_with_header(
+                ctx.header,
+                id,
+                first,
+                u64::try_from(end).unwrap_or(0),
+                &mut bases,
+            )?;
             bases.make_ascii_uppercase();
             windows.windows.insert(id, (first as i64 + 1, bases));
         }

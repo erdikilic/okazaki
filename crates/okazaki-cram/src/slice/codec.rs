@@ -314,9 +314,7 @@ impl<'a> Streams<'a> {
             Codec::ByteArrayStop(stop, i) => {
                 let end = {
                     let src = self.external(*i)?;
-                    src.iter()
-                        .position(|b| b == stop)
-                        .ok_or_else(|| eof("a stop-terminated byte array"))?
+                    memchr::memchr(*stop, src).ok_or_else(|| eof("a stop-terminated byte array"))?
                 };
                 if end > MAX_BYTE_ARRAY_LEN {
                     return Err(invalid_data(format!(

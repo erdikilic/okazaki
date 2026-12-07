@@ -35,6 +35,11 @@ impl FileDefinition {
     pub(crate) fn read<R: Read>(reader: &mut R) -> io::Result<Self> {
         let mut buf = [0u8; 26];
         reader.read_exact(&mut buf)?;
+        Self::from_bytes(buf)
+    }
+
+    /// Parses and validates a 26-byte CRAM file definition.
+    pub(crate) fn from_bytes(buf: [u8; 26]) -> io::Result<Self> {
         if &buf[..4] != b"CRAM" {
             return Err(invalid_data("not a CRAM file (missing CRAM magic number)"));
         }
@@ -234,9 +239,7 @@ impl<'a> Block<'a> {
         let data = split_off(src, size)?;
         let covered = &start[..start.len() - src.len()];
         let expected = read_u32_le(src)?;
-        let mut crc = flate2::Crc::new();
-        crc.update(covered);
-        if crc.sum() != expected {
+        if crate::num::crc32(covered) != expected {
             return Err(invalid_data(format!(
                 "block CRC32 mismatch (content type {content_type:?}, id {content_id})"
             )));

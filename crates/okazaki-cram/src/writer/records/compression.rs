@@ -83,25 +83,19 @@ pub(super) struct TagDictionary {
 }
 
 impl TagDictionary {
-    pub(super) fn set_id(&mut self, keys: Vec<TagKey>) -> usize {
-        if let Some(&i) = self.index.get(&keys) {
+    pub(super) fn set_id(&mut self, keys: &[TagKey]) -> usize {
+        if let Some(&i) = self.index.get(keys) {
             return i;
         }
         let i = self.sets.len();
-        self.sets.push(keys.clone());
-        self.index.insert(keys, i);
+        let owned = keys.to_vec();
+        self.sets.push(owned.clone());
+        self.index.insert(owned, i);
         i
     }
 
-    /// Records the layout of a tag given one of its values (without tag and type).
-    pub(super) fn observe(&mut self, key: TagKey, value: &[u8]) {
-        let layout = match fixed_size(key.ty) {
-            Some(n) => TagLayout::Fixed(n),
-            None if matches!(key.ty, b'Z' | b'H') && !value.contains(&b'\t') => {
-                TagLayout::Terminated
-            },
-            None => TagLayout::Prefixed,
-        };
+    /// Records the layout of a tag observed from one of its values.
+    pub(super) fn observe_layout(&mut self, key: TagKey, layout: TagLayout) {
         self.layouts
             .entry(key.id())
             .and_modify(|e| {
@@ -117,13 +111,112 @@ impl TagDictionary {
     }
 }
 
-/// Splits an auxiliary value into its key and BAM value bytes (without tag and type).
-pub(super) fn tag_value(tag: Tag, value: &AuxValueBuf, buf: &mut Vec<u8>) -> io::Result<TagKey> {
-    buf.clear();
-    value.encode_bam(tag, buf)?;
-    let ty = buf[2];
-    buf.drain(..3);
-    Ok(TagKey { tag, ty })
+/// Returns the BAM type byte of `value`.
+#[inline]
+pub(super) fn aux_type_byte(value: &AuxValueBuf) -> u8 {
+    match value {
+        AuxValueBuf::Character(_) => b'A',
+        AuxValueBuf::Int8(_) => b'c',
+        AuxValueBuf::UInt8(_) => b'C',
+        AuxValueBuf::Int16(_) => b's',
+        AuxValueBuf::UInt16(_) => b'S',
+        AuxValueBuf::Int32(_) => b'i',
+        AuxValueBuf::UInt32(_) => b'I',
+        AuxValueBuf::Float(_) => b'f',
+        AuxValueBuf::String(_) => b'Z',
+        AuxValueBuf::Hex(_) => b'H',
+        AuxValueBuf::Array(_) => b'B',
+    }
+}
+
+/// Validates an auxiliary value and returns its [`TagKey`] and candidate [`TagLayout`]
+/// without serializing the payload.
+pub(super) fn inspect_tag_value(tag: Tag, value: &AuxValueBuf) -> io::Result<(TagKey, TagLayout)> {
+    let ty = aux_type_byte(value);
+    let layout = match value {
+        AuxValueBuf::String(s) => {
+            if memchr::memchr(0, s).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "BAM Z aux string contains an embedded NUL byte",
+                ));
+            }
+            if memchr::memchr(b'\t', s).is_none() {
+                TagLayout::Terminated
+            } else {
+                TagLayout::Prefixed
+            }
+        },
+        AuxValueBuf::Hex(h) => {
+            if memchr::memchr(0, h).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "BAM H aux hex string contains an embedded NUL byte",
+                ));
+            }
+            if memchr::memchr(b'\t', h).is_none() {
+                TagLayout::Terminated
+            } else {
+                TagLayout::Prefixed
+            }
+        },
+        AuxValueBuf::Array(arr) => {
+            if u32::try_from(arr.len()).is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "BAM B aux array length exceeds u32::MAX",
+                ));
+            }
+            TagLayout::Prefixed
+        },
+        _ => TagLayout::Fixed(fixed_size(ty).expect("scalar aux type has fixed size")),
+    };
+    Ok((TagKey { tag, ty }, layout))
+}
+
+/// Appends the CRAM-encoded value bytes of `(tag, value)` directly into `dst` according to
+/// `layout`, using `scratch` only when formatting array tags.
+pub(super) fn write_tag_value(
+    tag: Tag,
+    value: &AuxValueBuf,
+    layout: TagLayout,
+    dst: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> io::Result<()> {
+    match value {
+        AuxValueBuf::Character(c) => dst.push(*c),
+        AuxValueBuf::Int8(n) => dst.push(*n as u8),
+        AuxValueBuf::UInt8(n) => dst.push(*n),
+        AuxValueBuf::Int16(n) => dst.extend_from_slice(&n.to_le_bytes()),
+        AuxValueBuf::UInt16(n) => dst.extend_from_slice(&n.to_le_bytes()),
+        AuxValueBuf::Int32(n) => dst.extend_from_slice(&n.to_le_bytes()),
+        AuxValueBuf::UInt32(n) => dst.extend_from_slice(&n.to_le_bytes()),
+        AuxValueBuf::Float(x) => dst.extend_from_slice(&x.to_le_bytes()),
+        AuxValueBuf::String(s) | AuxValueBuf::Hex(s) => match layout {
+            TagLayout::Terminated => {
+                dst.extend_from_slice(s);
+                dst.push(0);
+                dst.push(b'\t');
+            },
+            TagLayout::Prefixed => {
+                write_itf8(dst, checked_i32(s.len() + 1, "tag value length")?);
+                dst.extend_from_slice(s);
+                dst.push(0);
+            },
+            TagLayout::Fixed(_) => {
+                dst.extend_from_slice(s);
+                dst.push(0);
+            },
+        },
+        AuxValueBuf::Array(_) => {
+            scratch.clear();
+            value.encode_bam(tag, scratch)?;
+            let raw = &scratch[3..];
+            write_itf8(dst, checked_i32(raw.len(), "tag value length")?);
+            dst.extend_from_slice(raw);
+        },
+    }
+    Ok(())
 }
 
 impl ContainerEncoder {

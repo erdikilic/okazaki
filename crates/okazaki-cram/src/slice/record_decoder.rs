@@ -2,12 +2,12 @@
 
 use std::io;
 
-use okazaki_sam::{ArraySubtype, AuxArrayBuf, AuxValueBuf, Flags, Header, Tag};
+use okazaki_sam::{ArraySubtype, AuxArrayBuf, AuxValueBuf, Flags, Tag};
 
 use super::codec::{Codec, Streams};
 use super::{
     CF_DETACHED, CF_MATE_DOWNSTREAM, CF_NO_SEQUENCE, CF_QUALITY_AS_ARRAY, CRAM_TAG_FLAGS, Feature,
-    MAX_READ_LENGTH, MF_MATE_REVERSE, MF_MATE_UNMAPPED, Pending, SliceHeader,
+    MAX_READ_LENGTH, MF_MATE_REVERSE, MF_MATE_UNMAPPED, Pending, SliceArena, SliceHeader,
 };
 use crate::compression_header::{CompressionHeader, DataSeries, TagKey};
 use crate::num::{MAX_PREALLOC_ITEMS, eof, invalid_data};
@@ -16,7 +16,7 @@ use crate::record::Record;
 pub(super) struct RecordDecoder<'c> {
     pub(super) series: &'c [Option<Codec>],
     pub(super) tag_sets: &'c [Vec<(TagKey, Codec)>],
-    pub(super) header: &'c Header,
+    pub(super) read_groups: &'c [Option<&'c [u8]>],
     pub(super) compression: &'c CompressionHeader,
     pub(super) slice: &'c SliceHeader,
 }
@@ -67,6 +67,8 @@ impl RecordDecoder<'_> {
         streams: &mut Streams<'_>,
         record: &mut Record,
         prev_start: &mut i64,
+        arena: &mut SliceArena,
+        tag_buf: &mut Vec<u8>,
     ) -> io::Result<Pending> {
         use DataSeries as S;
         let mut p = Pending::default();
@@ -135,7 +137,7 @@ impl RecordDecoder<'_> {
             p.mate_distance = Some(self.uint(streams, S::MateDistance)?);
         }
 
-        self.read_tags(streams, record, &mut p)?;
+        self.read_tags(streams, record, &mut p, tag_buf)?;
 
         if record.flags.is_unmapped() {
             // No mapping quality is stored for unmapped reads; they decode with 0, as in htslib.
@@ -159,7 +161,8 @@ impl RecordDecoder<'_> {
             let n = self.uint(streams, S::FeatureCount)?;
             streams.charge_features(n)?;
             streams.charge_bytes(n.saturating_mul(size_of::<(usize, Feature)>()))?;
-            p.features.reserve(n.min(MAX_PREALLOC_ITEMS));
+            p.features_start = arena.features.len();
+            arena.features.reserve(n.min(MAX_PREALLOC_ITEMS));
             let mut pos = 0usize;
             for _ in 0..n {
                 let code = self.byte(streams, S::FeatureCode)?;
@@ -174,7 +177,7 @@ impl RecordDecoder<'_> {
                     },
                     b'X' => Feature::Substitution(self.byte(streams, S::SubstitutionCode)?),
                     b'I' => {
-                        let (s, n) = self.arena_array(streams, S::Insertion, &mut p.arena)?;
+                        let (s, n) = self.arena_array(streams, S::Insertion, &mut arena.bytes)?;
                         Feature::Insertion(s, n)
                     },
                     b'D' => Feature::Deletion(self.uint(streams, S::DeletionLength)? as u32),
@@ -182,17 +185,17 @@ impl RecordDecoder<'_> {
                     b'Q' => Feature::QualityScore(self.byte(streams, S::QualityScore)?),
                     b'N' => Feature::ReferenceSkip(self.uint(streams, S::ReferenceSkip)? as u32),
                     b'S' => {
-                        let (s, n) = self.arena_array(streams, S::SoftClip, &mut p.arena)?;
+                        let (s, n) = self.arena_array(streams, S::SoftClip, &mut arena.bytes)?;
                         Feature::SoftClip(s, n)
                     },
                     b'P' => Feature::Padding(self.uint(streams, S::Padding)? as u32),
                     b'H' => Feature::HardClip(self.uint(streams, S::HardClip)? as u32),
                     b'b' => {
-                        let (s, n) = self.arena_array(streams, S::Bases, &mut p.arena)?;
+                        let (s, n) = self.arena_array(streams, S::Bases, &mut arena.bytes)?;
                         Feature::Bases(s, n)
                     },
                     b'q' => {
-                        let (s, n) = self.arena_array(streams, S::Scores, &mut p.arena)?;
+                        let (s, n) = self.arena_array(streams, S::Scores, &mut arena.bytes)?;
                         Feature::Scores(s, n)
                     },
                     c => {
@@ -202,8 +205,9 @@ impl RecordDecoder<'_> {
                         )));
                     },
                 };
-                p.features.push((pos, f));
+                arena.features.push((pos, f));
             }
+            p.features_len = arena.features.len() - p.features_start;
             let mq = self.int(streams, S::MappingQuality)?;
             record.mapping_quality = u8::try_from(mq).ok().filter(|&q| q != 255);
             if p.read_length > 0 && p.cram_flags & CF_QUALITY_AS_ARRAY != 0 {
@@ -215,10 +219,10 @@ impl RecordDecoder<'_> {
         let has_rg = record.aux.iter().any(|(t, _)| *t == Tag::from(*b"RG"));
         if read_group >= 0 && !has_rg {
             let rg = self
-                .header
-                .read_groups()
-                .nth(read_group as usize)
-                .and_then(|r| r.get(b"ID"))
+                .read_groups
+                .get(read_group as usize)
+                .copied()
+                .flatten()
                 .ok_or_else(|| {
                     invalid_data(format!("read group {read_group} is not in the header"))
                 })?;
@@ -251,23 +255,23 @@ impl RecordDecoder<'_> {
         streams: &mut Streams<'_>,
         record: &mut Record,
         p: &mut Pending,
+        buf: &mut Vec<u8>,
     ) -> io::Result<()> {
         let id = self.uint(streams, DataSeries::TagSetId)?;
         let set = self
             .tag_sets
             .get(id)
             .ok_or_else(|| invalid_data(format!("tag set {id} is not in the tag dictionary")))?;
-        let mut buf = Vec::new();
         for (key, codec) in set {
             buf.clear();
-            streams.byte_array(codec, &mut buf)?;
+            streams.byte_array(codec, buf)?;
             if key.tag == Tag::from(CRAM_TAG_FLAGS) && key.ty == b'C' && buf.len() == 1 {
                 p.tag_flags = buf[0];
                 continue;
             }
             // Each value costs an aux entry even when its bytes are empty or constant.
             streams.charge_bytes(size_of::<(Tag, AuxValueBuf)>())?;
-            let value = parse_aux_value(key.ty, &buf).map_err(|e| {
+            let value = parse_aux_value(key.ty, buf).map_err(|e| {
                 invalid_data(format!(
                     "invalid value for tag {}:{}: {e}",
                     key.tag, key.ty as char
@@ -287,7 +291,7 @@ fn parse_aux_value(ty: u8, raw: &[u8]) -> io::Result<AuxValueBuf> {
             .ok_or_else(|| eof("a tag value"))
     }
     fn cstr(raw: &[u8]) -> Vec<u8> {
-        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let end = memchr::memchr(0, raw).unwrap_or(raw.len());
         raw[..end].to_vec()
     }
     Ok(match ty {

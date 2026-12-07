@@ -222,32 +222,90 @@ pub(crate) fn write_uint7(dst: &mut Vec<u8>, n: u32) {
     }
 }
 
+/// Computes the IEEE CRC-32 checksum of `data`.
+#[inline]
+pub(crate) fn crc32(data: &[u8]) -> u32 {
+    #[cfg(feature = "libdeflate")]
+    {
+        let mut crc = libdeflater::Crc::new();
+        crc.update(data);
+        crc.sum()
+    }
+    #[cfg(not(feature = "libdeflate"))]
+    {
+        zlib_rs::crc32::crc32(0, data)
+    }
+}
+
+/// Appends `v` formatted in base 10 without heap allocation.
+#[inline]
+pub(crate) fn push_u64(dst: &mut Vec<u8>, mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    dst.extend_from_slice(&buf[i..]);
+}
+
+/// Appends `v` formatted in base 10 without heap allocation.
+#[inline]
+pub(crate) fn push_i64(dst: &mut Vec<u8>, v: i64) {
+    if v < 0 {
+        dst.push(b'-');
+    }
+    push_u64(dst, v.unsigned_abs());
+}
+
 /// Streaming reader for the container header, which is parsed before its length is known and
 /// whose bytes are covered by a CRC32.
 pub(crate) struct CrcReader<'a, R> {
     inner: &'a mut R,
-    crc: flate2::Crc,
+    #[cfg(feature = "libdeflate")]
+    crc: libdeflater::Crc,
+    #[cfg(not(feature = "libdeflate"))]
+    crc: u32,
 }
 
 impl<'a, R: io::Read> CrcReader<'a, R> {
     pub(crate) fn new(inner: &'a mut R) -> Self {
         Self {
             inner,
-            crc: flate2::Crc::new(),
+            #[cfg(feature = "libdeflate")]
+            crc: libdeflater::Crc::new(),
+            #[cfg(not(feature = "libdeflate"))]
+            crc: 0,
         }
     }
 
     pub(crate) fn update(&mut self, bytes: &[u8]) {
+        #[cfg(feature = "libdeflate")]
         self.crc.update(bytes);
+        #[cfg(not(feature = "libdeflate"))]
+        {
+            self.crc = zlib_rs::crc32::crc32(self.crc, bytes);
+        }
     }
 
     pub(crate) fn sum(&self) -> u32 {
-        self.crc.sum()
+        #[cfg(feature = "libdeflate")]
+        {
+            self.crc.sum()
+        }
+        #[cfg(not(feature = "libdeflate"))]
+        {
+            self.crc
+        }
     }
 
     pub(crate) fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
         self.inner.read_exact(buf)?;
-        self.crc.update(buf);
+        self.update(buf);
         Ok(())
     }
 

@@ -69,31 +69,29 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
-mod blocks;
+pub(crate) mod blocks;
 mod builder;
-mod records;
+pub(crate) mod records;
 
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use okazaki_bam as bam;
 use okazaki_sam as sam;
 use okazaki_sam::Header;
 
-use self::blocks::{
-    CodecChooser, ContainerHeaderFields, EOF_CONTAINER, container_span, write_block, write_slice,
-};
+use self::blocks::{CodecChooser, EOF_CONTAINER, encode_file_header, serialize_container};
 pub use self::builder::WriterBuilder;
 use self::builder::default_encoders;
 use self::records::ContainerEncoder;
-use crate::codecs::Encoder;
-use crate::container::ContentType;
 use crate::crai;
 use crate::record::Record;
 use crate::reference::ReferenceSource;
+use crate::slice::ReferenceAccess;
 
 /// CRAM format version written.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -102,7 +100,7 @@ pub enum Version {
     /// CRAM 3.0: gzip, bzip2, xz and rANS 4x8 block codecs.
     #[default]
     V3_0,
-    /// CRAM 3.1: adds the rANS Nx16 codec.
+    /// CRAM 3.1: adds rANS Nx16, adaptive arithmetic coding, fqzcomp, and name tokenisation.
     V3_1,
 }
 
@@ -135,17 +133,101 @@ type SliceKey = Option<usize>;
 
 /// Records of a slice before encoding.
 #[derive(Debug, Default)]
-struct PendingSlice {
-    records: Vec<Record>,
-    bases: usize,
-    key: SliceKey,
-    multi: bool,
+pub(crate) struct PendingSlice {
+    pub(crate) records: Vec<Record>,
+    pub(crate) bases: usize,
+    pub(crate) key: SliceKey,
+    pub(crate) multi: bool,
+}
+
+/// Buffers records into slices and yields complete container slice batches.
+#[derive(Debug)]
+pub(crate) struct SliceAccumulator {
+    records_per_slice: usize,
+    bases_per_slice: usize,
+    slices_per_container: usize,
+    slices: Vec<PendingSlice>,
+    current: PendingSlice,
+}
+
+impl SliceAccumulator {
+    pub(crate) fn new(
+        records_per_slice: usize,
+        bases_per_slice: usize,
+        slices_per_container: usize,
+    ) -> Self {
+        Self {
+            records_per_slice,
+            bases_per_slice,
+            slices_per_container,
+            slices: Vec::new(),
+            current: PendingSlice::default(),
+        }
+    }
+
+    pub(crate) fn buffered_records(&self) -> usize {
+        self.current.records.len()
+    }
+
+    /// Buffers `record` and returns a full container's slices when ready to flush.
+    pub(crate) fn push(
+        &mut self,
+        record: Record,
+        multi_reference: bool,
+    ) -> Option<Vec<PendingSlice>> {
+        let key = record.reference_id;
+        let mut ready = None;
+        if !self.current.records.is_empty() {
+            let full = self.current.records.len() >= self.records_per_slice
+                || self.current.bases >= self.bases_per_slice;
+            let other_reference = !self.current.multi && self.current.key != key;
+            // A slice whose reference changes early holds records of several references,
+            // which suits unsorted input; sorted input gets one slice per reference.
+            let mixable =
+                multi_reference && self.current.records.len() < self.records_per_slice / 4;
+            if full || (other_reference && !mixable) {
+                ready = self.close_slice();
+            } else if other_reference {
+                self.current.multi = true;
+            }
+        }
+        if self.current.records.is_empty() {
+            self.current.key = key;
+        }
+        self.current.bases += record.sequence.len();
+        self.current.records.push(record);
+        ready
+    }
+
+    fn close_slice(&mut self) -> Option<Vec<PendingSlice>> {
+        let slice = std::mem::take(&mut self.current);
+        if !slice.records.is_empty() {
+            self.slices.push(slice);
+        }
+        if self.slices.len() >= self.slices_per_container {
+            Some(std::mem::take(&mut self.slices))
+        } else {
+            None
+        }
+    }
+
+    /// Flushes any remaining buffered records and slices as a final container batch.
+    pub(crate) fn finish(&mut self) -> Option<Vec<PendingSlice>> {
+        let slice = std::mem::take(&mut self.current);
+        if !slice.records.is_empty() {
+            self.slices.push(slice);
+        }
+        if self.slices.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.slices))
+        }
+    }
 }
 
 /// Settings of a [`Writer`] that take effect when the header is written.
 struct Setup {
     version: Version,
-    reference: Option<Box<dyn ReferenceSource>>,
     mode: ReferenceMode,
     read_names: bool,
 }
@@ -163,14 +245,11 @@ pub struct Writer<W: Write> {
     header: Header,
     /// Settings consumed by [`Writer::write_header`]; `None` once the header is written.
     setup: Option<Setup>,
+    reference: Option<Box<dyn ReferenceSource>>,
     /// Record encoder, created by [`Writer::write_header`].
     encoder: Option<ContainerEncoder>,
     chooser: CodecChooser,
-    records_per_slice: usize,
-    bases_per_slice: usize,
-    slices_per_container: usize,
-    slices: Vec<PendingSlice>,
-    current: PendingSlice,
+    accumulator: SliceAccumulator,
     record_counter: i64,
     index: Vec<crai::Record>,
 }
@@ -180,7 +259,7 @@ impl<W: Write> fmt::Debug for Writer<W> {
         f.debug_struct("Writer")
             .field("position", &self.position)
             .field("records_written", &self.record_counter)
-            .field("buffered_records", &self.current.records.len())
+            .field("buffered_records", &self.accumulator.buffered_records())
             .field("finished", &self.inner.is_none())
             .finish_non_exhaustive()
     }
@@ -209,7 +288,12 @@ impl<W: Write> Writer<W> {
 
     fn from_builder(builder: WriterBuilder, inner: W) -> io::Result<Self> {
         let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg.to_owned());
-        let mode = match (builder.reference_mode, &builder.reference) {
+        let reference: Option<Box<dyn ReferenceSource>> =
+            match (builder.shared_reference, builder.reference) {
+                (Some(shared), _) => Some(Box::new(shared)),
+                (None, reference) => reference,
+            };
+        let mode = match (builder.reference_mode, &reference) {
             (Some(ReferenceMode::None), _) | (None, None) => ReferenceMode::None,
             (mode, Some(_)) => mode.unwrap_or_default(),
             (Some(ReferenceMode::External), None) => {
@@ -231,20 +315,24 @@ impl<W: Write> Writer<W> {
             header: Header::new(),
             setup: Some(Setup {
                 version: builder.version,
-                reference: builder.reference,
                 mode,
                 read_names: builder.read_names,
             }),
+            reference: if mode == ReferenceMode::None {
+                None
+            } else {
+                reference
+            },
             encoder: None,
             chooser: CodecChooser {
                 candidates,
                 learned: HashMap::new(),
             },
-            records_per_slice: builder.records_per_slice,
-            bases_per_slice: builder.bases_per_slice,
-            slices_per_container: builder.slices_per_container,
-            slices: Vec::new(),
-            current: PendingSlice::default(),
+            accumulator: SliceAccumulator::new(
+                builder.records_per_slice,
+                builder.bases_per_slice,
+                builder.slices_per_container,
+            ),
             record_counter: 0,
             index: Vec::new(),
         })
@@ -267,12 +355,12 @@ impl<W: Write> Writer<W> {
         })?;
         self.header = header.clone();
         self.encoder = Some(ContainerEncoder::new(
-            header,
-            setup.reference,
+            Arc::new(header.clone()),
             setup.mode,
             setup.read_names,
         ));
-        self.write_file_header(setup.version)
+        let out = encode_file_header(setup.version, &self.header)?;
+        self.write_bytes(&out)
     }
 
     /// Returns the SAM header written by [`Writer::write_header`] (empty before).
@@ -318,44 +406,6 @@ impl<W: Write> Writer<W> {
             .write_all(bytes)?;
         self.position += bytes.len() as u64;
         Ok(())
-    }
-
-    fn write_file_header(&mut self, version: Version) -> io::Result<()> {
-        let mut out = b"CRAM".to_vec();
-        out.push(3);
-        out.push(match version {
-            Version::V3_0 => 0,
-            Version::V3_1 => 1,
-        });
-        out.extend_from_slice(&[0; 20]);
-
-        let text = self.header.to_sam_text();
-        let len = i32::try_from(text.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SAM header too large"))?;
-        let mut data = len.to_le_bytes().to_vec();
-        data.extend_from_slice(&text);
-        let mut block = Vec::new();
-        write_block(
-            &mut block,
-            Encoder::Raw,
-            ContentType::FileHeader,
-            0,
-            data.len(),
-            &data,
-        )?;
-        let header = ContainerHeaderFields {
-            reference_id: 0,
-            alignment_start: 0,
-            alignment_span: 0,
-            record_count: 0,
-            record_counter: 0,
-            base_count: 0,
-            block_count: 1,
-            landmarks: Vec::new(),
-        };
-        header.write(&mut out, block.len())?;
-        out.extend_from_slice(&block);
-        self.write_bytes(&out)
     }
 
     /// Buffers a record for writing.
@@ -404,116 +454,49 @@ impl<W: Write> Writer<W> {
                 format!("reference id {id} is not in the header"),
             ));
         }
-        let key = record.reference_id;
-        let cur = &mut self.current;
-        if !cur.records.is_empty() {
-            let full =
-                cur.records.len() >= self.records_per_slice || cur.bases >= self.bases_per_slice;
-            let other_reference = !cur.multi && cur.key != key;
-            // A slice whose reference changes early holds records of several references,
-            // which suits unsorted input; sorted input gets one slice per reference.
-            let mixable = multi_reference && cur.records.len() < self.records_per_slice / 4;
-            if full || (other_reference && !mixable) {
-                self.close_slice()?;
-            } else if other_reference {
-                self.current.multi = true;
-            }
-        }
-        let cur = &mut self.current;
-        if cur.records.is_empty() {
-            cur.key = key;
-        }
-        cur.bases += record.sequence.len();
-        cur.records.push(record);
-        Ok(())
-    }
-
-    fn close_slice(&mut self) -> io::Result<()> {
-        let slice = std::mem::take(&mut self.current);
-        if !slice.records.is_empty() {
-            self.slices.push(slice);
-        }
-        if self.slices.len() >= self.slices_per_container {
-            self.flush_container()?;
+        if let Some(slices) = self.accumulator.push(record, multi_reference) {
+            self.write_container(slices)?;
         }
         Ok(())
     }
 
-    /// Encodes and writes the buffered slices as one container.
-    fn flush_container(&mut self) -> io::Result<()> {
-        if self.slices.is_empty() {
-            return Ok(());
-        }
-        let slices = std::mem::take(&mut self.slices);
+    /// Encodes and writes `slices` as one container.
+    fn write_container(&mut self, slices: Vec<PendingSlice>) -> io::Result<()> {
         let groups: Vec<(&[Record], bool)> = slices
             .iter()
             .map(|s| (s.records.as_slice(), s.multi))
             .collect();
+        let reference = self.reference.as_deref_mut().map(ReferenceAccess::Mutable);
         let encoded = self
             .encoder
-            .as_mut()
+            .as_ref()
             .expect("records are buffered only after the header is written")
-            .encode(&groups, self.record_counter, &mut self.chooser)?;
-
-        // Payload: compression header block, then the blocks of each slice.
-        let mut payload = Vec::new();
-        write_block(
-            &mut payload,
-            Encoder::Raw,
-            ContentType::CompressionHeader,
-            0,
-            encoded.compression_header.len(),
-            &encoded.compression_header,
-        )?;
-        let mut landmarks = Vec::with_capacity(encoded.slices.len());
-        let mut block_count = 1;
-        let mut slice_sizes = Vec::with_capacity(encoded.slices.len());
-        for slice in &encoded.slices {
-            landmarks.push(payload.len());
-            let start = payload.len();
-            block_count += write_slice(&mut payload, slice)?;
-            slice_sizes.push(payload.len() - start);
-        }
-
-        let (reference_id, alignment_start, alignment_span) = container_span(&encoded.slices)?;
-        let record_count: usize = encoded.slices.iter().map(|s| s.record_count).sum();
-        let base_count: i64 = encoded.slices.iter().map(|s| s.base_count).sum();
-        let header = ContainerHeaderFields {
-            reference_id,
-            alignment_start,
-            alignment_span,
-            record_count,
-            record_counter: self.record_counter,
-            base_count,
-            block_count,
-            landmarks: landmarks.clone(),
-        };
-        let mut out = Vec::with_capacity(payload.len() + 64);
-        header.write(&mut out, payload.len())?;
-        out.extend_from_slice(&payload);
+            .encode(reference, &groups, self.record_counter, &mut self.chooser)?;
+        let serialized = serialize_container(encoded, self.record_counter)?;
 
         let container_offset = self.position;
-        for ((slice, &landmark), &size) in encoded.slices.iter().zip(&landmarks).zip(&slice_sizes) {
-            for span in &slice.index_spans {
+        for slice in serialized.slices {
+            for span in slice.spans {
                 self.index.push(crai::Record {
                     reference_id: span.reference_id,
                     alignment_start: span.alignment_start,
                     alignment_span: span.alignment_span,
                     container_offset,
-                    slice_offset: landmark as u64,
-                    slice_size: size as u64,
+                    slice_offset: slice.landmark,
+                    slice_size: slice.size,
                 });
             }
         }
-        self.write_bytes(&out)?;
-        self.record_counter += record_count as i64;
+        self.write_bytes(&serialized.bytes)?;
+        self.record_counter += serialized.record_count as i64;
         Ok(())
     }
 
     fn finish_in_place(&mut self) -> io::Result<()> {
         self.encoder()?;
-        self.close_slice()?;
-        self.flush_container()?;
+        if let Some(slices) = self.accumulator.finish() {
+            self.write_container(slices)?;
+        }
         self.write_bytes(&EOF_CONTAINER)?;
         self.inner
             .as_mut()

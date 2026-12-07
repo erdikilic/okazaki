@@ -6,20 +6,21 @@ use std::io;
 
 use okazaki_sam::{CigarKind, CigarOp};
 
-use super::compression::{TagDictionary, TagLayout, tag_value};
+use super::compression::{TagDictionary, aux_type_byte, write_tag_value};
 use super::mates::link_mates;
 use super::{
     BASES_LEN_ID, CF_DETACHED, CF_MATE_DOWNSTREAM, CF_NO_SEQUENCE, CF_QUALITY_AS_ARRAY,
     ContainerEncoder, EMBEDDED_REFERENCE_ID, EncodedBlock, EncodedSlice, IndexSpan,
-    MF_MATE_REVERSE, MF_MATE_UNMAPPED, MateLink, Prepared, Streams, Windows, checked_i32,
-    is_mapped, series_id,
+    MF_MATE_REVERSE, MF_MATE_UNMAPPED, MateLink, Prepared, Streams, checked_i32, is_mapped,
+    series_id,
 };
 use crate::codecs::Encoder;
-use crate::compression_header::DataSeries;
+use crate::compression_header::{DataSeries, TagKey};
 use crate::container::ContentType;
 use crate::num::{write_itf8, write_ltf8};
 use crate::record::Record;
 use crate::reference::segment_md5;
+use crate::slice::ReferenceAccess;
 use crate::writer::ReferenceMode;
 
 /// Reference id, alignment range and index lines of a slice.
@@ -98,7 +99,8 @@ impl ContainerEncoder {
     /// and the header follow once the container's blocks are known.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_slice(
-        &mut self,
+        &self,
+        reference: &mut Option<ReferenceAccess<'_>>,
         records: &[Record],
         multi: bool,
         prepared: &[Prepared],
@@ -114,20 +116,31 @@ impl ContainerEncoder {
             index_spans,
         } = layout(records, multi, prepared);
 
-        let windows = self.fetch_windows(records, prepared)?;
+        let windows = self.fetch_windows(reference, records, prepared)?;
         let links = link_mates(records, prepared);
 
         let mut streams = Streams::new();
         let mut prev_start = alignment_start;
         let mut base_count = 0i64;
+        let single_ref = reference_id != -2;
+        let slice_window = if single_ref {
+            windows.window_for(usize::try_from(reference_id).ok())
+        } else {
+            None
+        };
         for ((record, p), link) in records.iter().zip(prepared).zip(&links) {
             base_count += p.read_length as i64;
+            let window = if single_ref {
+                slice_window
+            } else {
+                windows.window_for(record.reference_id)
+            };
             self.encode_record(
                 &mut streams,
                 record,
                 p,
                 *link,
-                &windows,
+                window,
                 tags,
                 SliceState {
                     multi: reference_id == -2,
@@ -202,7 +215,7 @@ impl ContainerEncoder {
         record: &Record,
         p: &Prepared,
         link: MateLink,
-        windows: &Windows,
+        window: Option<(i64, &[u8])>,
         tags: &TagDictionary,
         slice: SliceState,
         prev_start: &mut i64,
@@ -289,24 +302,19 @@ impl ContainerEncoder {
             &record.aux[..]
         };
         for (tag, value) in aux {
-            let key = tag_value(*tag, value, buf)?;
+            let key = TagKey {
+                tag: *tag,
+                ty: aux_type_byte(value),
+            };
+            let layout = tags.layout(key);
             let dst = st.tags.entry(key.id()).or_default();
-            match tags.layout(key) {
-                TagLayout::Fixed(_) => dst.extend_from_slice(buf),
-                TagLayout::Terminated => {
-                    dst.extend_from_slice(buf);
-                    dst.push(b'\t');
-                },
-                TagLayout::Prefixed => {
-                    write_itf8(dst, checked_i32(buf.len(), "tag value length")?);
-                    dst.extend_from_slice(buf);
-                },
-            }
+            write_tag_value(*tag, value, layout, dst, buf)?;
         }
 
+        let qs_before = st.series[series_id(S::QualityScore) as usize].len();
         if mapped {
             let quality = |i: usize| record.quality_scores.get(i).copied().unwrap_or(0xff);
-            let features = self.encode_features(st, record, windows, quality)?;
+            let features = self.encode_features(st, record, window, quality, buf)?;
             st.int(S::FeatureCount, checked_i32(features, "feature count")?);
             st.int(
                 S::MappingQuality,
@@ -324,6 +332,10 @@ impl ContainerEncoder {
                 st.bytes(S::QualityScore, &record.quality_scores);
             }
         }
+        let qs_added = st.series[series_id(S::QualityScore) as usize].len() - qs_before;
+        if qs_added > 0 {
+            st.qs_lengths.push(qs_added);
+        }
         Ok(())
     }
 
@@ -332,13 +344,13 @@ impl ContainerEncoder {
         &self,
         st: &mut Streams,
         record: &Record,
-        windows: &Windows,
+        window: Option<(i64, &[u8])>,
         quality: impl Fn(usize) -> u8,
+        scratch: &mut Vec<u8>,
     ) -> io::Result<usize> {
         use DataSeries as S;
         let seq = &record.sequence;
         let has_sequence = !seq.is_empty();
-        let ref_id = record.reference_id;
         let verbatim = self.mode == ReferenceMode::None;
         let mut count = 0usize;
         let mut last_pos = 0usize;
@@ -352,11 +364,13 @@ impl ContainerEncoder {
             count += 1;
             Ok(())
         };
-        let read_bases = |from: usize, n: usize| -> Vec<u8> {
+        let fill_bases = |scratch: &mut Vec<u8>, from: usize, n: usize| {
+            scratch.clear();
             if has_sequence {
-                seq[from..from + n].to_ascii_uppercase()
+                scratch.extend_from_slice(&seq[from..from + n]);
+                scratch.make_ascii_uppercase();
             } else {
-                vec![b'N'; n]
+                scratch.resize(n, b'N');
             }
         };
 
@@ -384,23 +398,56 @@ impl ContainerEncoder {
                 CigarKind::Match | CigarKind::SequenceMatch | CigarKind::SequenceMismatch => {
                     if has_sequence && verbatim {
                         feature(st, b'b', read_pos)?;
-                        st.prefixed(S::Bases, BASES_LEN_ID, &read_bases(read_pos - 1, n))?;
+                        fill_bases(scratch, read_pos - 1, n);
+                        st.prefixed(S::Bases, BASES_LEN_ID, scratch)?;
                     } else if has_sequence {
                         let bases = &seq[read_pos - 1..read_pos - 1 + n];
-                        for (k, &base) in bases.iter().enumerate() {
-                            let reference = windows.base(ref_id, ref_pos + k as i64);
-                            let base = base.to_ascii_uppercase();
-                            if base == reference {
-                                continue;
+                        let in_bounds_ref = window.and_then(|(wstart, ref_bases)| {
+                            let off = ref_pos
+                                .checked_sub(wstart)
+                                .and_then(|d| usize::try_from(d).ok())?;
+                            ref_bases.get(off..off.checked_add(n)?)
+                        });
+                        if let Some(ref_slice) = in_bounds_ref {
+                            for (k, (&base, &reference)) in bases.iter().zip(ref_slice).enumerate()
+                            {
+                                let base = base.to_ascii_uppercase();
+                                if base == reference {
+                                    continue;
+                                }
+                                let i = read_pos - 1 + k;
+                                if let Some(code) = self.matrix.code(reference, base) {
+                                    feature(st, b'X', i + 1)?;
+                                    st.byte(S::SubstitutionCode, code);
+                                } else {
+                                    feature(st, b'B', i + 1)?;
+                                    st.byte(S::Base, base);
+                                    st.byte(S::QualityScore, quality(i));
+                                }
                             }
-                            let i = read_pos - 1 + k;
-                            if let Some(code) = self.matrix.code(reference, base) {
-                                feature(st, b'X', i + 1)?;
-                                st.byte(S::SubstitutionCode, code);
-                            } else {
-                                feature(st, b'B', i + 1)?;
-                                st.byte(S::Base, base);
-                                st.byte(S::QualityScore, quality(i));
+                        } else {
+                            for (k, &base) in bases.iter().enumerate() {
+                                let reference = window
+                                    .and_then(|(wstart, ref_bases)| {
+                                        let off = (ref_pos + k as i64)
+                                            .checked_sub(wstart)
+                                            .and_then(|d| usize::try_from(d).ok())?;
+                                        ref_bases.get(off).copied()
+                                    })
+                                    .unwrap_or(b'N');
+                                let base = base.to_ascii_uppercase();
+                                if base == reference {
+                                    continue;
+                                }
+                                let i = read_pos - 1 + k;
+                                if let Some(code) = self.matrix.code(reference, base) {
+                                    feature(st, b'X', i + 1)?;
+                                    st.byte(S::SubstitutionCode, code);
+                                } else {
+                                    feature(st, b'B', i + 1)?;
+                                    st.byte(S::Base, base);
+                                    st.byte(S::QualityScore, quality(i));
+                                }
                             }
                         }
                     }
@@ -409,12 +456,14 @@ impl ContainerEncoder {
                 },
                 CigarKind::Insertion => {
                     feature(st, b'I', read_pos)?;
-                    st.terminated(S::Insertion, &read_bases(read_pos - 1, n));
+                    fill_bases(scratch, read_pos - 1, n);
+                    st.terminated(S::Insertion, scratch);
                     read_pos += n;
                 },
                 CigarKind::SoftClip => {
                     feature(st, b'S', read_pos)?;
-                    st.terminated(S::SoftClip, &read_bases(read_pos - 1, n));
+                    fill_bases(scratch, read_pos - 1, n);
+                    st.terminated(S::SoftClip, scratch);
                     read_pos += n;
                 },
                 CigarKind::Deletion => {

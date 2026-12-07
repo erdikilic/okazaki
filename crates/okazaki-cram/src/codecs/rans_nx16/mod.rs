@@ -23,6 +23,7 @@ pub(crate) use decode::decode;
 pub(crate) use decode::decode_limited;
 pub(super) use decode::{Pack, decode_stripes};
 pub(crate) use encode::encode;
+pub(super) use encode::pack;
 
 /// Flag: order-1 context model.
 pub const ORDER: u8 = 0x01;

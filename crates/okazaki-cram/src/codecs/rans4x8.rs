@@ -10,35 +10,58 @@ use crate::num::{eof, invalid_data, read_u8, read_u32_le, stream_size};
 
 const TF_SHIFT: u32 = 12;
 const TOTFREQ: u32 = 1 << TF_SHIFT;
+const TOTFREQ_MASK: u32 = TOTFREQ - 1;
 const RANS_BYTE_L: u32 = 1 << 23;
+const MISSING_CTX: u32 = u32::MAX;
 
-/// Symbol frequency table with a reverse lookup from cumulative frequency to symbol.
-struct Table {
-    freq: [u32; 256],
-    cum: [u32; 256],
-    lookup: Box<[u8; TOTFREQ as usize]>,
+/// Packs a rANS lookup entry into a single 32-bit word:
+/// - bits `0..8`: symbol byte (`0..=255`)
+/// - bits `8..20`: cumulative frequency (`0..=4095`)
+/// - bits `20..32`: `freq - 1` (`0..=4095`, representing `freq` in `1..=4096`)
+#[inline(always)]
+const fn pack_entry(sym: u8, cum: u32, freq: u32) -> u32 {
+    (sym as u32) | (cum << 8) | ((freq - 1) << 20)
 }
 
-impl Table {
-    fn empty() -> Self {
-        Self {
-            freq: [0; 256],
-            cum: [0; 256],
-            lookup: Box::new([0; TOTFREQ as usize]),
-        }
-    }
+#[inline(always)]
+const fn entry_sym(entry: u32) -> u8 {
+    entry as u8
+}
+
+#[inline(always)]
+const fn entry_cum(entry: u32) -> u32 {
+    (entry >> 8) & TOTFREQ_MASK
+}
+
+#[inline(always)]
+const fn entry_freq(entry: u32) -> u32 {
+    (entry >> 20) + 1
+}
+
+/// [`decode_limited`] with the global stream size limit.
+#[cfg(test)]
+pub(crate) fn decode(src: &[u8]) -> io::Result<Vec<u8>> {
+    decode_limited(src, crate::num::MAX_STREAM_SIZE)
 }
 
 /// Decodes a rANS 4x8 stream.
+///
+/// A stream that declares more than `max` decoded bytes is rejected before its output is
+/// allocated.
 ///
 /// # Errors
 ///
 /// Returns [`io::ErrorKind::InvalidData`] for an unknown order, inconsistent sizes or a malformed
 /// frequency table, and [`io::ErrorKind::UnexpectedEof`] for truncated input.
-pub(crate) fn decode(mut src: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn decode_limited(mut src: &[u8], max: usize) -> io::Result<Vec<u8>> {
     let order = read_u8(&mut src)?;
     let compressed_size = read_u32_le(&mut src)? as usize;
     let size = stream_size(read_u32_le(&mut src)? as usize)?;
+    if size > max {
+        return Err(invalid_data(format!(
+            "rANS 4x8 stream declares {size} bytes, more than the {max} expected"
+        )));
+    }
     if compressed_size > src.len() {
         return Err(eof("a rANS 4x8 stream"));
     }
@@ -55,13 +78,18 @@ pub(crate) fn decode(mut src: &[u8]) -> io::Result<Vec<u8>> {
     Ok(dst)
 }
 
-/// Reads one frequency table whose symbols are run-length encoded: after a symbol `s`, a next
-/// symbol of `s + 1` is followed by a count of further consecutive symbols that are implied.
-/// Each symbol may be listed once.
+/// Reads one frequency table into a 4096-entry flat packed lookup table.
 ///
-/// Frequencies sum to 4096, or to 4095 as older htscodecs encoders wrote them; as in htscodecs,
-/// the last slot of a 4095 table then repeats the symbol before it.
-fn read_table(src: &mut &[u8], table: &mut Table) -> io::Result<()> {
+/// Symbols are run-length encoded: after a symbol `s`, a next symbol of `s + 1` is followed by
+/// a count of further consecutive symbols that are implied. Each symbol may be listed once.
+///
+/// Frequencies sum to 4096, or to 4095 as htscodecs writes order-0 tables; the last slot then
+/// repeats the symbol before it, as in htscodecs.
+///
+/// In order-1 tables (`order1`) a frequency of 0 stands for 4096, as htscodecs
+/// `rans_uncompress_O1` reads it; in order-0 tables it lists a symbol with no slots.
+fn read_table_into(src: &mut &[u8], lookup: &mut [u32], order1: bool) -> io::Result<()> {
+    debug_assert_eq!(lookup.len(), TOTFREQ as usize);
     let mut rle = 0u8;
     let mut sym = read_u8(src)?;
     let mut x = 0u32;
@@ -71,20 +99,24 @@ fn read_table(src: &mut &[u8], table: &mut Table) -> io::Result<()> {
         if f >= 128 {
             f = ((f & 0x7f) << 8) | u32::from(read_u8(src)?);
         }
+        if f == 0 && order1 {
+            f = TOTFREQ;
+        }
         let s = usize::from(sym);
         if std::mem::replace(&mut seen[s], true) {
             return Err(invalid_data(format!(
                 "rANS 4x8 frequency table lists symbol {s} twice"
             )));
         }
-        table.freq[s] = f;
-        table.cum[s] = x;
         let end = x
             .checked_add(f)
             .filter(|&e| e <= TOTFREQ)
             .ok_or_else(|| invalid_data("rANS 4x8 frequencies exceed 4096"))?;
-        table.lookup[x as usize..end as usize].fill(sym);
-        x = end;
+        if f > 0 {
+            let entry = pack_entry(sym, x, f);
+            lookup[x as usize..end as usize].fill(entry);
+            x = end;
+        }
 
         if rle > 0 {
             rle -= 1;
@@ -105,8 +137,8 @@ fn read_table(src: &mut &[u8], table: &mut Table) -> io::Result<()> {
     match x {
         TOTFREQ => {},
         x if x == TOTFREQ - 1 => {
-            let last = table.lookup[x as usize - 1];
-            table.lookup[x as usize] = last;
+            let last = lookup[x as usize - 1];
+            lookup[x as usize] = last;
         },
         _ => {
             return Err(invalid_data(format!(
@@ -125,17 +157,21 @@ fn read_states<const N: usize>(src: &mut &[u8]) -> io::Result<[u32; N]> {
     Ok(states)
 }
 
-#[inline]
-fn step(table: &Table, state: &mut u32, src: &mut &[u8]) -> io::Result<u8> {
-    let m = *state & (TOTFREQ - 1);
-    let sym = table.lookup[m as usize];
-    let s = usize::from(sym);
-    if table.freq[s] == 0 {
-        return Err(invalid_data(
-            "rANS 4x8 state decodes to a zero-frequency symbol",
-        ));
-    }
-    *state = table.freq[s] * (*state >> TF_SHIFT) + m - table.cum[s];
+#[inline(always)]
+fn advance_state(lookup: &[u32], state: &mut u32) -> u8 {
+    let m = *state & TOTFREQ_MASK;
+    // SAFETY: `lookup` has length `TOTFREQ` (4096) and `m = *state & 4095 < 4096`.
+    let entry = unsafe { *lookup.get_unchecked(m as usize) };
+    // Initial states come straight from the stream, so the product can overflow on corrupt
+    // input; wrapping keeps such decodes panic-free in debug builds.
+    *state = entry_freq(entry)
+        .wrapping_mul(*state >> TF_SHIFT)
+        .wrapping_add(m - entry_cum(entry));
+    entry_sym(entry)
+}
+
+#[inline(always)]
+fn renorm_checked(state: &mut u32, src: &mut &[u8]) {
     while *state < RANS_BYTE_L {
         // Running out of input while renormalising is tolerated: valid streams only ever
         // consume bytes that the encoder flushed, and the final states need no further input.
@@ -147,27 +183,104 @@ fn step(table: &Table, state: &mut u32, src: &mut &[u8]) -> io::Result<u8> {
             None => break,
         }
     }
-    Ok(sym)
+}
+
+/// Renormalises a state that was `>= RANS_BYTE_L` prior to `advance_state`.
+///
+/// With `state >= 2^23` before stepping and `freq >= 1`, the post-step state is at least
+/// `2^11`, so at most two 8-bit refills restore `state >= 2^23`.
+///
+/// # Safety
+///
+/// `ptr` must be valid for reading at least 2 bytes (`ptr + 2 <= end`).
+#[inline(always)]
+unsafe fn renorm_fast(state: &mut u32, ptr: &mut *const u8) {
+    if *state < RANS_BYTE_L {
+        // SAFETY: Caller guarantees at least 2 readable bytes at `ptr`.
+        unsafe {
+            *state = (*state << 8) | u32::from(*(*ptr));
+            *ptr = (*ptr).add(1);
+            if *state < RANS_BYTE_L {
+                *state = (*state << 8) | u32::from(*(*ptr));
+                *ptr = (*ptr).add(1);
+            }
+        }
+    }
 }
 
 fn decode_order0(mut src: &[u8], dst: &mut [u8]) -> io::Result<()> {
-    let mut table = Table::empty();
-    read_table(&mut src, &mut table)?;
-    let mut states = read_states::<4>(&mut src)?;
-    for (i, d) in dst.iter_mut().enumerate() {
-        *d = step(&table, &mut states[i & 3], &mut src)?;
+    let mut table = [0u32; TOTFREQ as usize];
+    read_table_into(&mut src, &mut table, false)?;
+    let [mut s0, mut s1, mut s2, mut s3] = read_states::<4>(&mut src)?;
+
+    let mut pos = 0usize;
+    let fast_end = dst.len() & !3;
+
+    // Fast 4-way unrolled loop when all states satisfy the `>= RANS_BYTE_L` invariant and at
+    // least 8 input bytes remain (each lane consumes at most 2 bytes per step).
+    if s0 >= RANS_BYTE_L
+        && s1 >= RANS_BYTE_L
+        && s2 >= RANS_BYTE_L
+        && s3 >= RANS_BYTE_L
+        && src.len() >= 8
+    {
+        let base = src.as_ptr();
+        let mut ptr = base;
+        // SAFETY: Checked `src.len() >= 8` above.
+        let safe_end = unsafe { base.add(src.len() - 8) };
+        while pos < fast_end && ptr <= safe_end {
+            let b0 = advance_state(&table, &mut s0);
+            let b1 = advance_state(&table, &mut s1);
+            let b2 = advance_state(&table, &mut s2);
+            let b3 = advance_state(&table, &mut s3);
+            // SAFETY: `pos + 4 <= fast_end <= dst.len()`.
+            unsafe {
+                *dst.get_unchecked_mut(pos) = b0;
+                *dst.get_unchecked_mut(pos + 1) = b1;
+                *dst.get_unchecked_mut(pos + 2) = b2;
+                *dst.get_unchecked_mut(pos + 3) = b3;
+            }
+            // SAFETY: `ptr <= base + src.len() - 8`, so at least 8 bytes remain for 4 lanes
+            // that each consume at most 2 bytes.
+            unsafe {
+                renorm_fast(&mut s0, &mut ptr);
+                renorm_fast(&mut s1, &mut ptr);
+                renorm_fast(&mut s2, &mut ptr);
+                renorm_fast(&mut s3, &mut ptr);
+            }
+            pos += 4;
+        }
+        // SAFETY: `ptr` started at `base` and advanced within `src`.
+        let consumed = unsafe { ptr.offset_from(base) as usize };
+        src = &src[consumed..];
+    }
+
+    let mut states = [s0, s1, s2, s3];
+    for (i, d) in dst[pos..].iter_mut().enumerate() {
+        let state = &mut states[(pos + i) & 3];
+        *d = advance_state(&table, state);
+        renorm_checked(state, &mut src);
     }
     Ok(())
 }
 
 fn decode_order1(mut src: &[u8], dst: &mut [u8]) -> io::Result<()> {
-    let mut tables: Vec<Option<Table>> = (0..256).map(|_| None).collect();
+    let stride = TOTFREQ as usize;
+    let mut offsets = [MISSING_CTX; 256];
+    let mut data: Vec<u32> = Vec::new();
     let mut rle = 0u8;
     let mut ctx = read_u8(&mut src)?;
     loop {
-        let mut table = Table::empty();
-        read_table(&mut src, &mut table)?;
-        tables[usize::from(ctx)] = Some(table);
+        let c = usize::from(ctx);
+        let offset = if offsets[c] != MISSING_CTX {
+            offsets[c] as usize
+        } else {
+            let off = data.len();
+            data.resize(off + stride, 0);
+            offsets[c] = off as u32;
+            off
+        };
+        read_table_into(&mut src, &mut data[offset..offset + stride], true)?;
 
         if rle > 0 {
             rle -= 1;
@@ -186,23 +299,94 @@ fn decode_order1(mut src: &[u8], dst: &mut [u8]) -> io::Result<()> {
         }
     }
 
-    let mut states = read_states::<4>(&mut src)?;
+    let [mut s0, mut s1, mut s2, mut s3] = read_states::<4>(&mut src)?;
     let quarter = dst.len() / 4;
-    let mut ctxs = [0u8; 4];
+    let (mut c0, mut c1, mut c2, mut c3) = (0u8, 0u8, 0u8, 0u8);
     let missing = || invalid_data("rANS 4x8 order-1 context has no frequency table");
 
-    for i in 0..quarter {
+    let mut i = 0usize;
+    if s0 >= RANS_BYTE_L
+        && s1 >= RANS_BYTE_L
+        && s2 >= RANS_BYTE_L
+        && s3 >= RANS_BYTE_L
+        && src.len() >= 8
+    {
+        let base = src.as_ptr();
+        let mut ptr = base;
+        let safe_end = base.wrapping_add(src.len() - 8);
+        while i < quarter && ptr <= safe_end {
+            let o0 = offsets[usize::from(c0)];
+            let o1 = offsets[usize::from(c1)];
+            let o2 = offsets[usize::from(c2)];
+            let o3 = offsets[usize::from(c3)];
+            if (o0 | o1 | o2 | o3) == MISSING_CTX {
+                return Err(missing());
+            }
+            // SAFETY: Non-`MISSING_CTX` offsets are multiples of `stride` allocated inside `data`.
+            let (b0, b1, b2, b3) = unsafe {
+                let t0 = data.get_unchecked(o0 as usize..o0 as usize + stride);
+                let t1 = data.get_unchecked(o1 as usize..o1 as usize + stride);
+                let t2 = data.get_unchecked(o2 as usize..o2 as usize + stride);
+                let t3 = data.get_unchecked(o3 as usize..o3 as usize + stride);
+                (
+                    advance_state(t0, &mut s0),
+                    advance_state(t1, &mut s1),
+                    advance_state(t2, &mut s2),
+                    advance_state(t3, &mut s3),
+                )
+            };
+            // SAFETY: `i < quarter` so `3 * quarter + i < 4 * quarter <= dst.len()`.
+            unsafe {
+                *dst.get_unchecked_mut(i) = b0;
+                *dst.get_unchecked_mut(quarter + i) = b1;
+                *dst.get_unchecked_mut(2 * quarter + i) = b2;
+                *dst.get_unchecked_mut(3 * quarter + i) = b3;
+            }
+            c0 = b0;
+            c1 = b1;
+            c2 = b2;
+            c3 = b3;
+            // SAFETY: `ptr <= base + src.len() - 8`, so at least 8 bytes remain for 4 lanes
+            // that each consume at most 2 bytes.
+            unsafe {
+                renorm_fast(&mut s0, &mut ptr);
+                renorm_fast(&mut s1, &mut ptr);
+                renorm_fast(&mut s2, &mut ptr);
+                renorm_fast(&mut s3, &mut ptr);
+            }
+            i += 1;
+        }
+        // SAFETY: `ptr` started at `base` and advanced within `src`.
+        let consumed = unsafe { ptr.offset_from(base) as usize };
+        src = &src[consumed..];
+    }
+
+    let mut states = [s0, s1, s2, s3];
+    let mut ctxs = [c0, c1, c2, c3];
+    while i < quarter {
         for (j, (state, ctx)) in states.iter_mut().zip(&mut ctxs).enumerate() {
-            let table = tables[usize::from(*ctx)].as_ref().ok_or_else(missing)?;
-            let sym = step(table, state, &mut src)?;
+            let off = offsets[usize::from(*ctx)];
+            if off == MISSING_CTX {
+                return Err(missing());
+            }
+            let table = &data[off as usize..off as usize + stride];
+            let sym = advance_state(table, state);
+            renorm_checked(state, &mut src);
             dst[j * quarter + i] = sym;
             *ctx = sym;
         }
+        i += 1;
     }
+
     let (state, ctx) = (&mut states[3], &mut ctxs[3]);
     for d in &mut dst[4 * quarter..] {
-        let table = tables[usize::from(*ctx)].as_ref().ok_or_else(missing)?;
-        let sym = step(table, state, &mut src)?;
+        let off = offsets[usize::from(*ctx)];
+        if off == MISSING_CTX {
+            return Err(missing());
+        }
+        let table = &data[off as usize..off as usize + stride];
+        let sym = advance_state(table, state);
+        renorm_checked(state, &mut src);
         *d = sym;
         *ctx = sym;
     }
@@ -228,65 +412,127 @@ pub enum Order {
 pub(crate) fn encode(order: Order, src: &[u8]) -> io::Result<Vec<u8>> {
     let size = u32::try_from(src.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "rANS 4x8 input too large"))?;
-    let mut body = Vec::new();
+    let mut dst = Vec::with_capacity(9 + src.len() + 32);
+    dst.resize(9, 0);
     if !src.is_empty() {
         match order {
-            Order::Zero => encode_order0(src, &mut body),
-            Order::One => encode_order1(src, &mut body),
+            Order::Zero => encode_order0(src, &mut dst),
+            Order::One => encode_order1(src, &mut dst),
         }
     }
-    let mut dst = Vec::with_capacity(9 + body.len());
-    dst.push(match order {
+    let body_len = (dst.len() - 9) as u32;
+    dst[0] = match order {
         Order::Zero => 0,
         Order::One => 1,
-    });
-    dst.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    dst.extend_from_slice(&size.to_le_bytes());
-    dst.extend_from_slice(&body);
+    };
+    dst[1..5].copy_from_slice(&body_len.to_le_bytes());
+    dst[5..9].copy_from_slice(&size.to_le_bytes());
     Ok(dst)
 }
 
-/// Encoding parameters of one symbol.
+/// Precomputed encoding parameters for one symbol using an exact multiply-shift reciprocal
+/// over `state < 2^31`.
 #[derive(Debug, Clone, Copy, Default)]
 struct EncSymbol {
-    freq: u32,
-    start: u32,
+    x_max: u32,
+    rcp_freq: u32,
+    rcp_shift: u32,
+    bias: u32,
+    cmpl_freq: u32,
+}
+
+impl EncSymbol {
+    fn new(freq: u32, start: u32) -> Self {
+        if freq == 0 {
+            return Self::default();
+        }
+        let shift = 32 - (freq - 1).leading_zeros();
+        let rcp_shift = 31 + shift;
+        let rcp_freq = (((1u64 << rcp_shift) + u64::from(freq) - 1) / u64::from(freq)) as u32;
+        Self {
+            x_max: ((RANS_BYTE_L >> TF_SHIFT) << 8) * freq,
+            rcp_freq,
+            rcp_shift,
+            bias: start,
+            cmpl_freq: TOTFREQ - freq,
+        }
+    }
 }
 
 fn enc_symbols(freq: &[u32; 256]) -> [EncSymbol; 256] {
     let mut syms = [EncSymbol::default(); 256];
     let mut x = 0;
     for (s, &f) in syms.iter_mut().zip(freq) {
-        *s = EncSymbol { freq: f, start: x };
+        *s = EncSymbol::new(f, x);
         x += f;
     }
     syms
 }
 
-/// Encoder output, written back to front.
-struct Reversed(Vec<u8>);
+/// Encoder output written from back to front into a pre-allocated buffer.
+struct BackBuffer {
+    buf: Vec<u8>,
+    pos: usize,
+}
 
-impl Reversed {
+impl BackBuffer {
+    fn new(cap: usize) -> Self {
+        let cap = cap.max(64);
+        Self {
+            buf: vec![0u8; cap],
+            pos: cap,
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, extra: usize) {
+        let old_len = self.buf.len();
+        let used = old_len - self.pos;
+        let new_len = (old_len * 2).max(used + extra + 64);
+        let shift = new_len - old_len;
+        self.buf.resize(new_len, 0);
+        self.buf.copy_within(self.pos..old_len, self.pos + shift);
+        self.pos += shift;
+    }
+
+    #[inline]
+    fn push_u8(&mut self, b: u8) {
+        if self.pos == 0 {
+            self.grow(1);
+        }
+        self.pos -= 1;
+        self.buf[self.pos] = b;
+    }
+
+    #[inline]
+    fn push_u32_le(&mut self, v: u32) {
+        if self.pos < 4 {
+            self.grow(4);
+        }
+        self.pos -= 4;
+        self.buf[self.pos..self.pos + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
     #[inline]
     fn put(&mut self, state: &mut u32, sym: EncSymbol) {
-        let x_max = ((RANS_BYTE_L >> TF_SHIFT) << 8) * sym.freq;
-        while *state >= x_max {
-            self.0.push(*state as u8);
-            *state >>= 8;
+        let mut x = *state;
+        while x >= sym.x_max {
+            self.push_u8(x as u8);
+            x >>= 8;
         }
-        *state = ((*state / sym.freq) << TF_SHIFT) + (*state % sym.freq) + sym.start;
+        let q = ((u64::from(x) * u64::from(sym.rcp_freq)) >> sym.rcp_shift) as u32;
+        *state = x + sym.bias + q * sym.cmpl_freq;
     }
 
     /// Writes the final states so that they read back in order `states[0]`, `states[1]`, ...
     fn flush(&mut self, states: &[u32]) {
         for &s in states.iter().rev() {
-            self.0.extend_from_slice(&s.to_be_bytes());
+            self.push_u32_le(s);
         }
     }
 
-    fn append_to(mut self, dst: &mut Vec<u8>) {
-        self.0.reverse();
-        dst.extend_from_slice(&self.0);
+    fn append_to(&self, dst: &mut Vec<u8>) {
+        dst.extend_from_slice(&self.buf[self.pos..]);
     }
 }
 
@@ -343,7 +589,7 @@ fn encode_order0(src: &[u8], dst: &mut Vec<u8>) {
     write_table(&freq, dst);
     let syms = enc_symbols(&freq);
 
-    let mut out = Reversed(Vec::with_capacity(src.len() + 16));
+    let mut out = BackBuffer::new(src.len() + 32);
     let mut states = [RANS_BYTE_L; 4];
     for (i, &b) in src.iter().enumerate().rev() {
         out.put(&mut states[i & 3], syms[usize::from(b)]);
@@ -389,7 +635,7 @@ fn encode_order1(src: &[u8], dst: &mut Vec<u8>) {
     write_symbol_runs(|j| used[j], dst, |j, dst| write_table(&freqs[j], dst));
 
     let syms: Vec<[EncSymbol; 256]> = freqs.iter().map(enc_symbols).collect();
-    let mut out = Reversed(Vec::with_capacity(src.len() + 16));
+    let mut out = BackBuffer::new(src.len() + 32);
     let mut states = [RANS_BYTE_L; 4];
     // Reverse of the decoding order: the remainder first, then the quarters from the last index.
     for i in (4 * quarter..src.len()).rev() {
@@ -424,6 +670,19 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
+    /// In an order-1 table a zero frequency stands for 4096, as in htscodecs.
+    #[test]
+    fn order1_zero_frequency_reads_as_4096() {
+        // Context 0 lists symbol 65 with frequency 0; context 65 lists it with 4096.
+        let tables = [0, 65, 0x00, 0, 65, 65, 0x90, 0x00, 0, 0];
+        let body = [&tables[..], &[0, 0, 0x80, 0].repeat(4)].concat();
+        let mut src = vec![1];
+        src.extend((body.len() as u32).to_le_bytes());
+        src.extend(8u32.to_le_bytes());
+        src.extend(body);
+        assert_eq!(decode(&src).unwrap(), b"AAAAAAAA");
+    }
+
     #[test]
     fn incomplete_frequency_table_is_an_error() {
         // Single symbol 65 with frequency 100 (sum != 4096).
@@ -445,6 +704,31 @@ mod tests {
                     panic!("{order:?}, {} bytes: {e}", data.len());
                 });
                 assert!(unpacked == data, "{order:?}, {} bytes", data.len());
+            }
+        }
+    }
+
+    #[test]
+    fn reciprocal_matches_exact_division() {
+        for freq in 1..=TOTFREQ {
+            let start = TOTFREQ - freq;
+            let sym = EncSymbol::new(freq, start);
+            let max_x = sym.x_max - 1;
+            for x in [
+                0,
+                1,
+                freq - 1,
+                freq,
+                freq + 1,
+                max_x.saturating_sub(freq),
+                max_x.saturating_sub(1),
+                max_x,
+            ] {
+                let q = ((u64::from(x) * u64::from(sym.rcp_freq)) >> sym.rcp_shift) as u32;
+                assert_eq!(q, x / freq, "freq={freq}, x={x}");
+                let got = x + sym.bias + q * sym.cmpl_freq;
+                let expected = ((x / freq) << TF_SHIFT) + (x % freq) + start;
+                assert_eq!(got, expected, "freq={freq}, x={x}");
             }
         }
     }

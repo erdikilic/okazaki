@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.0 - 2026-12-07
+
+### Added
+
+  * `MultithreadedReader`, `MultithreadedWriter`, `par_for_each_container` (feature `rayon`,
+    default).
+  * `RefCacheReference` (`REF_CACHE`/`REF_PATH` as htslib resolves them), `MemoryReference`,
+    `SyncReferenceSource`.
+  * CRAM 3.1 encoders: arithmetic, fqzcomp, name tokeniser; `codecs::arith` flags.
+  * `IndexedReader::query_regions`; async `r#async::Reader` (feature `async`).
+
+### Changed
+
+  * CRAM 3.1 writers try the new codecs by default. `MultithreadedWriter` output is the same
+    across runs and pool sizes.
+  * New default features `libdeflate` and `rayon`.
+
+### Performance
+
+  * Faster rANS Nx16 (AVX2/NEON), fqzcomp, name tokeniser and slice decoding.
+
 ## 0.1.1 - 2026-12-07
 
 ### Added

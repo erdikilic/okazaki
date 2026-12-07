@@ -130,7 +130,7 @@ pub(crate) fn encode(src: &[u8], flags: u8) -> io::Result<Vec<u8>> {
 /// Packs data with at most 16 distinct symbols into 1, 2 or 4 bits per symbol, least significant
 /// bits first. Returns the sorted symbol map and the packed bytes, or `None` for more than 16
 /// symbols. A single symbol packs to no bytes.
-fn pack(src: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+pub(in crate::codecs) fn pack(src: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut present = [false; 256];
     for &b in src {
         present[usize::from(b)] = true;
@@ -203,37 +203,106 @@ fn rle(src: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((meta, literals))
 }
 
-/// Encoder output, written back to front in 16-bit words.
-struct Reversed(Vec<u8>);
+/// Precomputed encoding parameters for one symbol using an exact multiply-shift reciprocal
+/// over `state < 2^31`.
+#[derive(Debug, Clone, Copy, Default)]
+struct EncSymbol {
+    x_max: u32,
+    rcp_freq: u32,
+    rcp_shift: u32,
+    bias: u32,
+    cmpl_freq: u32,
+}
 
-impl Reversed {
-    #[inline]
-    fn put(&mut self, state: &mut u32, freq: u32, start: u32, bits: u32) {
-        let x_max = ((RANS_L >> bits) << 16) * freq;
-        if *state >= x_max {
-            self.0.extend_from_slice(&(*state as u16).to_be_bytes());
-            *state >>= 16;
+impl EncSymbol {
+    fn new(freq: u32, start: u32, bits: u32) -> Self {
+        if freq == 0 {
+            return Self::default();
         }
-        *state = ((*state / freq) << bits) + (*state % freq) + start;
-    }
-
-    fn finish(mut self, states: &[u32], dst: &mut Vec<u8>) {
-        for &s in states.iter().rev() {
-            self.0.extend_from_slice(&s.to_be_bytes());
+        let shift = 32 - (freq - 1).leading_zeros();
+        let rcp_shift = 31 + shift;
+        let rcp_freq = (((1u64 << rcp_shift) + u64::from(freq) - 1) / u64::from(freq)) as u32;
+        Self {
+            x_max: ((RANS_L >> bits) << 16) * freq,
+            rcp_freq,
+            rcp_shift,
+            bias: start,
+            cmpl_freq: (1u32 << bits) - freq,
         }
-        self.0.reverse();
-        dst.extend_from_slice(&self.0);
     }
 }
 
-fn cumulative(freq: &[u32; 256]) -> [u32; 256] {
-    let mut cum = [0u32; 256];
+fn enc_symbols(freq: &[u32; 256], bits: u32) -> [EncSymbol; 256] {
+    let mut syms = [EncSymbol::default(); 256];
     let mut x = 0;
-    for (c, &f) in cum.iter_mut().zip(freq) {
-        *c = x;
+    for (s, &f) in syms.iter_mut().zip(freq) {
+        *s = EncSymbol::new(f, x, bits);
         x += f;
     }
-    cum
+    syms
+}
+
+/// Encoder output written from back to front in 16-bit words into a pre-allocated buffer.
+struct BackBuffer {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl BackBuffer {
+    fn new(cap: usize) -> Self {
+        let cap = cap.max(64);
+        Self {
+            buf: vec![0u8; cap],
+            pos: cap,
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, extra: usize) {
+        let old_len = self.buf.len();
+        let used = old_len - self.pos;
+        let new_len = (old_len * 2).max(used + extra + 64);
+        let shift = new_len - old_len;
+        self.buf.resize(new_len, 0);
+        self.buf.copy_within(self.pos..old_len, self.pos + shift);
+        self.pos += shift;
+    }
+
+    #[inline]
+    fn push_u16_le(&mut self, v: u16) {
+        if self.pos < 2 {
+            self.grow(2);
+        }
+        self.pos -= 2;
+        self.buf[self.pos..self.pos + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn push_u32_le(&mut self, v: u32) {
+        if self.pos < 4 {
+            self.grow(4);
+        }
+        self.pos -= 4;
+        self.buf[self.pos..self.pos + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn put(&mut self, state: &mut u32, sym: EncSymbol) {
+        let mut x = *state;
+        if x >= sym.x_max {
+            self.push_u16_le(x as u16);
+            x >>= 16;
+        }
+        let q = ((u64::from(x) * u64::from(sym.rcp_freq)) >> sym.rcp_shift) as u32;
+        *state = x + sym.bias + q * sym.cmpl_freq;
+    }
+
+    fn finish(&mut self, states: &[u32], dst: &mut Vec<u8>) {
+        for &s in states.iter().rev() {
+            self.push_u32_le(s);
+        }
+        dst.extend_from_slice(&self.buf[self.pos..]);
+    }
 }
 
 /// Writes the alphabet of symbols for which `present` holds in the run-length encoded form read
@@ -254,15 +323,16 @@ fn encode_order0(src: &[u8], n: usize, dst: &mut Vec<u8>) {
     for &f in freq.iter().filter(|&&f| f > 0) {
         write_uint7(dst, f);
     }
-    let cum = cumulative(&freq);
+    let syms = enc_symbols(&freq, 12);
 
-    let mut out = Reversed(Vec::with_capacity(src.len() + 4 * n));
-    let mut states = vec![RANS_L; n];
+    let mut out = BackBuffer::new(src.len() + 4 * n + 16);
+    let mut states_buf = [RANS_L; 32];
+    let states = &mut states_buf[..n];
+    let mask = n - 1;
     for (i, &b) in src.iter().enumerate().rev() {
-        let s = usize::from(b);
-        out.put(&mut states[i % n], freq[s], cum[s], 12);
+        out.put(&mut states[i & mask], syms[usize::from(b)]);
     }
-    out.finish(&states, dst);
+    out.finish(states, dst);
 }
 
 /// Writes order-1 frequency tables (compressed with order 0 when that is smaller), the
@@ -334,12 +404,13 @@ fn encode_order1(src: &[u8], n: usize, dst: &mut Vec<u8>) {
         dst.extend_from_slice(&table);
     }
 
-    let cums: Vec<[u32; 256]> = freqs.iter().map(cumulative).collect();
-    let mut out = Reversed(Vec::with_capacity(src.len() + 4 * n));
-    let mut states = vec![RANS_L; n];
-    let put = |out: &mut Reversed, state: &mut u32, i: usize| {
+    let syms: Vec<[EncSymbol; 256]> = freqs.iter().map(|f| enc_symbols(f, BITS)).collect();
+    let mut out = BackBuffer::new(src.len() + 4 * n + 16);
+    let mut states_buf = [RANS_L; 32];
+    let states = &mut states_buf[..n];
+    let put = |out: &mut BackBuffer, state: &mut u32, i: usize| {
         let (ctx, s) = (context(i), usize::from(src[i]));
-        out.put(state, freqs[ctx][s], cums[ctx][s], BITS);
+        out.put(state, syms[ctx][s]);
     };
     for i in (n * chunk..src.len()).rev() {
         put(&mut out, &mut states[n - 1], i);
@@ -349,5 +420,5 @@ fn encode_order1(src: &[u8], n: usize, dst: &mut Vec<u8>) {
             put(&mut out, &mut states[j], j * chunk + i);
         }
     }
-    out.finish(&states, dst);
+    out.finish(states, dst);
 }

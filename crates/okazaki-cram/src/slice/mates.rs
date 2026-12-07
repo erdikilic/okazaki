@@ -5,14 +5,14 @@ use std::io;
 
 use okazaki_sam::Flags;
 
-use super::Pending;
-use crate::num::invalid_data;
+use super::{Pending, SliceArena};
+use crate::num::{invalid_data, push_i64};
 use crate::record::Record;
 
 /// Reference span of a record for template length calculation, as computed from its features.
-fn alignment_end(record: &Record, p: &Pending) -> Option<i64> {
+fn alignment_end(record: &Record, p: &Pending, arena: &SliceArena) -> Option<i64> {
     let start = i64::from(record.alignment_start?);
-    start.checked_add(p.reference_span().max(1) - 1)
+    start.checked_add(p.reference_span(arena).max(1) - 1)
 }
 
 /// Links records whose mates follow in the same slice, fills in mate fields and template lengths,
@@ -23,6 +23,7 @@ fn alignment_end(record: &Record, p: &Pending) -> Option<i64> {
 pub(super) fn resolve_mates(
     records: &mut [Record],
     pending: &[Pending],
+    arena: &SliceArena,
     counter: i64,
     prefix: &[u8],
 ) -> io::Result<()> {
@@ -52,6 +53,7 @@ pub(super) fn resolve_mates(
     }
 
     let mut named: Vec<bool> = pending.iter().map(|p| p.has_name).collect();
+    let mut chain_buf: Vec<usize> = Vec::new();
     for i in 0..n {
         if !named[i] {
             let name = &mut records[i].name;
@@ -59,21 +61,30 @@ pub(super) fn resolve_mates(
             name.extend_from_slice(prefix);
             name.push(b':');
             let id = counter.wrapping_add(i as i64).wrapping_add(1);
-            name.extend_from_slice(id.to_string().as_bytes());
+            push_i64(name, id);
             named[i] = true;
         }
-        if next[i].is_none() {
+        let Some(first_mate) = next[i] else {
             continue;
-        }
+        };
 
-        // Walk the chain i -> j -> ... -> last; each record takes the fields of its successor
-        // and the last takes the fields of the first.
-        let mut chain = vec![i];
-        let mut j = i;
-        while let Some(k) = next[j] {
-            chain.push(k);
-            j = k;
-        }
+        // Fast path for the common 2-read pair; longer chains reuse `chain_buf`.
+        let pair;
+        let chain: &[usize] = if next[first_mate].is_none() {
+            pair = [i, first_mate];
+            &pair
+        } else {
+            chain_buf.clear();
+            chain_buf.push(i);
+            let mut j = first_mate;
+            chain_buf.push(j);
+            while let Some(k) = next[j] {
+                chain_buf.push(k);
+                j = k;
+            }
+            &chain_buf
+        };
+
         for w in 0..chain.len() {
             let (a, b) = (chain[w], chain[(w + 1) % chain.len()]);
             let (mate_flags, mate_ref, mate_start) = (
@@ -92,17 +103,18 @@ pub(super) fn resolve_mates(
             r.mate_reference_id = mate_ref;
             r.mate_alignment_start = mate_start;
         }
-        let name = records[i].name.clone();
         for &k in &chain[1..] {
             if !named[k] {
-                records[k].name.clone_from(&name);
+                let (left, right) = records.split_at_mut(k);
+                right[0].name.clone_from(&left[i].name);
                 named[k] = true;
             }
         }
 
-        let span = template_span(&chain, records, pending);
-        for &k in &chain {
-            records[k].template_length = span.map_or(0, |s| s.signed(&records[k], &pending[k]));
+        let span = template_span(chain, records, pending, arena);
+        for &k in chain {
+            records[k].template_length =
+                span.map_or(0, |s| s.signed(&records[k], &pending[k], arena));
             next[k] = None;
         }
     }
@@ -121,8 +133,8 @@ struct TemplateSpan {
 impl TemplateSpan {
     /// Positive for the leftmost segment; ties at the leftmost start are broken by the segment
     /// whose end is not the rightmost, and then by the first-segment flag.
-    fn signed(&self, record: &Record, p: &Pending) -> i32 {
-        let positive = match (record.alignment_start, alignment_end(record, p)) {
+    fn signed(&self, record: &Record, p: &Pending, arena: &SliceArena) -> i32 {
+        let positive = match (record.alignment_start, alignment_end(record, p, arena)) {
             (Some(start), Some(end)) if i64::from(start) == self.min_start => {
                 if self.min_start_count == 1 || end < self.max_end {
                     true
@@ -140,14 +152,19 @@ impl TemplateSpan {
 
 /// Template span of a chain of segments, or `None` if any is unmapped, lacks a position, or
 /// lies on a different reference than the first.
-fn template_span(chain: &[usize], records: &[Record], pending: &[Pending]) -> Option<TemplateSpan> {
+fn template_span(
+    chain: &[usize],
+    records: &[Record],
+    pending: &[Pending],
+    arena: &SliceArena,
+) -> Option<TemplateSpan> {
     let first = &records[chain[0]];
     if first.flags.is_unmapped() {
         return None;
     }
     let ref_id = first.reference_id?;
     let mut min_start = i64::from(first.alignment_start?);
-    let mut max_end = alignment_end(first, &pending[chain[0]])?;
+    let mut max_end = alignment_end(first, &pending[chain[0]], arena)?;
     let (mut min_start_count, mut max_end_count) = (1, 1);
     for &k in &chain[1..] {
         let r = &records[k];
@@ -155,7 +172,7 @@ fn template_span(chain: &[usize], records: &[Record], pending: &[Pending]) -> Op
             return None;
         }
         let start = i64::from(r.alignment_start?);
-        let end = alignment_end(r, &pending[k])?;
+        let end = alignment_end(r, &pending[k], arena)?;
         if start < min_start {
             min_start = start;
             min_start_count = 1;
@@ -202,7 +219,8 @@ mod tests {
             },
             Pending::default(),
         ];
-        let err = resolve_mates(&mut records, &pending, 0, b"cram").unwrap_err();
+        let arena = SliceArena::default();
+        let err = resolve_mates(&mut records, &pending, &arena, 0, b"cram").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
@@ -223,20 +241,26 @@ mod tests {
             },
         ];
         // All-soft-clipped reads have reference_span() == 0; alignment_end uses max(1) -> 100.
+        let arena = SliceArena {
+            features: vec![(1, Feature::SoftClip(0, 5)), (1, Feature::SoftClip(0, 5))],
+            bytes: Vec::new(),
+        };
         let pending = vec![
             Pending {
                 read_length: 5,
                 mate_distance: Some(0),
-                features: vec![(1, Feature::SoftClip(0, 5))],
+                features_start: 0,
+                features_len: 1,
                 ..Pending::default()
             },
             Pending {
                 read_length: 5,
-                features: vec![(1, Feature::SoftClip(0, 5))],
+                features_start: 1,
+                features_len: 1,
                 ..Pending::default()
             },
         ];
-        resolve_mates(&mut records, &pending, i64::MAX, b"cram").unwrap();
+        resolve_mates(&mut records, &pending, &arena, i64::MAX, b"cram").unwrap();
         assert_eq!(records[0].template_length, 1);
         assert_eq!(records[1].template_length, -1);
     }

@@ -4,6 +4,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use okazaki_core::Region;
 use okazaki_sam::Header;
@@ -11,7 +12,7 @@ use okazaki_sam::Header;
 use crate::crai;
 use crate::reader::{Reader, Records};
 use crate::record::Record;
-use crate::reference::ReferenceSource;
+use crate::reference::{ReferenceSource, SyncReferenceSource};
 
 /// A CRAM reader with random access through a `.crai` index.
 ///
@@ -112,6 +113,11 @@ impl<R> IndexedReader<R> {
         self.inner.set_reference(source);
     }
 
+    /// Sets a thread-safe shared source of reference bases; see [`Reader::set_shared_reference`].
+    pub fn set_shared_reference(&mut self, source: Arc<dyn SyncReferenceSource>) {
+        self.inner.set_shared_reference(source);
+    }
+
     /// Returns the sequential reader, for its settings.
     pub fn get_ref(&self) -> &Reader<R> {
         &self.inner
@@ -169,25 +175,8 @@ impl<R: Read + Seek> IndexedReader<R> {
     /// been called or the region names a sequence missing from the header. The iterator yields
     /// the errors listed for [`Reader::read_record`] and any seek error.
     pub fn query(&mut self, region: &Region) -> io::Result<Query<'_, R>> {
-        let reference_id = self
-            .inner
-            .require_header()?
-            .references()
-            .iter()
-            .position(|r| r.name == region.name().as_bytes())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "reference sequence {} is not in the CRAM header",
-                        region.name()
-                    ),
-                )
-            })?;
-        let start = u32::try_from(region.start()).unwrap_or(u32::MAX);
-        let end = region
-            .end()
-            .map_or(u32::MAX, |e| u32::try_from(e).unwrap_or(u32::MAX));
+        let header = self.inner.require_header()?;
+        let (reference_id, start, end) = resolve_region(header, region)?;
         let entries = dedup(self.index.query(reference_id, start, end));
         Ok(Query::new(
             &mut self.inner,
@@ -198,6 +187,83 @@ impl<R: Read + Seek> IndexedReader<R> {
                 end,
             },
         ))
+    }
+
+    /// Returns the records overlapping any region in `regions`, in ascending file order and
+    /// without duplicates.
+    ///
+    /// Every region is resolved against the header, matching CRAI slices across all regions are
+    /// deduplicated by `(container_offset, slice_offset)` and sorted in ascending file order so
+    /// each slice is decoded at most once. Records overlapping multiple regions (including
+    /// overlapping input regions or long reads spanning multiple regions) are yielded once.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::io::Cursor;
+    ///
+    /// use okazaki_cram::{IndexedReader, Record, Region, Writer};
+    /// use okazaki_sam::{CigarKind, CigarOp, Flags, Header};
+    ///
+    /// let mut header = Header::new();
+    /// header.add_reference("chr1", 10_000)?;
+    /// header.add_reference("chr2", 10_000)?;
+    /// let mut writer = Writer::new(Vec::new());
+    /// writer.write_header(&header)?;
+    /// for (name, ref_id, start, len) in [
+    ///     ("long_read", 0, 100, 400),
+    ///     ("other", 0, 5_000, 50),
+    ///     ("chr2_read", 1, 200, 20),
+    /// ] {
+    ///     writer.write_record(&Record {
+    ///         name: name.as_bytes().to_vec(),
+    ///         flags: Flags::empty(),
+    ///         reference_id: Some(ref_id),
+    ///         alignment_start: Some(start),
+    ///         mapping_quality: Some(60),
+    ///         cigar: vec![CigarOp::new(CigarKind::Match, len)],
+    ///         sequence: vec![b'A'; len as usize],
+    ///         ..Record::default()
+    ///     })?;
+    /// }
+    /// let (cram, index) = writer.finish_with_index()?;
+    ///
+    /// let mut reader = IndexedReader::new(Cursor::new(cram), index);
+    /// reader.read_header()?;
+    /// let regions: Vec<Region> = ["chr2:190-250", "chr1:100-150", "chr1:350-450"]
+    ///     .iter()
+    ///     .map(|s| s.parse())
+    ///     .collect::<Result<_, _>>()?;
+    /// let names: Vec<Vec<u8>> = reader
+    ///     .query_regions(&regions)?
+    ///     .map(|r| r.map(|record| record.name))
+    ///     .collect::<std::io::Result<_>>()?;
+    /// assert_eq!(names, [b"long_read".to_vec(), b"chr2_read".to_vec()]);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if [`read_header`](Self::read_header) has not
+    /// been called or any region names a sequence missing from the header. The returned iterator
+    /// yields the errors listed for [`Reader::read_record`] and any seek error.
+    pub fn query_regions(&mut self, regions: &[Region]) -> io::Result<MultiQuery<'_, R>> {
+        let header = self.inner.require_header()?;
+        let mut raw_intervals = Vec::with_capacity(regions.len());
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        for region in regions {
+            let (reference_id, start, end) = resolve_region(header, region)?;
+            raw_intervals.push((reference_id, start, end));
+            for entry in self.index.query(reference_id, start, end) {
+                if seen.insert((entry.container_offset, entry.slice_offset)) {
+                    entries.push(*entry);
+                }
+            }
+        }
+        entries.sort_unstable_by_key(|e| (e.container_offset, e.slice_offset));
+        let intervals = merge_intervals(raw_intervals);
+        Ok(MultiQuery::new(&mut self.inner, entries, intervals))
     }
 
     /// Returns the unplaced unmapped records (no reference and no position), decoding only the
@@ -212,6 +278,59 @@ impl<R: Read + Seek> IndexedReader<R> {
         let entries = dedup(self.index.query_unmapped());
         Ok(Query::new(&mut self.inner, entries, Target::Unmapped))
     }
+}
+
+/// Resolves `region` against `header` into `(reference_id, 1-based inclusive start, end)`.
+fn resolve_region(header: &Header, region: &Region) -> io::Result<(usize, u32, u32)> {
+    let reference_id = header
+        .references()
+        .iter()
+        .position(|r| r.name == region.name().as_bytes())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "reference sequence {} is not in the CRAM header",
+                    region.name()
+                ),
+            )
+        })?;
+    let start = u32::try_from(region.start()).unwrap_or(u32::MAX);
+    let end = region
+        .end()
+        .map_or(u32::MAX, |e| u32::try_from(e).unwrap_or(u32::MAX));
+    Ok((reference_id, start, end))
+}
+
+/// Sorts `(reference_id, start, end)` 1-based inclusive intervals and merges overlapping or
+/// adjacent intervals on the same reference.
+fn merge_intervals(mut raw: Vec<(usize, u32, u32)>) -> Vec<(usize, u32, u32)> {
+    raw.sort_unstable();
+    let mut merged: Vec<(usize, u32, u32)> = Vec::with_capacity(raw.len());
+    for (ref_id, start, end) in raw {
+        if let Some(last) = merged.last_mut()
+            && last.0 == ref_id
+            && start <= last.2.saturating_add(1)
+        {
+            last.2 = last.2.max(end);
+        } else {
+            merged.push((ref_id, start, end));
+        }
+    }
+    merged
+}
+
+/// Returns `true` if `record` overlaps any interval in sorted, disjoint `intervals`.
+fn record_matches_any(intervals: &[(usize, u32, u32)], record: &Record) -> bool {
+    let (Some(ref_id), Some(rstart)) = (record.reference_id, record.alignment_start) else {
+        return false;
+    };
+    let rend = record.alignment_end().unwrap_or(rstart);
+    let idx =
+        intervals.partition_point(|&(id, _, end)| id < ref_id || (id == ref_id && end < rstart));
+    intervals
+        .get(idx)
+        .is_some_and(|&(id, start, _)| id == ref_id && start <= rend)
 }
 
 /// Keeps the first index line of each slice; slices holding several references have one line
@@ -312,9 +431,71 @@ impl<R: Read + Seek> Iterator for Query<'_, R> {
     }
 }
 
+/// Iterator over the union of records overlapping any requested region, returned by
+/// [`IndexedReader::query_regions`].
+///
+/// Yields owned [`Record`]s in ascending file order without duplicates, decoding each matching
+/// CRAI slice at most once. No further items are yielded after an error.
+#[derive(Debug)]
+pub struct MultiQuery<'a, R> {
+    reader: &'a mut Reader<R>,
+    entries: Vec<crai::Record>,
+    next_entry: usize,
+    intervals: Vec<(usize, u32, u32)>,
+    buffer: VecDeque<Record>,
+    decoded: Vec<Record>,
+}
+
+impl<'a, R> MultiQuery<'a, R> {
+    fn new(
+        reader: &'a mut Reader<R>,
+        entries: Vec<crai::Record>,
+        intervals: Vec<(usize, u32, u32)>,
+    ) -> Self {
+        Self {
+            reader,
+            entries,
+            next_entry: 0,
+            intervals,
+            buffer: VecDeque::new(),
+            decoded: Vec::new(),
+        }
+    }
+}
+
+impl<R: Read + Seek> Iterator for MultiQuery<'_, R> {
+    type Item = io::Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(record) = self.buffer.pop_front() {
+                return Some(Ok(record));
+            }
+            let entry = *self.entries.get(self.next_entry)?;
+            self.next_entry += 1;
+            self.decoded.clear();
+            if let Err(e) = self.reader.decode_indexed_slice(&entry, &mut self.decoded) {
+                self.next_entry = self.entries.len();
+                return Some(Err(e));
+            }
+            let intervals = &self.intervals;
+            self.buffer.extend(
+                self.decoded
+                    .drain(..)
+                    .filter(|r| record_matches_any(intervals, r)),
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
+    use okazaki_sam::{CigarKind, CigarOp, Flags};
+
     use super::*;
+    use crate::WriterBuilder;
 
     #[test]
     fn dedup_preserves_order_and_drops_duplicate_slices() {
@@ -338,5 +519,98 @@ mod tests {
             .map(|r| (r.container_offset, r.slice_offset, r.reference_id))
             .collect();
         assert_eq!(keys, [(100, 10, 0), (200, 20, 0), (300, 30, 0)]);
+    }
+
+    fn make_record(name: &str, ref_id: usize, start: u32, len: u32) -> Record {
+        Record {
+            name: name.as_bytes().to_vec(),
+            flags: Flags::empty(),
+            reference_id: Some(ref_id),
+            alignment_start: Some(start),
+            mapping_quality: Some(60),
+            cigar: vec![CigarOp::new(CigarKind::Match, len)],
+            sequence: vec![b'A'; len as usize],
+            ..Record::default()
+        }
+    }
+
+    #[test]
+    fn query_regions_handles_overlapping_multi_contig_empty_and_long_spanning_reads() {
+        let mut header = Header::new();
+        header.add_reference("chr1", 50_000).unwrap();
+        header.add_reference("chr2", 50_000).unwrap();
+        header.add_reference("chr3", 50_000).unwrap();
+
+        // Write small slices (2 records per slice) across multiple containers and contigs.
+        let mut writer = WriterBuilder::new()
+            .set_records_per_slice(2)
+            .set_slices_per_container(1)
+            .build_from_writer(Vec::new())
+            .unwrap();
+        writer.write_header(&header).unwrap();
+
+        let input = [
+            make_record("c1_early", 0, 50, 20),       // 50..=69
+            make_record("c1_long_span", 0, 100, 500), // 100..=599 (spans two disjoint regions)
+            make_record("c1_mid", 0, 1_000, 50),      // 1000..=1049
+            make_record("c1_late", 0, 10_000, 50),    // 10000..=10049
+            make_record("c2_a", 1, 200, 30),          // 200..=229
+            make_record("c2_b", 1, 5_000, 40),        // 5000..=5039
+        ];
+        for r in &input {
+            writer.write_record(r).unwrap();
+        }
+        let (cram, index) = writer.finish_with_index().unwrap();
+
+        let mut reader = IndexedReader::new(Cursor::new(cram), index);
+        // Header required even for empty region list.
+        assert_eq!(
+            reader.query_regions(&[]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        reader.read_header().unwrap();
+
+        // Empty region list returns no records.
+        let empty: Vec<Record> = reader
+            .query_regions(&[])
+            .unwrap()
+            .collect::<io::Result<_>>()
+            .unwrap();
+        assert!(empty.is_empty());
+
+        // Unknown contig rejected.
+        let bad: Region = "chrUnknown:1-100".parse().unwrap();
+        assert_eq!(
+            reader.query_regions(&[bad]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Overlapping regions on chr1 + long read spanning two disjoint regions + multi-contig
+        // in reverse order + empty region on chr3.
+        let regions: Vec<Region> = [
+            "chr3:1-1000",      // empty contig
+            "chr2:210-250",     // matches c2_a
+            "chr1:550-650",     // overlaps tail of c1_long_span
+            "chr1:100-200",     // overlaps head of c1_long_span
+            "chr1:120-180",     // nested inside chr1:100-200
+            "chr1:9000-9500",   // empty gap on chr1
+            "chr1:10020-10030", // matches c1_late
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+
+        let query = reader.query_regions(&regions).unwrap();
+        // Verify candidate slices are strictly ascending and deduplicated.
+        for w in query.entries.windows(2) {
+            assert!(
+                (w[0].container_offset, w[0].slice_offset)
+                    < (w[1].container_offset, w[1].slice_offset)
+            );
+        }
+        let names: Vec<String> = query
+            .map(|r| String::from_utf8(r.unwrap().name).unwrap())
+            .collect();
+        assert_eq!(names, ["c1_long_span", "c1_late", "c2_a"]);
     }
 }

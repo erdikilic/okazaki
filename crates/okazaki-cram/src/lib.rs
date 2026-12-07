@@ -34,9 +34,10 @@
 //!
 //! # Threads
 //!
-//! Reading and writing run on the calling thread: CRAM containers are decoded and encoded one
-//! after another. [`Reader`] and [`Writer`] are [`Send`] when their inner reader or writer is,
-//! so a file can be read or written on a thread of its own.
+//! [`Reader`] and [`Writer`] run on the calling thread and are [`Send`] when their inner reader or
+//! writer is. With the `rayon` feature (enabled by default), `MultithreadedReader` and
+//! `MultithreadedWriter` decode and encode CRAM containers in parallel across a Rayon thread
+//! pool while preserving strict stream order.
 //!
 //! # Examples
 //!
@@ -149,13 +150,23 @@
 //!
 //! # Feature flags
 //!
-//! The crate has no cargo features.
+//! - `libdeflate` (default): uses `libdeflater` for faster gzip block compression and
+//!   decompression, falling back to `flate2` / `zlib-rs` when disabled.
+//! - `rayon` (default): enables `MultithreadedReader` and `MultithreadedWriter` backed by `rayon`
+//!   and `crossbeam-channel`.
+//! - `async`: enables the `async` module, an asynchronous CRAM reader on Tokio.
 
+#[cfg(feature = "async")]
+pub mod r#async;
 pub mod codecs;
 mod compression_header;
 mod container;
 pub mod crai;
 mod indexed_reader;
+#[cfg(feature = "rayon")]
+mod mt_reader;
+#[cfg(feature = "rayon")]
+mod mt_writer;
 mod num;
 pub mod reader;
 pub mod record;
@@ -164,9 +175,15 @@ mod slice;
 pub mod writer;
 
 pub use container::FileDefinition;
-pub use indexed_reader::{IndexedReader, Query};
+pub use indexed_reader::{IndexedReader, MultiQuery, Query};
+#[cfg(feature = "rayon")]
+pub use mt_reader::{MultithreadedReader, MultithreadedRecords};
+#[cfg(feature = "rayon")]
+pub use mt_writer::MultithreadedWriter;
 pub use okazaki_core::Region;
 pub use reader::{Reader, ReaderBuilder, Records};
 pub use record::Record;
-pub use reference::ReferenceSource;
+pub use reference::{
+    MemoryReference, MutexReference, RefCacheReference, ReferenceSource, SyncReferenceSource,
+};
 pub use writer::{ReferenceMode, Version, Writer, WriterBuilder};

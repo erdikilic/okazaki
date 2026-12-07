@@ -8,14 +8,14 @@
 //! | id | method                            | decoder                  | encoder                     |
 //! |----|-----------------------------------|--------------------------|-----------------------------|
 //! | 0  | raw                               | yes                      | [`Encoder::Raw`]            |
-//! | 1  | gzip                              | `flate2`                 | [`Encoder::Gzip`]           |
+//! | 1  | gzip                              | `libdeflater` / `flate2` | [`Encoder::Gzip`]           |
 //! | 2  | bzip2                             | `bzip2` (pure Rust)      | [`Encoder::Bzip2`]          |
 //! | 3  | lzma (xz container)               | `lzma-rust2` (pure Rust) | [`Encoder::Lzma`]           |
 //! | 4  | rANS 4x8, orders 0 and 1          | yes                      | [`Encoder::Rans4x8`]        |
 //! | 5  | rANS Nx16, all flags              | yes                      | [`Encoder::RansNx16`]       |
-//! | 6  | adaptive arithmetic coder         | yes                      | none                        |
-//! | 7  | fqzcomp quality codec             | yes                      | none                        |
-//! | 8  | name tokeniser (tok3)             | yes                      | none                        |
+//! | 6  | adaptive arithmetic coder         | yes                      | [`Encoder::Arith`]          |
+//! | 7  | fqzcomp quality codec             | yes                      | [`Encoder::Fqzcomp`]        |
+//! | 8  | name tokeniser (tok3)             | yes                      | [`Encoder::NameTokeniser`]  |
 //!
 //! # Example
 //!
@@ -35,7 +35,7 @@ use std::io::{self, Read, Write};
 
 use crate::num::{MAX_PREALLOC_BYTES, invalid_data, stream_size};
 
-mod arith;
+pub mod arith;
 mod fqzcomp;
 #[cfg(test)]
 mod htscodecs_tests;
@@ -107,7 +107,7 @@ impl From<CompressionMethod> for u8 {
 ///
 /// `raw_size` is the uncompressed size recorded in the block header. The decoded data must have
 /// exactly this length, except for fqzcomp and name tokeniser streams, which record their own
-/// size.
+/// size and may decode to at most `raw_size` bytes.
 ///
 /// # Errors
 ///
@@ -119,9 +119,8 @@ pub(crate) fn decompress(
     src: &[u8],
     raw_size: usize,
 ) -> io::Result<Vec<u8>> {
-    // fqzcomp and name tokeniser streams record their own decoded size, and some writers store
-    // the compressed size in the block header instead, so only the other methods are checked
-    // against `raw_size`.
+    // fqzcomp and name tokeniser streams record their own decoded size, which htslib uses in
+    // place of `raw_size`; here `raw_size` bounds it, and the other methods must match it.
     let self_sized = matches!(
         method,
         CompressionMethod::Fqzcomp | CompressionMethod::NameTokenizer
@@ -139,18 +138,16 @@ pub(crate) fn decompress(
             }
             src.to_vec()
         },
-        CompressionMethod::Gzip => {
-            read_all(flate2::read::MultiGzDecoder::new(src), raw_size, "gzip")?
-        },
+        CompressionMethod::Gzip => decompress_gzip(src, raw_size)?,
         CompressionMethod::Bzip2 => {
             read_all(bzip2::read::MultiBzDecoder::new(src), raw_size, "bzip2")?
         },
         CompressionMethod::Lzma => read_all(lzma_rust2::XzReader::new(src, true), raw_size, "xz")?,
-        CompressionMethod::Rans4x8 => rans4x8::decode(src)?,
+        CompressionMethod::Rans4x8 => rans4x8::decode_limited(src, raw_size)?,
         CompressionMethod::RansNx16 => rans_nx16::decode_limited(src, raw_size, raw_size)?,
         CompressionMethod::Arith => arith::decode_limited(src, raw_size, raw_size)?,
-        CompressionMethod::Fqzcomp => fqzcomp::decode(src)?,
-        CompressionMethod::NameTokenizer => tok3::decode(src)?,
+        CompressionMethod::Fqzcomp => fqzcomp::decode_limited(src, raw_size)?,
+        CompressionMethod::NameTokenizer => tok3::decode_limited(src, raw_size)?,
         CompressionMethod::Other(n) => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -169,8 +166,7 @@ pub(crate) fn decompress(
 
 /// A block compression method with its parameters, for writing.
 ///
-/// Encoders exist for the CRAM 3.0 methods and for rANS Nx16; the other CRAM 3.1 methods
-/// (arithmetic coder, fqzcomp, name tokeniser) are decoded only.
+/// Covers all CRAM 3.0 and CRAM 3.1 block compression methods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Encoder {
@@ -186,6 +182,13 @@ pub enum Encoder {
     Rans4x8(rans4x8::Order),
     /// rANS Nx16 (CRAM 3.1) with the given format flags, the constants of [`rans_nx16`].
     RansNx16(u8),
+    /// Adaptive arithmetic coder (CRAM 3.1) with the given format flags, the constants of
+    /// [`arith`].
+    Arith(u8),
+    /// fqzcomp quality score codec (CRAM 3.1, used on quality score blocks).
+    Fqzcomp,
+    /// Name tokeniser codec (CRAM 3.1, used on read name blocks).
+    NameTokeniser,
 }
 
 impl Encoder {
@@ -198,12 +201,18 @@ impl Encoder {
             Self::Lzma(_) => CompressionMethod::Lzma,
             Self::Rans4x8(_) => CompressionMethod::Rans4x8,
             Self::RansNx16(_) => CompressionMethod::RansNx16,
+            Self::Arith(_) => CompressionMethod::Arith,
+            Self::Fqzcomp => CompressionMethod::Fqzcomp,
+            Self::NameTokeniser => CompressionMethod::NameTokenizer,
         }
     }
 
     /// Returns `true` for methods that CRAM 3.0 files may use.
     pub(crate) fn is_cram_3_0(self) -> bool {
-        !matches!(self, Self::RansNx16(_))
+        !matches!(
+            self,
+            Self::RansNx16(_) | Self::Arith(_) | Self::Fqzcomp | Self::NameTokeniser
+        )
     }
 }
 
@@ -229,15 +238,7 @@ pub(crate) fn compress(encoder: Encoder, src: &[u8]) -> io::Result<Vec<u8>> {
     };
     match encoder {
         Encoder::Raw => Ok(src.to_vec()),
-        Encoder::Gzip(n) => {
-            let n = level(n, 9)?;
-            let mut enc = flate2::write::GzEncoder::new(
-                Vec::with_capacity(src.len() / 3 + 32),
-                flate2::Compression::new(n),
-            );
-            enc.write_all(src)?;
-            enc.finish()
-        },
+        Encoder::Gzip(n) => compress_gzip(src, level(n, 9)?),
         Encoder::Bzip2(n) => {
             let n = level(n, 9)?.max(1);
             let mut enc = bzip2::write::BzEncoder::new(
@@ -256,7 +257,91 @@ pub(crate) fn compress(encoder: Encoder, src: &[u8]) -> io::Result<Vec<u8>> {
             enc.finish()
         },
         Encoder::Rans4x8(order) => rans4x8::encode(order, src),
-        Encoder::RansNx16(flags) => rans_nx16::encode(src, flags),
+        Encoder::RansNx16(flags) => rans_nx16::encode(src, flags & !rans_nx16::NOSZ),
+        Encoder::Arith(flags) => arith::encode(src, flags & !arith::NOSZ),
+        Encoder::NameTokeniser => tok3::encode(src),
+        Encoder::Fqzcomp => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "fqzcomp encoding requires per-read quality lengths",
+        )),
+    }
+}
+
+/// Compresses a quality score block with fqzcomp given the per-read quality lengths.
+pub(crate) fn compress_fqzcomp(src: &[u8], read_lengths: &[usize]) -> io::Result<Vec<u8>> {
+    fqzcomp::encode(src, read_lengths)
+}
+
+fn decompress_gzip(src: &[u8], raw_size: usize) -> io::Result<Vec<u8>> {
+    #[cfg(feature = "libdeflate")]
+    {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static DECOMPRESSOR: RefCell<libdeflater::Decompressor> =
+                RefCell::new(libdeflater::Decompressor::new());
+        }
+
+        if raw_size <= MAX_PREALLOC_BYTES {
+            let mut dst = vec![0u8; raw_size];
+            let res = DECOMPRESSOR.with(|cell| cell.borrow_mut().gzip_decompress(src, &mut dst));
+            match res {
+                Ok(n) if n == raw_size => return Ok(dst),
+                Ok(_) => {
+                    // Multi-member gzip stream or short output; fall back to streaming decoder.
+                },
+                Err(libdeflater::DecompressionError::InsufficientSpace) => {
+                    return Err(invalid_data(format!(
+                        "gzip block output exceeds declared size of {raw_size} bytes"
+                    )));
+                },
+                Err(libdeflater::DecompressionError::BadData) => {
+                    return Err(invalid_data("invalid gzip block"));
+                },
+            }
+        }
+    }
+    read_all(flate2::read::MultiGzDecoder::new(src), raw_size, "gzip")
+}
+
+fn compress_gzip(src: &[u8], level: u32) -> io::Result<Vec<u8>> {
+    #[cfg(feature = "libdeflate")]
+    {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static COMPRESSOR: RefCell<Option<(u32, libdeflater::Compressor)>> =
+                const { RefCell::new(None) };
+        }
+
+        COMPRESSOR.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let comp = match guard.as_mut() {
+                Some((cached_level, comp)) if *cached_level == level => comp,
+                _ => {
+                    let lvl = libdeflater::CompressionLvl::new(level as i32).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "invalid gzip level")
+                    })?;
+                    &mut guard.insert((level, libdeflater::Compressor::new(lvl))).1
+                },
+            };
+            let bound = comp.gzip_compress_bound(src.len());
+            let mut dst = vec![0u8; bound];
+            let n = comp
+                .gzip_compress(src, &mut dst)
+                .map_err(|e| io::Error::other(format!("gzip compression failed: {e:?}")))?;
+            dst.truncate(n);
+            Ok(dst)
+        })
+    }
+    #[cfg(not(feature = "libdeflate"))]
+    {
+        let mut enc = flate2::write::GzEncoder::new(
+            Vec::with_capacity(src.len() / 3 + 32),
+            flate2::Compression::new(level),
+        );
+        enc.write_all(src)?;
+        enc.finish()
     }
 }
 
@@ -386,6 +471,10 @@ mod tests {
             Encoder::Rans4x8(rans4x8::Order::One),
             Encoder::RansNx16(0),
             Encoder::RansNx16(rans_nx16::ORDER | rans_nx16::X32),
+            Encoder::Arith(0),
+            Encoder::Arith(arith::ORDER),
+            Encoder::Arith(arith::RLE),
+            Encoder::Arith(arith::PACK),
         ];
         for data in test_data::inputs() {
             for encoder in encoders {
@@ -395,6 +484,16 @@ mod tests {
                 assert!(unpacked == data, "{encoder:?}, {} bytes", data.len());
             }
         }
+
+        // Top-level CRAM blocks always embed their uncompressed length even if NOSZ is requested.
+        let sample = b"ACGTACGTACGTACGTACGTACGTACGTACGT";
+        let rans_packed = compress(Encoder::RansNx16(rans_nx16::NOSZ), sample).unwrap();
+        assert_eq!(rans_packed[0] & rans_nx16::NOSZ, 0);
+        assert_eq!(rans_nx16::decode(&rans_packed, 0).unwrap(), sample);
+
+        let arith_packed = compress(Encoder::Arith(arith::NOSZ), sample).unwrap();
+        assert_eq!(arith_packed[0] & arith::NOSZ, 0);
+        assert_eq!(arith::decode(&arith_packed, 0).unwrap(), sample);
     }
 
     #[test]
@@ -430,5 +529,48 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// A rANS 4x8 stream whose header declares more bytes than the block is rejected before
+    /// its output is allocated or decoded.
+    #[test]
+    fn rans4x8_size_is_checked_before_decoding() {
+        // Order 0, symbol 65 with frequency 4096 and four states at the lower bound: every
+        // symbol costs no input, so the 21-byte body decodes to any length.
+        let body = [&[65, 0x90, 0x00, 0][..], &[0, 0, 0x80, 0].repeat(4)].concat();
+        let mut src = vec![0];
+        src.extend((body.len() as u32).to_le_bytes());
+        src.extend((1u32 << 30).to_le_bytes());
+        src.extend(body);
+        let err = decompress(CompressionMethod::Rans4x8, &src, 8).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("more than the 8"), "{err}");
+    }
+
+    /// fqzcomp and name tokeniser streams may not decode to more bytes than the block header
+    /// declares; fewer are accepted, as htslib uses the size the stream records.
+    #[test]
+    fn self_sized_streams_are_bounded_by_raw_size() {
+        let quals: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 40) as u8).collect();
+        let fqz = compress_fqzcomp(&quals, &[100; 10]).unwrap();
+        let names: Vec<u8> = (0..100u32)
+            .flat_map(|i| format!("read:{i}\0").into_bytes())
+            .collect();
+        let tok = compress(Encoder::NameTokeniser, &names).unwrap();
+        for (method, packed, data) in [
+            (CompressionMethod::Fqzcomp, &fqz, &quals),
+            (CompressionMethod::NameTokenizer, &tok, &names),
+        ] {
+            let n = data.len();
+            assert_eq!(&decompress(method, packed, n).unwrap(), data, "{method:?}");
+            assert_eq!(
+                &decompress(method, packed, n + 1).unwrap(),
+                data,
+                "{method:?}"
+            );
+            let err = decompress(method, packed, n - 1).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{method:?}");
+            assert!(err.to_string().contains("more than"), "{method:?}: {err}");
+        }
     }
 }

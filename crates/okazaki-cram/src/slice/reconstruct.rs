@@ -3,11 +3,12 @@
 
 use std::io;
 
-use okazaki_sam::{CigarKind, CigarOp};
+use okazaki_sam::{CigarKind, CigarOp, Tag};
 
 use super::md_nm::MdNm;
 use super::{
-    CF_NO_SEQUENCE, CF_QUALITY_AS_ARRAY, DEFAULT_QUALITY, Feature, Pending, ReferenceWindows,
+    CF_NO_SEQUENCE, CF_QUALITY_AS_ARRAY, CF_TAG_NO_MD, CF_TAG_NO_NM, DEFAULT_QUALITY, Feature,
+    Pending, SliceArena, window_base,
 };
 use crate::num::invalid_data;
 use crate::record::Record;
@@ -17,7 +18,8 @@ use crate::record::Record;
 pub(super) fn finish_record(
     record: &mut Record,
     p: &mut Pending,
-    windows: &ReferenceWindows,
+    arena: &SliceArena,
+    window: Option<(i64, &[u8])>,
     matrix: &crate::compression_header::SubstitutionMatrix,
     reference_length: Option<i64>,
 ) -> io::Result<()> {
@@ -31,7 +33,8 @@ pub(super) fn finish_record(
         return Ok(());
     }
 
-    let arena = &p.arena;
+    let features = p.features(arena);
+    let arena_bytes = &arena.bytes;
     let with_sequence = p.cram_flags & CF_NO_SEQUENCE == 0;
     let mut seq = if with_sequence {
         vec![b'N'; rl]
@@ -40,7 +43,7 @@ pub(super) fn finish_record(
     };
     // Reads that store scores for some bases only give the other bases a default score; reads
     // without any stored score have none (`*`).
-    let has_scores = p.features.iter().any(|(_, f)| {
+    let has_scores = features.iter().any(|(_, f)| {
         matches!(
             f,
             Feature::ReadBase(..) | Feature::QualityScore(_) | Feature::Scores(..)
@@ -75,11 +78,23 @@ pub(super) fn finish_record(
         Ok(())
     };
 
-    let ref_id = record.reference_id;
     let mut ref_pos = i64::from(record.alignment_start.unwrap_or(0));
     let mut md_nm = reference_length
         .filter(|_| with_sequence && ref_pos > 0)
-        .map(|len| MdNm::new(windows, ref_id, len));
+        .and_then(|len| {
+            let mut want_md = p.tag_flags & CF_TAG_NO_MD == 0;
+            let mut want_nm = p.tag_flags & CF_TAG_NO_NM == 0;
+            if want_md || want_nm {
+                for (t, _) in &record.aux {
+                    if *t == Tag::from(*b"MD") {
+                        want_md = false;
+                    } else if *t == Tag::from(*b"NM") {
+                        want_nm = false;
+                    }
+                }
+            }
+            (want_md || want_nm).then(|| MdNm::new(window, len, want_md, want_nm))
+        });
     // 1-based position of the next read base.
     let mut read_pos = 1usize;
     let range_err = || invalid_data("read feature lies outside the read");
@@ -94,9 +109,23 @@ pub(super) fn finish_record(
 
     let copy_ref = |seq: &mut Vec<u8>, read_pos: usize, ref_pos: i64, n: usize| -> io::Result<()> {
         let range = check_span(read_pos, n)?;
-        if with_sequence {
-            for (k, d) in seq[range].iter_mut().enumerate() {
-                *d = windows.base(ref_id, ref_pos + k as i64);
+        if with_sequence && let Some((wstart, bases)) = window {
+            let dst = &mut seq[range];
+            let rel = ref_pos.saturating_sub(wstart);
+            let lead = if rel < 0 {
+                usize::try_from(rel.unsigned_abs()).unwrap_or(n).min(n)
+            } else {
+                0
+            };
+            let woff = if rel > 0 {
+                usize::try_from(rel).unwrap_or(bases.len())
+            } else {
+                0
+            };
+            let avail = bases.len().saturating_sub(woff);
+            let copy_len = (n - lead).min(avail);
+            if copy_len > 0 {
+                dst[lead..lead + copy_len].copy_from_slice(&bases[woff..woff + copy_len]);
             }
         }
         Ok(())
@@ -116,7 +145,7 @@ pub(super) fn finish_record(
         }
     };
 
-    for &(fpos, f) in &p.features {
+    for &(fpos, f) in features {
         if fpos > rl + 1 {
             return Err(range_err());
         }
@@ -129,7 +158,7 @@ pub(super) fn finish_record(
                     continue;
                 },
                 Feature::Scores(s, n) => {
-                    set_qual(&mut qual_from_features, fpos.max(1), &arena[s..s + n]);
+                    set_qual(&mut qual_from_features, fpos.max(1), &arena_bytes[s..s + n]);
                     continue;
                 },
                 Feature::HardClip(n) => {
@@ -168,7 +197,7 @@ pub(super) fn finish_record(
             Feature::Substitution(code) => {
                 let range = check_span(read_pos, 1)?;
                 if with_sequence {
-                    let r = windows.base(ref_id, ref_pos);
+                    let r = window_base(window, ref_pos);
                     seq[range.start] = matrix.read_base(r, code);
                 }
                 if let Some(m) = &mut md_nm {
@@ -179,7 +208,7 @@ pub(super) fn finish_record(
                 ref_pos = ref_pos.saturating_add(1);
             },
             Feature::Bases(s, n) => {
-                let bytes = &arena[s..s + n];
+                let bytes = &arena_bytes[s..s + n];
                 copy_bytes(&mut seq, read_pos, bytes)?;
                 if let Some(m) = &mut md_nm {
                     m.bases(ref_pos, n);
@@ -189,7 +218,7 @@ pub(super) fn finish_record(
                 ref_pos = ref_pos.saturating_add(n as i64);
             },
             Feature::Insertion(s, n) => {
-                copy_bytes(&mut seq, read_pos, &arena[s..s + n])?;
+                copy_bytes(&mut seq, read_pos, &arena_bytes[s..s + n])?;
                 if let Some(m) = &mut md_nm {
                     m.insertion(n);
                 }
@@ -205,7 +234,7 @@ pub(super) fn finish_record(
                 read_pos += 1;
             },
             Feature::SoftClip(s, n) => {
-                copy_bytes(&mut seq, read_pos, &arena[s..s + n])?;
+                copy_bytes(&mut seq, read_pos, &arena_bytes[s..s + n])?;
                 push_op(CigarKind::SoftClip, n)?;
                 read_pos += n;
             },
@@ -223,7 +252,9 @@ pub(super) fn finish_record(
             Feature::Padding(n) => push_op(CigarKind::Pad, n as usize)?,
             Feature::HardClip(n) => push_op(CigarKind::HardClip, n as usize)?,
             Feature::QualityScore(q) => set_qual(&mut qual_from_features, read_pos, &[q]),
-            Feature::Scores(s, n) => set_qual(&mut qual_from_features, read_pos, &arena[s..s + n]),
+            Feature::Scores(s, n) => {
+                set_qual(&mut qual_from_features, read_pos, &arena_bytes[s..s + n]);
+            },
         }
     }
     if read_pos <= rl {
@@ -236,7 +267,7 @@ pub(super) fn finish_record(
     }
     if let Some(m) = md_nm {
         let at = record.aux.len() - usize::from(p.read_group_appended);
-        m.finish(&mut record.aux, at, p.tag_flags);
+        m.finish(&mut record.aux, at);
     }
 
     record.cigar = cigar;
@@ -254,8 +285,6 @@ pub(super) fn finish_record(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
     use crate::compression_header::SubstitutionMatrix;
 
@@ -266,19 +295,21 @@ mod tests {
             alignment_start: Some(1),
             ..Record::default()
         };
+        let arena = SliceArena {
+            features: vec![(1, Feature::Deletion(u32::MAX)), (1, Feature::Deletion(1))],
+            bytes: Vec::new(),
+        };
         let mut p = Pending {
             read_length: 4,
-            features: vec![(1, Feature::Deletion(u32::MAX)), (1, Feature::Deletion(1))],
+            features_start: 0,
+            features_len: 2,
             ..Pending::default()
-        };
-        let windows = ReferenceWindows {
-            windows: HashMap::new(),
-            embedded: None,
         };
         let err = finish_record(
             &mut record,
             &mut p,
-            &windows,
+            &arena,
+            None,
             &SubstitutionMatrix::default(),
             None,
         )

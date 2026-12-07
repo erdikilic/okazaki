@@ -2,22 +2,25 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::sync::Arc;
 
+#[cfg(feature = "rayon")]
 use okazaki_sam::{AuxValueBuf, CigarKind, Header, Tag};
 
+use super::blocks::BlockHint;
 use super::{CodecChooser, ReferenceMode};
 use crate::codecs::Encoder;
-use crate::compression_header::{DataSeries, SubstitutionMatrix};
+use crate::compression_header::{DataSeries, SubstitutionMatrix, TagKey};
 use crate::container::ContentType;
 use crate::num::write_itf8;
 use crate::record::Record;
-use crate::reference::ReferenceSource;
+use crate::slice::ReferenceAccess;
 
 mod compression;
 mod mates;
 mod slice;
 
-use compression::{TagDictionary, tag_value};
+use compression::{TagDictionary, inspect_tag_value};
 use slice::{finish_slice_header, layout};
 
 const CF_QUALITY_AS_ARRAY: i32 = 0x1;
@@ -45,6 +48,8 @@ fn series_id(s: DataSeries) -> i32 {
 struct Streams {
     series: Vec<Vec<u8>>,
     tags: BTreeMap<i32, Vec<u8>>,
+    /// Per-record byte lengths appended to the `QualityScore` stream, for `fqzcomp`.
+    qs_lengths: Vec<usize>,
 }
 
 impl Streams {
@@ -52,6 +57,7 @@ impl Streams {
         Self {
             series: vec![Vec::new(); STREAM_COUNT],
             tags: BTreeMap::new(),
+            qs_lengths: Vec::new(),
         }
     }
 
@@ -114,15 +120,15 @@ pub(super) struct EncodedBlock {
 
 /// Reference range covered by a slice on one reference, for the index.
 #[derive(Debug)]
-pub(super) struct IndexSpan {
-    pub(super) reference_id: i32,
-    pub(super) alignment_start: i64,
-    pub(super) alignment_span: i64,
+pub(crate) struct IndexSpan {
+    pub(crate) reference_id: i32,
+    pub(crate) alignment_start: i64,
+    pub(crate) alignment_span: i64,
 }
 
 /// A container ready to be written.
 #[derive(Debug)]
-pub(super) struct EncodedContainer {
+pub(crate) struct EncodedContainer {
     /// Decompressed compression header block.
     pub(super) compression_header: Vec<u8>,
     pub(super) slices: Vec<EncodedSlice>,
@@ -148,23 +154,18 @@ struct Windows {
 }
 
 impl Windows {
-    /// Returns the upper-case reference base at 1-based `pos`, or `N` where none is available,
-    /// as the decoder sees it.
+    /// Resolves the reference window `(start_1based, bases)` for `reference_id`.
     #[inline]
-    fn base(&self, reference_id: Option<usize>, pos: i64) -> u8 {
-        reference_id
-            .and_then(|id| self.windows.get(&id))
-            .and_then(|(start, bases)| bases.get(usize::try_from(pos - start).ok()?))
-            .copied()
-            .unwrap_or(b'N')
+    fn window_for(&self, reference_id: Option<usize>) -> Option<(i64, &[u8])> {
+        let (start, bases) = self.windows.get(&reference_id?)?;
+        Some((*start, bases.as_slice()))
     }
 }
 
-/// Encodes containers; holds the settings and state that persist across containers.
-pub(super) struct ContainerEncoder {
-    reference_names: Vec<Vec<u8>>,
+/// Encodes containers; holds immutable settings shared across containers.
+pub(crate) struct ContainerEncoder {
+    header: Arc<Header>,
     read_groups: HashMap<Vec<u8>, i32>,
-    reference: Option<Box<dyn ReferenceSource>>,
     mode: ReferenceMode,
     read_names: bool,
     matrix: SubstitutionMatrix,
@@ -223,26 +224,34 @@ fn is_mapped(record: &Record) -> bool {
     !record.flags.is_unmapped()
 }
 
+/// Uncompressed per-slice streams and container metadata ready for block compression.
+struct EncodedStreams {
+    slices: Vec<EncodedSlice>,
+    raw: Vec<Streams>,
+    block_ids: Vec<i32>,
+    compression_header: Vec<u8>,
+}
+
+/// One external block compression job for parallel container encoding.
+#[cfg(feature = "rayon")]
+struct BlockTask {
+    slice_idx: usize,
+    block_idx: usize,
+    id: i32,
+    data: Vec<u8>,
+    qs_lengths: Vec<usize>,
+}
+
 impl ContainerEncoder {
-    pub(super) fn new(
-        header: &Header,
-        reference: Option<Box<dyn ReferenceSource>>,
-        mode: ReferenceMode,
-        read_names: bool,
-    ) -> Self {
+    pub(crate) fn new(header: Arc<Header>, mode: ReferenceMode, read_names: bool) -> Self {
         let read_groups = header
             .read_groups()
             .enumerate()
             .filter_map(|(i, rg)| Some((rg.get(b"ID")?.to_vec(), i as i32)))
             .collect();
         Self {
-            reference_names: header.references().iter().map(|r| r.name.clone()).collect(),
+            header,
             read_groups,
-            reference: if mode == ReferenceMode::None {
-                None
-            } else {
-                reference
-            },
             mode,
             read_names,
             matrix: SubstitutionMatrix::default(),
@@ -250,7 +259,7 @@ impl ContainerEncoder {
     }
 
     /// Slices with an embedded reference hold one reference only.
-    pub(super) fn allows_multi_reference_slices(&self) -> bool {
+    pub(crate) fn allows_multi_reference_slices(&self) -> bool {
         self.mode != ReferenceMode::Embedded
     }
 
@@ -258,14 +267,14 @@ impl ContainerEncoder {
         &self,
         record: &Record,
         tags: &mut TagDictionary,
-        buf: &mut Vec<u8>,
+        keys: &mut Vec<TagKey>,
     ) -> io::Result<Prepared> {
-        if record.name.contains(&0) {
+        if memchr::memchr(0, &record.name).is_some() {
             return Err(invalid_input(
                 "record name contains an embedded NUL byte".to_owned(),
             ));
         }
-        if record.sequence.contains(&0) {
+        if memchr::memchr(0, &record.sequence).is_some() {
             return Err(invalid_input(format!(
                 "record {}: sequence contains an embedded NUL byte",
                 String::from_utf8_lossy(&record.name)
@@ -305,10 +314,11 @@ impl ContainerEncoder {
             read_group = i;
             aux = rest;
         }
-        let mut keys = Vec::with_capacity(aux.len());
+        keys.clear();
+        keys.reserve(aux.len());
         for (tag, value) in aux {
-            let key = tag_value(*tag, value, buf)?;
-            tags.observe(key, buf);
+            let (key, layout) = inspect_tag_value(*tag, value)?;
+            tags.observe_layout(key, layout);
             keys.push(key);
         }
         Ok(Prepared {
@@ -320,9 +330,17 @@ impl ContainerEncoder {
     }
 
     /// Fetches the reference bases needed by the mapped records of a slice.
-    fn fetch_windows(&mut self, records: &[Record], prepared: &[Prepared]) -> io::Result<Windows> {
+    fn fetch_windows(
+        &self,
+        reference: &mut Option<ReferenceAccess<'_>>,
+        records: &[Record],
+        prepared: &[Prepared],
+    ) -> io::Result<Windows> {
         let mut windows = Windows::default();
-        let Some(source) = self.reference.as_deref_mut() else {
+        if self.mode == ReferenceMode::None {
+            return Ok(windows);
+        }
+        let Some(source) = reference.as_mut() else {
             return Ok(windows);
         };
         let mut ranges: BTreeMap<usize, (i64, i64)> = BTreeMap::new();
@@ -341,8 +359,9 @@ impl ContainerEncoder {
         }
         for (id, (start, end)) in ranges {
             let mut bases = Vec::new();
-            source.fetch(
-                &self.reference_names[id],
+            source.fetch_with_header(
+                &self.header,
+                id,
                 (start - 1) as u64,
                 end as u64,
                 &mut bases,
@@ -353,23 +372,25 @@ impl ContainerEncoder {
         Ok(windows)
     }
 
-    /// Encodes the slices of one container.
-    pub(super) fn encode(
-        &mut self,
+    /// Encodes the records of each slice into raw byte streams and resolves container-wide block
+    /// ids and the compression header.
+    fn encode_streams(
+        &self,
+        reference: &mut Option<ReferenceAccess<'_>>,
         slices: &[(&[Record], bool)],
         record_counter: i64,
-        chooser: &mut CodecChooser,
-    ) -> io::Result<EncodedContainer> {
+    ) -> io::Result<EncodedStreams> {
         let mut tags = TagDictionary::default();
-        let mut buf = Vec::new();
+        let mut keys = Vec::new();
         let mut prepared = Vec::with_capacity(slices.len());
         for (records, _) in slices {
             let p = records
                 .iter()
-                .map(|r| self.prepare(r, &mut tags, &mut buf))
+                .map(|r| self.prepare(r, &mut tags, &mut keys))
                 .collect::<io::Result<Vec<_>>>()?;
             prepared.push(p);
         }
+        let mut buf = Vec::new();
 
         // Alignment starts are stored as deltas when no delta within a slice is negative.
         let deltas = slices.iter().zip(&prepared).all(|((records, multi), p)| {
@@ -384,8 +405,9 @@ impl ContainerEncoder {
         let mut raw = Vec::with_capacity(slices.len());
         let mut counter = record_counter;
         for ((records, multi), p) in slices.iter().zip(&prepared) {
-            let (slice, streams) =
-                self.encode_slice(records, *multi, p, &tags, deltas, counter, &mut buf)?;
+            let (slice, streams) = self.encode_slice(
+                reference, records, *multi, p, &tags, deltas, counter, &mut buf,
+            )?;
             counter += records.len() as i64;
             encoded.push(slice);
             raw.push(streams);
@@ -423,7 +445,32 @@ impl ContainerEncoder {
         }
         tag_ids.sort_unstable();
         block_ids.extend_from_slice(&tag_ids);
+        let compression_header = self.compression_header(&series, &tags, &tag_ids, deltas)?;
+        Ok(EncodedStreams {
+            slices: encoded,
+            raw,
+            block_ids,
+            compression_header,
+        })
+    }
 
+    /// Encodes the slices of one container sequentially.
+    pub(crate) fn encode(
+        &self,
+        mut reference: Option<ReferenceAccess<'_>>,
+        slices: &[(&[Record], bool)],
+        record_counter: i64,
+        chooser: &mut CodecChooser,
+    ) -> io::Result<EncodedContainer> {
+        let EncodedStreams {
+            slices: mut encoded,
+            raw,
+            block_ids,
+            compression_header,
+        } = self.encode_streams(&mut reference, slices, record_counter)?;
+
+        let rn_id = series_id(DataSeries::ReadName);
+        let qs_id = series_id(DataSeries::QualityScore);
         for (slice, mut streams) in encoded.iter_mut().zip(raw) {
             let mut blocks = vec![EncodedBlock {
                 encoder: Encoder::Raw,
@@ -438,7 +485,14 @@ impl ContainerEncoder {
                 } else {
                     streams.tags.remove(&id).unwrap_or_default()
                 };
-                let (encoder, packed) = chooser.compress(id, &data)?;
+                let hint = if id == rn_id {
+                    BlockHint::ReadNames
+                } else if id == qs_id {
+                    BlockHint::QualityScores(&streams.qs_lengths)
+                } else {
+                    BlockHint::Generic
+                };
+                let (encoder, packed) = chooser.compress(id, hint, &data)?;
                 blocks.push(EncodedBlock {
                     encoder,
                     content_type: ContentType::ExternalData,
@@ -454,10 +508,122 @@ impl ContainerEncoder {
             finish_slice_header(slice)?;
         }
 
-        let compression_header = self.compression_header(&series, &tags, &tag_ids, deltas)?;
         Ok(EncodedContainer {
             compression_header,
             slices: encoded,
         })
+    }
+
+    /// Encodes the slices of one container, compressing external blocks in parallel on the
+    /// current Rayon thread pool.
+    ///
+    /// A block uses the codec `learned` holds for its content ID; a block without one, or smaller
+    /// than the trial threshold, tries every candidate. Also returns, in block order, the codec
+    /// chosen by each non-empty block that tried every candidate.
+    #[cfg(feature = "rayon")]
+    pub(crate) fn encode_parallel(
+        &self,
+        mut reference: Option<ReferenceAccess<'_>>,
+        slices: &[(&[Record], bool)],
+        record_counter: i64,
+        candidates: &[Encoder],
+        learned: &HashMap<i32, Encoder>,
+    ) -> io::Result<(EncodedContainer, Vec<(i32, Encoder)>)> {
+        use rayon::prelude::*;
+
+        let EncodedStreams {
+            slices: mut encoded,
+            raw,
+            block_ids,
+            compression_header,
+        } = self.encode_streams(&mut reference, slices, record_counter)?;
+
+        let rn_id = series_id(DataSeries::ReadName);
+        let qs_id = series_id(DataSeries::QualityScore);
+        let mut tasks: Vec<BlockTask> = Vec::with_capacity(raw.len() * block_ids.len());
+        for (slice_idx, mut streams) in raw.into_iter().enumerate() {
+            let mut qs_lengths = std::mem::take(&mut streams.qs_lengths);
+            for (block_idx, &id) in block_ids.iter().enumerate() {
+                let data = if id < STREAM_COUNT as i32 {
+                    std::mem::take(&mut streams.series[id as usize])
+                } else {
+                    streams.tags.remove(&id).unwrap_or_default()
+                };
+                let lengths = if id == qs_id {
+                    std::mem::take(&mut qs_lengths)
+                } else {
+                    Vec::new()
+                };
+                tasks.push(BlockTask {
+                    slice_idx,
+                    block_idx,
+                    id,
+                    data,
+                    qs_lengths: lengths,
+                });
+            }
+        }
+
+        let compressed: Vec<(usize, usize, i32, bool, EncodedBlock)> = tasks
+            .into_par_iter()
+            .map(|task| {
+                let learned = learned.get(&task.id).map(|&encoder| (encoder, 0));
+                let hint = if task.id == rn_id {
+                    BlockHint::ReadNames
+                } else if task.id == qs_id {
+                    BlockHint::QualityScores(&task.qs_lengths)
+                } else {
+                    BlockHint::Generic
+                };
+                let (encoder, packed, retried) =
+                    CodecChooser::compress_with_candidates(candidates, learned, hint, &task.data)?;
+                let block = EncodedBlock {
+                    encoder,
+                    content_type: ContentType::ExternalData,
+                    content_id: task.id,
+                    raw_size: task.data.len(),
+                    data: packed,
+                };
+                Ok((task.slice_idx, task.block_idx, task.id, retried, block))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+
+        let mut per_slice: Vec<Vec<Option<EncodedBlock>>> = (0..encoded.len())
+            .map(|_| (0..block_ids.len()).map(|_| None).collect())
+            .collect();
+        let mut updates = Vec::new();
+        for (slice_idx, block_idx, id, retried, block) in compressed {
+            if block.raw_size > 0 && retried {
+                updates.push((id, block.encoder));
+            }
+            per_slice[slice_idx][block_idx] = Some(block);
+        }
+
+        for (slice, slice_blocks) in encoded.iter_mut().zip(per_slice) {
+            let mut blocks = Vec::with_capacity(slice_blocks.len() + 2);
+            blocks.push(EncodedBlock {
+                encoder: Encoder::Raw,
+                content_type: ContentType::CoreData,
+                content_id: 0,
+                raw_size: 0,
+                data: Vec::new(),
+            });
+            for block in slice_blocks {
+                blocks.push(block.expect("every external block was compressed"));
+            }
+            if let Some(reference_block) = slice.blocks.pop() {
+                blocks.push(reference_block);
+            }
+            slice.blocks = blocks;
+            finish_slice_header(slice)?;
+        }
+
+        Ok((
+            EncodedContainer {
+                compression_header,
+                slices: encoded,
+            },
+            updates,
+        ))
     }
 }

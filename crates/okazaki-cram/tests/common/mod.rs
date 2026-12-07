@@ -497,7 +497,12 @@ pub(crate) fn make_sam(rng: &mut Rng, refs: &[Reference], templates: usize) -> S
 
 pub(crate) fn fasta_reader(refs: &[Reference]) -> IndexedReader<Cursor<Vec<u8>>> {
     let text = fasta_text(refs);
-    let index = fai::Index::build(&text[..]).unwrap();
+    // `fai::Index::build` rejects a FASTA with no sequences, as `samtools faidx` does.
+    let index = if refs.is_empty() {
+        fai::Index::default()
+    } else {
+        fai::Index::build(&text[..]).unwrap()
+    };
     IndexedReader::new(Cursor::new(text), index)
 }
 

@@ -12,15 +12,30 @@ readme.workspace = true
 keywords = ["bioinformatics", "cram", "alignment", "sam", "bam"]
 categories = ["science::bioinformatics", "parser-implementations", "compression"]
 
+[features]
+default = ["libdeflate", "rayon"]
+libdeflate = ["dep:libdeflater"]
+rayon = ["dep:rayon", "dep:crossbeam-channel"]
+async = ["dep:tokio"]
+
 [dependencies]
 okazaki-bam.workspace = true
 okazaki-core.workspace = true
 okazaki-fasta.workspace = true
 okazaki-sam.workspace = true
 bzip2.workspace = true
+crossbeam-channel = { workspace = true, optional = true }
 flate2.workspace = true
+libdeflater = { workspace = true, optional = true }
 lzma-rust2 = { workspace = true, features = ["encoder"] }
 md-5.workspace = true
+memchr.workspace = true
+rayon = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["fs", "io-util"] }
+zlib-rs.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt"] }
 
 [lints]
 workspace = true

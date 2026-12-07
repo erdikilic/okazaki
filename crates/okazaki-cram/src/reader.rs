@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
 use okazaki_sam::Header;
 
@@ -12,8 +13,8 @@ use crate::container::{Block, ContainerHeader, ContentType, FileDefinition, read
 use crate::crai;
 use crate::num::{eof, invalid_data};
 use crate::record::Record;
-use crate::reference::ReferenceSource;
-use crate::slice::{Slice, SliceContext};
+use crate::reference::{ReferenceSource, SyncReferenceSource};
+use crate::slice::{ReferenceAccess, Slice, SliceContext};
 
 mod builder;
 
@@ -28,6 +29,12 @@ pub(crate) struct Container {
 }
 
 impl Container {
+    /// Creates a container from a parsed header and its raw payload bytes.
+    #[cfg(feature = "async")]
+    pub(crate) fn from_parts(header: ContainerHeader, payload: Vec<u8>) -> Self {
+        Self { header, payload }
+    }
+
     /// Returns `true` unless this is the end-of-file container or another container without
     /// records.
     pub(crate) fn has_records(&self) -> bool {
@@ -158,6 +165,14 @@ impl<R> Reader<R> {
         self.reference = Some(Box::new(source));
     }
 
+    /// Sets a thread-safe shared reference source, such as
+    /// [`SharedReference`](okazaki_fasta::SharedReference),
+    /// [`RefCacheReference`](crate::RefCacheReference) or
+    /// [`MemoryReference`](crate::MemoryReference).
+    pub fn set_shared_reference(&mut self, source: Arc<dyn SyncReferenceSource>) {
+        self.reference = Some(Box::new(source));
+    }
+
     /// Sets the prefix of generated read names.
     ///
     /// Files written without read names (preservation map `RN` false) get names of the form
@@ -200,12 +215,7 @@ impl<R: Read> Reader<R> {
     /// container or SAM header, [`io::ErrorKind::Unsupported`] for CRAM versions other than 3.x,
     /// and any read error.
     pub fn read_header(&mut self) -> io::Result<Header> {
-        let file_definition = FileDefinition::read(&mut self.inner)?;
-        let container = ContainerHeader::read(&mut self.inner)?
-            .ok_or_else(|| eof("the CRAM header container"))?;
-        let payload = read_payload(&mut self.inner, container.length)?;
-        let text = read_header_text(&payload)?;
-        let header = Header::parse_sam_text(&text)?;
+        let (file_definition, header) = read_file_header(&mut self.inner)?;
         self.file_definition = Some(file_definition);
         self.header = Some(header.clone());
         Ok(header)
@@ -219,21 +229,12 @@ impl<R: Read> Reader<R> {
     /// Returns [`io::ErrorKind::InvalidData`] for a malformed container header and any read
     /// error.
     pub(crate) fn read_container(&mut self) -> io::Result<Option<Container>> {
-        while let Some(container) = self.read_any_container()? {
-            if container.has_records() {
-                return Ok(Some(container));
-            }
-        }
-        Ok(None)
+        read_container_from(&mut self.inner)
     }
 
     /// Reads the next container, including containers without records.
     pub(crate) fn read_any_container(&mut self) -> io::Result<Option<Container>> {
-        let Some(header) = ContainerHeader::read(&mut self.inner)? else {
-            return Ok(None);
-        };
-        let payload = read_payload(&mut self.inner, header.length)?;
-        Ok(Some(Container { header, payload }))
+        read_any_container_from(&mut self.inner)
     }
 
     /// Decodes the records of one slice of a container and appends them to `out`.
@@ -247,7 +248,7 @@ impl<R: Read> Reader<R> {
         let mut ctx = SliceContext {
             header,
             compression,
-            reference: self.reference.as_deref_mut(),
+            reference: self.reference.as_deref_mut().map(ReferenceAccess::Mutable),
             name_prefix: &self.name_prefix,
             generate_md_nm: self.generate_md_nm,
         };
@@ -271,7 +272,7 @@ impl<R: Read> Reader<R> {
         let mut ctx = SliceContext {
             header,
             compression: &compression,
-            reference: self.reference.as_deref_mut(),
+            reference: self.reference.as_deref_mut().map(ReferenceAccess::Mutable),
             name_prefix: &self.name_prefix,
             generate_md_nm: self.generate_md_nm,
         };
@@ -357,7 +358,34 @@ impl<R> Reader<R> {
     }
 }
 
-fn header_not_read() -> io::Error {
+pub(crate) fn read_file_header<R: Read>(reader: &mut R) -> io::Result<(FileDefinition, Header)> {
+    let file_definition = FileDefinition::read(reader)?;
+    let container =
+        ContainerHeader::read(reader)?.ok_or_else(|| eof("the CRAM header container"))?;
+    let payload = read_payload(reader, container.length)?;
+    let text = read_header_text(&payload)?;
+    let header = Header::parse_sam_text(&text)?;
+    Ok((file_definition, header))
+}
+
+pub(crate) fn read_any_container_from<R: Read>(reader: &mut R) -> io::Result<Option<Container>> {
+    let Some(header) = ContainerHeader::read(reader)? else {
+        return Ok(None);
+    };
+    let payload = read_payload(reader, header.length)?;
+    Ok(Some(Container { header, payload }))
+}
+
+pub(crate) fn read_container_from<R: Read>(reader: &mut R) -> io::Result<Option<Container>> {
+    while let Some(container) = read_any_container_from(reader)? {
+        if container.has_records() {
+            return Ok(Some(container));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn header_not_read() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
         "the CRAM header has not been read (call Reader::read_header first)",
