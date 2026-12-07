@@ -125,14 +125,11 @@ impl AuxArrayBuf {
         })
     }
 
-    /// Returns a borrowed [`AuxArray`] view of the elements, without copying them.
-    ///
-    /// Available on little-endian targets, where the elements are already stored in the
-    /// little-endian layout of a BAM `B` array.
+    /// Returns the array elements as little-endian bytes without copying.
     #[cfg(target_endian = "little")]
-    #[cfg_attr(docsrs, doc(cfg(target_endian = "little")))]
-    pub fn as_ref(&self) -> AuxArray<'_> {
-        let raw = match self {
+    #[inline]
+    fn as_le_bytes(&self) -> &[u8] {
+        match self {
             Self::Int8(v) => le_bytes(v),
             Self::UInt8(v) => le_bytes(v),
             Self::Int16(v) => le_bytes(v),
@@ -140,8 +137,17 @@ impl AuxArrayBuf {
             Self::Int32(v) => le_bytes(v),
             Self::UInt32(v) => le_bytes(v),
             Self::Float(v) => le_bytes(v),
-        };
-        AuxArray::new(self.subtype(), self.len(), raw)
+        }
+    }
+
+    /// Returns a borrowed [`AuxArray`] view of the elements, without copying them.
+    ///
+    /// Available on little-endian targets, where the elements are already stored in the
+    /// little-endian layout of a BAM `B` array.
+    #[cfg(target_endian = "little")]
+    #[cfg_attr(docsrs, doc(cfg(target_endian = "little")))]
+    pub fn as_ref(&self) -> AuxArray<'_> {
+        AuxArray::new(self.subtype(), self.len(), self.as_le_bytes())
     }
 }
 
@@ -342,6 +348,9 @@ impl AuxValueBuf {
                 dst.push(b'B');
                 dst.push(arr.subtype().as_byte());
                 dst.extend_from_slice(&count.to_le_bytes());
+                #[cfg(target_endian = "little")]
+                dst.extend_from_slice(arr.as_le_bytes());
+                #[cfg(not(target_endian = "little"))]
                 match arr {
                     AuxArrayBuf::Int8(v) => dst.extend(v.iter().map(|&x| x as u8)),
                     AuxArrayBuf::UInt8(v) => dst.extend_from_slice(v),

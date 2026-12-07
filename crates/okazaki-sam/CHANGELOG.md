@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.0 - 2026-12-07
+
+### Added
+
+  * `base_mods`: `MM`/`ML` base modification decoding, with htslib's `MN`, code-count and
+    tag-pairing rules.
+  * `Header::read_dict` and `write_dict` for `.dict` files.
+  * `Reader::par_for_each_chunk` (feature `rayon`, default) and async `r#async::Reader`
+    (feature `async`).
+  * `AuxTextIter`, `RecordRef::aux_get_raw`.
+
+### Changed
+
+  * Breaking: `Writer` buffers records. `into_inner`, `get_mut` and `get_ref` write them first
+    and return `io::Result`; `Drop` writes them too.
+  * New default feature `rayon`.
+
 ## 0.1.1 - 2026-12-07
 
 ### Changed

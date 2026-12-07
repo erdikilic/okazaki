@@ -115,3 +115,29 @@ fn record_aux_helpers_edit_in_place() {
     let tags: Vec<Tag> = record.aux.iter().map(|(t, _)| *t).collect();
     assert_eq!(tags, [XA, XC]);
 }
+
+#[test]
+fn aux_array_encode_bam_roundtrips_all_subtypes() {
+    use okazaki_sam::AuxIter;
+
+    let tag = Tag::new(b'X', b'B');
+    let cases = [
+        AuxArrayBuf::Int8(vec![i8::MIN, -1, 0, 1, i8::MAX]),
+        AuxArrayBuf::Int8(vec![]),
+        AuxArrayBuf::UInt8(vec![0, 1, 128, u8::MAX]),
+        AuxArrayBuf::Int16(vec![i16::MIN, -1000, 0, 1000, i16::MAX]),
+        AuxArrayBuf::UInt16(vec![0, 1, 1000, u16::MAX]),
+        AuxArrayBuf::Int32(vec![i32::MIN, -100_000, 0, 100_000, i32::MAX]),
+        AuxArrayBuf::UInt32(vec![0, 1, 100_000, u32::MAX]),
+        AuxArrayBuf::Float(vec![-3.5, 0.0, 1.25, 1e10]),
+    ];
+    for arr in cases {
+        let val = AuxValueBuf::Array(arr);
+        let mut bam = Vec::new();
+        val.encode_bam(tag, &mut bam).unwrap();
+        let fields: Vec<_> = AuxIter::new(&bam).collect::<Result<_, _>>().unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].tag, tag);
+        assert_eq!(fields[0].value.to_owned_buf(), val);
+    }
+}

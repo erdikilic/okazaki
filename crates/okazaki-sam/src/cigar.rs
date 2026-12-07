@@ -26,6 +26,21 @@ pub enum CigarKind {
     SequenceMismatch = 8,
 }
 
+/// 256-entry lookup table mapping SAM CIGAR ASCII bytes to [`CigarKind`].
+const CIGAR_BYTE_LUT: [Option<CigarKind>; 256] = {
+    let mut t = [None; 256];
+    t[b'M' as usize] = Some(CigarKind::Match);
+    t[b'I' as usize] = Some(CigarKind::Insertion);
+    t[b'D' as usize] = Some(CigarKind::Deletion);
+    t[b'N' as usize] = Some(CigarKind::Skip);
+    t[b'S' as usize] = Some(CigarKind::SoftClip);
+    t[b'H' as usize] = Some(CigarKind::HardClip);
+    t[b'P' as usize] = Some(CigarKind::Pad);
+    t[b'=' as usize] = Some(CigarKind::SequenceMatch);
+    t[b'X' as usize] = Some(CigarKind::SequenceMismatch);
+    t
+};
+
 impl CigarKind {
     /// Decodes a 4-bit BAM CIGAR op code, returning `None` for codes outside `0..=8`.
     #[inline]
@@ -48,18 +63,7 @@ impl CigarKind {
     /// `None` for any other byte.
     #[inline]
     pub const fn from_byte(b: u8) -> Option<Self> {
-        match b {
-            b'M' => Some(Self::Match),
-            b'I' => Some(Self::Insertion),
-            b'D' => Some(Self::Deletion),
-            b'N' => Some(Self::Skip),
-            b'S' => Some(Self::SoftClip),
-            b'H' => Some(Self::HardClip),
-            b'P' => Some(Self::Pad),
-            b'=' => Some(Self::SequenceMatch),
-            b'X' => Some(Self::SequenceMismatch),
-            _ => None,
-        }
+        CIGAR_BYTE_LUT[b as usize]
     }
 
     /// Returns the SAM ASCII letter for this operation.

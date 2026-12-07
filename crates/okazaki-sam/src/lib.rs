@@ -14,6 +14,7 @@
 //! - [`Flags`]: FLAG bitfield.
 //! - [`CigarOp`], [`CigarKind`]: CIGAR operations with BAM encoding.
 //! - [`Tag`], [`AuxValue`], [`AuxIter`], [`AuxValueBuf`]: borrowed and owned auxiliary fields.
+//! - [`base_mods`]: SAMtags `MM`/`ML` (and legacy `Mm`/`Ml`) base modification decoding.
 //! - [`RecordRef`], [`Record`]: borrowed and owned alignment records.
 //! - [`Reader`], [`Writer`]: streaming SAM text I/O. [`Writer::write_alignment_record`] writes any
 //!   record type implementing [`FormatSam`], such as BAM and CRAM records.
@@ -23,8 +24,10 @@
 //! [`Reader`] and [`Writer`] parse and format on the calling thread. [`Reader::new`] takes any
 //! [`std::io::BufRead`], so BGZF-compressed SAM can be read through
 //! `okazaki_bgzf::MultithreadedReader`, which inflates on background threads, and written
-//! through `okazaki_bgzf::MultithreadedWriter`. For parallel record processing, see the
-//! readers of `okazaki-bam`.
+//! through `okazaki_bgzf::MultithreadedWriter`. With the `rayon` feature (on by default),
+//! [`Reader::par_for_each_chunk_on_pool`] splits the input at line boundaries into [`LineChunk`]s
+//! that are parsed in parallel on a Rayon pool. For parallel BAM processing, see the readers of
+//! `okazaki-bam`.
 //!
 //! # Examples
 //!
@@ -51,7 +54,7 @@
 //! let mut writer = Writer::new(Vec::new());
 //! writer.write_header(&header)?;
 //! writer.write_record(&record)?;
-//! assert_eq!(writer.into_inner(), sam);
+//! assert_eq!(writer.into_inner()?, sam);
 //! # Ok::<(), std::io::Error>(())
 //! ```
 //!
@@ -85,14 +88,21 @@
 //!
 //! # Feature flags
 //!
-//! The crate has no cargo features.
+//! - `rayon` (default): enables chunk-parallel reading with `Reader::par_for_each_chunk` and
+//!   `Reader::par_for_each_chunk_on_pool`, and the `LineChunk` and `LineChunkRecords` types.
+//! - `async`: enables the `async` module, an asynchronous SAM text reader on Tokio.
 
+#[cfg(feature = "async")]
+pub mod r#async;
 #[path = "aux_data/mod.rs"]
 pub mod aux;
+pub mod base_mods;
 pub mod cigar;
 pub mod flags;
 pub mod header;
 pub mod io;
+#[cfg(feature = "rayon")]
+mod parallel;
 pub mod record;
 
 pub use aux::{
@@ -103,4 +113,6 @@ pub use cigar::{CigarKind, CigarOp};
 pub use flags::Flags;
 pub use header::{AddedProgram, Header, HeaderRecord, ReferenceSequence, SortOrder};
 pub use io::{FormatSam, Reader, Records, Writer};
-pub use record::{Record, RecordRef, parse_cigar_into};
+#[cfg(feature = "rayon")]
+pub use parallel::{LineChunk, LineChunkRecords};
+pub use record::{AuxTextIter, Record, RecordRef, parse_cigar_into};

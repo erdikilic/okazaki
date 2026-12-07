@@ -132,12 +132,15 @@ pub fn parse_aux_text_field(field: &[u8]) -> io::Result<(Tag, AuxValueBuf)> {
                 if items.is_empty() {
                     return Ok(Vec::new());
                 }
-                let mut out = Vec::new();
-                for tok in items.split(|&b| b == b',') {
-                    let v = parse_int(tok, signed).ok_or_else(|| {
+                let count = memchr::memchr_iter(b',', items).count() + 1;
+                let mut out = Vec::with_capacity(count);
+                let mut start = 0usize;
+                for end in memchr::memchr_iter(b',', items).chain(std::iter::once(items.len())) {
+                    let v = parse_int(&items[start..end], signed).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidData, "invalid SAM B array integer")
                     })?;
                     out.push(v);
+                    start = end + 1;
                 }
                 Ok(out)
             }
@@ -152,8 +155,13 @@ pub fn parse_aux_text_field(field: &[u8]) -> io::Result<(Tag, AuxValueBuf)> {
                     if items.is_empty() {
                         AuxArrayBuf::Float(Vec::new())
                     } else {
-                        let mut v = Vec::new();
-                        for tok in items.split(|&b| b == b',') {
+                        let count = memchr::memchr_iter(b',', items).count() + 1;
+                        let mut v = Vec::with_capacity(count);
+                        let mut start = 0usize;
+                        for end in
+                            memchr::memchr_iter(b',', items).chain(std::iter::once(items.len()))
+                        {
+                            let tok = &items[start..end];
                             let x: f32 = std::str::from_utf8(tok)
                                 .ok()
                                 .and_then(|s| s.parse().ok())
@@ -164,6 +172,7 @@ pub fn parse_aux_text_field(field: &[u8]) -> io::Result<(Tag, AuxValueBuf)> {
                                     )
                                 })?;
                             v.push(x);
+                            start = end + 1;
                         }
                         AuxArrayBuf::Float(v)
                     }
@@ -198,7 +207,11 @@ pub fn parse_aux_text_fields_into(
     if fields.is_empty() {
         return Ok(());
     }
-    for field in fields.split(|&b| b == b'\t') {
+    let count = memchr::memchr_iter(b'\t', fields).count() + 1;
+    out.reserve(count);
+    let mut start = 0usize;
+    for end in memchr::memchr_iter(b'\t', fields).chain(std::iter::once(fields.len())) {
+        let field = &fields[start..end];
         let (tag, value) = parse_aux_text_field(field)?;
         if out.iter().any(|(t, _)| *t == tag) {
             return Err(io::Error::new(
@@ -207,6 +220,7 @@ pub fn parse_aux_text_fields_into(
             ));
         }
         out.push((tag, value));
+        start = end + 1;
     }
     Ok(())
 }

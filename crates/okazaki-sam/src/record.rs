@@ -4,7 +4,8 @@
 use std::io;
 
 use crate::aux::{
-    AuxValueBuf, Tag, format_aux_buf_text, parse_aux_text_fields, parse_aux_text_fields_into,
+    AuxValueBuf, DIGIT_PAIRS, Tag, format_aux_buf_text, parse_aux_text_fields,
+    parse_aux_text_fields_into,
 };
 use crate::cigar::{CigarKind, CigarOp};
 use crate::flags::Flags;
@@ -148,15 +149,28 @@ fn push_u32(out: &mut Vec<u8>, mut n: u32) {
         out.push(b'0' + n as u8);
         return;
     }
+    if n < 100 {
+        out.extend_from_slice(&DIGIT_PAIRS[n as usize]);
+        return;
+    }
     let mut buf = [0u8; 10];
     let mut i = buf.len();
-    loop {
+    while n >= 100 {
+        let rem = (n % 100) as usize;
+        n /= 100;
+        i -= 2;
+        let pair = DIGIT_PAIRS[rem];
+        buf[i] = pair[0];
+        buf[i + 1] = pair[1];
+    }
+    if n >= 10 {
+        let pair = DIGIT_PAIRS[n as usize];
+        i -= 2;
+        buf[i] = pair[0];
+        buf[i + 1] = pair[1];
+    } else {
         i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+        buf[i] = b'0' + n as u8;
     }
     out.extend_from_slice(&buf[i..]);
 }
@@ -167,6 +181,70 @@ fn push_i32(out: &mut Vec<u8>, n: i32) {
         out.push(b'-');
     }
     push_u32(out, n.unsigned_abs());
+}
+
+/// Replaces `slot` with `src`, reusing any existing `Vec<u8>` allocation when both are `Some`.
+#[inline]
+fn assign_opt_bytes(slot: &mut Option<Vec<u8>>, src: Option<&[u8]>) {
+    match (slot, src) {
+        (Some(buf), Some(bytes)) => {
+            buf.clear();
+            buf.extend_from_slice(bytes);
+        },
+        (slot @ None, Some(bytes)) => {
+            *slot = Some(bytes.to_vec());
+        },
+        (slot, None) => {
+            *slot = None;
+        },
+    }
+}
+
+/// Zero-allocation iterator over raw SAM text auxiliary fields (`TAG:TYPE:VALUE`), yielding
+/// `(tag, type_byte, raw_value)` tuples borrowing the record line.
+///
+/// Returned by [`RecordRef::aux_text_iter`].
+#[derive(Debug, Clone)]
+pub struct AuxTextIter<'a> {
+    raw: &'a [u8],
+    tabs: memchr::Memchr<'a>,
+    pos: usize,
+    done: bool,
+}
+
+impl<'a> AuxTextIter<'a> {
+    #[inline]
+    fn new(raw: &'a [u8]) -> Self {
+        Self {
+            raw,
+            tabs: memchr::memchr_iter(b'\t', raw),
+            pos: 0,
+            done: raw.is_empty(),
+        }
+    }
+}
+
+impl<'a> Iterator for AuxTextIter<'a> {
+    type Item = (Tag, u8, &'a [u8]);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.done {
+            let end = match self.tabs.next() {
+                Some(tab) => tab,
+                None => {
+                    self.done = true;
+                    self.raw.len()
+                },
+            };
+            let field = &self.raw[self.pos..end];
+            self.pos = end + 1;
+            if field.len() >= 5 && field[2] == b':' && field[4] == b':' {
+                return Some((Tag::new(field[0], field[1]), field[3], &field[5..]));
+            }
+        }
+        None
+    }
 }
 
 /// Borrowed view of one SAM v1 alignment line: 11 mandatory TAB-separated columns followed by
@@ -200,9 +278,10 @@ impl<'a> RecordRef<'a> {
     /// auxiliary field.
     pub fn parse_line(line: &'a [u8]) -> io::Result<Self> {
         let mut tabs = [line.len(); 11];
+        let mut iter = memchr::memchr_iter(b'\t', line);
         let mut pos = 0usize;
         for (i, slot) in tabs.iter_mut().enumerate().take(10) {
-            let rel = memchr::memchr(b'\t', &line[pos..]).ok_or_else(|| {
+            let tab = iter.next().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -211,19 +290,19 @@ impl<'a> RecordRef<'a> {
                     ),
                 )
             })?;
-            if i > 0 && rel == 0 {
+            if i > 0 && tab == pos {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("empty mandatory SAM column {}", i + 1),
                 ));
             }
-            *slot = pos + rel;
-            pos = *slot + 1;
+            *slot = tab;
+            pos = tab + 1;
         }
         // Optional 11th tab separating QUAL from optional aux tags.
-        if let Some(rel) = memchr::memchr(b'\t', &line[pos..]) {
-            tabs[10] = pos + rel;
-            if tabs[10] + 1 == line.len() {
+        if let Some(tab) = iter.next() {
+            tabs[10] = tab;
+            if tab + 1 == line.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "trailing TAB after SAM QUAL column",
@@ -415,6 +494,26 @@ impl<'a> RecordRef<'a> {
         }
     }
 
+    /// Iterates over optional `TAG:TYPE:VALUE` auxiliary fields as borrowed
+    /// `(tag, type_byte, raw_value)` tuples without allocating.
+    ///
+    /// Fields lacking the 5-byte `XX:T:` header prefix are skipped. Values are returned verbatim
+    /// without decoding or validation; use [`parse_aux`](Self::parse_aux) for full validation.
+    #[inline]
+    pub fn aux_text_iter(&self) -> AuxTextIter<'a> {
+        AuxTextIter::new(self.raw_aux())
+    }
+
+    /// Returns the raw `(type_byte, value_bytes)` of the first optional auxiliary field matching
+    /// `tag`, without allocating or decoding unrelated fields.
+    ///
+    /// Returns `None` if `tag` is absent or does not have a valid `XX:T:` prefix.
+    #[inline]
+    pub fn aux_get_raw(&self, tag: Tag) -> Option<(u8, &'a [u8])> {
+        self.aux_text_iter()
+            .find_map(|(t, ty, val)| (t == tag).then_some((ty, val)))
+    }
+
     /// Parses all optional `TAG:TYPE:VALUE` fields into owned values, in line order.
     ///
     /// # Errors
@@ -435,16 +534,20 @@ impl<'a> RecordRef<'a> {
     /// `0..=93`), or an aux field is invalid or repeated. The contents of `dst` are unspecified
     /// after an error.
     pub fn decode_into(&self, dst: &mut Record) -> io::Result<()> {
+        let mut ref_buf = dst.reference_name.take();
+        let mut mate_ref_buf = dst.mate_reference_name.take();
         dst.clear();
         if let Some(n) = self.name() {
             dst.name.extend_from_slice(n);
         }
         dst.flags = self.flags()?;
-        dst.reference_name = self.reference_name().map(<[u8]>::to_vec);
+        assign_opt_bytes(&mut ref_buf, self.reference_name());
+        dst.reference_name = ref_buf;
         dst.alignment_start = self.alignment_start()?;
         dst.mapping_quality = self.mapping_quality()?;
         self.cigar_into(&mut dst.cigar)?;
-        dst.mate_reference_name = self.mate_reference_name().map(<[u8]>::to_vec);
+        assign_opt_bytes(&mut mate_ref_buf, self.mate_reference_name());
+        dst.mate_reference_name = mate_ref_buf;
         dst.mate_alignment_start = self.mate_alignment_start()?;
         dst.template_length = self.template_length()?;
         dst.sequence.extend_from_slice(self.sequence());
@@ -466,11 +569,12 @@ impl<'a> RecordRef<'a> {
             ));
         }
         if !qa.is_empty() {
-            dst.quality_scores.resize(qa.len(), 0);
+            dst.quality_scores.reserve(qa.len());
+            let spare = &mut dst.quality_scores.spare_capacity_mut()[..qa.len()];
             let mut max_q = 0u8;
-            for (d, &b) in dst.quality_scores.iter_mut().zip(qa) {
+            for (d, &b) in spare.iter_mut().zip(qa) {
                 let q = b.wrapping_sub(33);
-                *d = q;
+                d.write(q);
                 max_q = max_q.max(q);
             }
             if max_q > 93 {
@@ -482,6 +586,11 @@ impl<'a> RecordRef<'a> {
                     io::ErrorKind::InvalidData,
                     format!("SAM quality byte 0x{:02x} outside Phred+33 range", qa[pos]),
                 ));
+            }
+            // SAFETY: `dst.quality_scores` is empty and every element of `spare[..qa.len()]`
+            // was initialized in the loop above.
+            unsafe {
+                dst.quality_scores.set_len(qa.len());
             }
         }
         let aux_raw = self.raw_aux();
@@ -583,6 +692,16 @@ impl Record {
     /// Values are not validated, so a record with embedded TABs or newlines yields invalid
     /// SAM.
     pub fn format_into(&self, out: &mut Vec<u8>) {
+        let est = self.name.len().max(1)
+            + self.reference_name.as_ref().map_or(1, Vec::len)
+            + self.mate_reference_name.as_ref().map_or(1, Vec::len)
+            + self.cigar.len() * 4
+            + self.sequence.len().max(1)
+            + self.quality_scores.len().max(1)
+            + self.aux.len() * 12
+            + 48;
+        out.reserve(est);
+
         // 1. QNAME
         if self.name.is_empty() {
             out.push(b'*');
@@ -649,10 +768,16 @@ impl Record {
         if self.quality_scores.is_empty() {
             out.push(b'*');
         } else {
+            let len = self.quality_scores.len();
+            out.reserve(len);
             let base = out.len();
-            out.resize(base + self.quality_scores.len(), 0);
-            for (d, &q) in out[base..].iter_mut().zip(&self.quality_scores) {
-                *d = q.min(93) + 33;
+            let spare = &mut out.spare_capacity_mut()[..len];
+            for (d, &q) in spare.iter_mut().zip(&self.quality_scores) {
+                d.write(q.min(93) + 33);
+            }
+            // SAFETY: every element of `spare[..len]` was initialized in the loop above.
+            unsafe {
+                out.set_len(base + len);
             }
         }
 

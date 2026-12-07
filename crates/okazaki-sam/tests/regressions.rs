@@ -352,7 +352,7 @@ fn writer_rejects_reference_lengths_outside_sam_range() {
     header.add_reference(b"chr1", i32::MAX as u32).unwrap();
     let mut w = okazaki_sam::Writer::new(Vec::new());
     w.write_header(&header).unwrap();
-    let text = w.into_inner();
+    let text = w.into_inner().unwrap();
     let parsed = Header::parse_sam_text(&text).unwrap();
     assert_eq!(parsed.references()[0].length, i32::MAX as u32);
 }
@@ -413,7 +413,7 @@ fn writer_finish_flushes_and_returns_the_inner_writer() {
     header.add_reference("c", 100).unwrap();
     let mut writer = okazaki_sam::Writer::new(io::BufWriter::new(Vec::new()));
     writer.write_header(&header).unwrap();
-    assert!(writer.get_ref().get_ref().is_empty());
+    assert!(writer.get_ref().unwrap().get_ref().is_empty());
     let out = writer.finish().unwrap();
     assert_eq!(out.get_ref().as_slice(), b"@SQ\tSN:c\tLN:100\n");
 }

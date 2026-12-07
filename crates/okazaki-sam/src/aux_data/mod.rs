@@ -15,6 +15,7 @@ mod value;
 pub use buf::{AuxArrayBuf, AuxValueBuf};
 pub use iter::{AuxField, AuxIter, scan_field_bounds};
 pub use tag::{ArraySubtype, Tag};
+pub(crate) use text_format::DIGIT_PAIRS;
 pub use text_format::{format_aux_buf_text, format_aux_text};
 pub use text_parse::{parse_aux_text_field, parse_aux_text_fields, parse_aux_text_fields_into};
 pub use value::{AuxArray, AuxValue};

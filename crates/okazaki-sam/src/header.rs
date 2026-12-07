@@ -7,7 +7,10 @@
 //! to `@SQ` lines that could change a name or length behind the dictionary's back.
 
 use std::collections::{HashMap, HashSet};
-use std::{fmt, io};
+use std::fmt;
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::Path;
 
 /// A reference sequence entry (`@SQ` / BAM binary reference table).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -750,5 +753,163 @@ impl Header {
             }
         }
         out
+    }
+
+    /// Reads a `.dict` sequence dictionary (SAM `@HD` and `@SQ` header text, as produced by
+    /// Picard `CreateSequenceDictionary` and `samtools dict`) from `reader`.
+    ///
+    /// All `@SQ` fields (including `SN`, `LN`, `M5`, `UR`, `AS`, `SP`, and any extra tags) are
+    /// preserved in [`records`](Self::records), and [`references`](Self::references) is populated
+    /// in line order. Empty lines and `@CO` comment lines are accepted.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::io::Cursor;
+    ///
+    /// use okazaki_sam::Header;
+    ///
+    /// let dict = b"@HD\tVN:1.6\tSO:unsorted\n\
+    ///              @SQ\tSN:chr1\tLN:1000\tM5:d41d8cd98f00b204e9800998ecf8427e\tAS:GRCh38\n";
+    /// let header = Header::read_dict(Cursor::new(&dict[..]))?;
+    /// assert_eq!(header.references().len(), 1);
+    /// assert_eq!(header.references()[0].name, b"chr1");
+    /// assert_eq!(header.references()[0].length, 1000);
+    /// assert_eq!(
+    ///     header.reference_sequence_record(0).unwrap().get(b"AS"),
+    ///     Some(&b"GRCh38"[..])
+    /// );
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if the input is not valid SAM header text, contains
+    /// duplicate `@HD` lines, contains a record kind other than `@HD`, `@SQ`, or `@CO`, or has an
+    /// invalid or duplicate `@SQ` entry; and any I/O error from `reader`.
+    pub fn read_dict<R: Read>(mut reader: R) -> io::Result<Self> {
+        let mut raw = Vec::new();
+        reader.read_to_end(&mut raw)?;
+        let header = Self::parse_sam_text(&raw)?;
+        let mut seen_hd = false;
+        for rec in &header.records {
+            match &rec.kind() {
+                b"HD" => {
+                    if seen_hd {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "duplicate @HD line in sequence dictionary",
+                        ));
+                    }
+                    seen_hd = true;
+                },
+                b"SQ" | b"CO" => {},
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "unexpected @{} record in sequence dictionary",
+                            String::from_utf8_lossy(other)
+                        ),
+                    ));
+                },
+            }
+        }
+        Ok(header)
+    }
+
+    /// Reads a `.dict` sequence dictionary from `path`; see [`read_dict`](Self::read_dict).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be opened, or any error listed for
+    /// [`read_dict`](Self::read_dict).
+    pub fn read_dict_from_path(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::read_dict(BufReader::new(File::open(path)?))
+    }
+
+    /// Writes this header's sequence dictionary (`@HD` and `@SQ` lines) in `.dict` format to
+    /// `writer`.
+    ///
+    /// If the header contains an `@HD` record it is written verbatim as the first line; otherwise
+    /// `@HD\tVN:1.6` is written. Every `@SQ` record is then written in order with all of its
+    /// fields (`SN`, `LN`, `M5`, `UR`, `AS`, `SP`, and any extra tags) preserved. Non-dictionary
+    /// lines (`@RG`, `@PG`, `@CO`) are omitted.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use okazaki_sam::Header;
+    ///
+    /// let mut header = Header::new();
+    /// header.add_reference("chr1", 5000)?;
+    /// header.set_reference_sequence_field(0, *b"AS", b"GRCh38")?;
+    ///
+    /// let mut out = Vec::new();
+    /// header.write_dict(&mut out)?;
+    /// assert_eq!(out, b"@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:5000\tAS:GRCh38\n");
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if any reference length is outside
+    /// `1..=2147483647`, and any I/O error from `writer`.
+    pub fn write_dict<W: Write>(&self, mut writer: W) -> io::Result<()> {
+        for r in &self.references {
+            if r.length == 0 || r.length > i32::MAX as u32 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "reference {} length {} is outside 1..=2147483647",
+                        String::from_utf8_lossy(&r.name),
+                        r.length
+                    ),
+                ));
+            }
+        }
+        let mut out = Vec::with_capacity(64 + self.references.len() * 64);
+        match self.hd() {
+            Some(HeaderRecord::Fields { kind, fields }) => {
+                out.push(b'@');
+                out.extend_from_slice(kind);
+                for (k, v) in fields {
+                    out.push(b'\t');
+                    out.extend_from_slice(k);
+                    out.push(b':');
+                    out.extend_from_slice(v);
+                }
+                out.push(b'\n');
+            },
+            _ => out.extend_from_slice(b"@HD\tVN:1.6\n"),
+        }
+        for rec in &self.records {
+            if let HeaderRecord::Fields { kind, fields } = rec
+                && kind == b"SQ"
+            {
+                out.extend_from_slice(b"@SQ");
+                for (k, v) in fields {
+                    out.push(b'\t');
+                    out.extend_from_slice(k);
+                    out.push(b':');
+                    out.extend_from_slice(v);
+                }
+                out.push(b'\n');
+            }
+        }
+        writer.write_all(&out)
+    }
+
+    /// Writes this header's sequence dictionary in `.dict` format to `path`; see
+    /// [`write_dict`](Self::write_dict).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be created, or any error listed for
+    /// [`write_dict`](Self::write_dict).
+    pub fn write_dict_to_path(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let mut writer = BufWriter::new(File::create(path)?);
+        self.write_dict(&mut writer)?;
+        writer.flush()
     }
 }

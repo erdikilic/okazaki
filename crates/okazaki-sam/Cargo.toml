@@ -12,8 +12,19 @@ readme.workspace = true
 keywords = ["bioinformatics", "sam", "alignment", "cigar", "parser"]
 categories = ["science::bioinformatics", "parser-implementations"]
 
+[features]
+default = ["rayon"]
+async = ["dep:tokio"]
+rayon = ["dep:rayon", "dep:crossbeam-channel"]
+
 [dependencies]
+crossbeam-channel = { workspace = true, optional = true }
 memchr.workspace = true
+rayon = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["fs", "io-util"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt"] }
 
 [lints]
 workspace = true

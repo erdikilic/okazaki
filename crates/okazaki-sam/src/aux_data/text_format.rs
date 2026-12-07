@@ -4,7 +4,7 @@ use std::io::Write;
 
 use super::{ArraySubtype, AuxArrayBuf, AuxValue, AuxValueBuf, Tag};
 
-const DIGIT_PAIRS: [[u8; 2]; 100] = {
+pub(crate) const DIGIT_PAIRS: [[u8; 2]; 100] = {
     let mut t = [[0u8; 2]; 100];
     let mut i = 0;
     while i < 100 {
@@ -82,13 +82,22 @@ fn push_u64(out: &mut Vec<u8>, mut n: u64) {
     }
     let mut buf = [0u8; 20];
     let mut i = buf.len();
-    loop {
+    while n >= 100 {
+        let rem = (n % 100) as usize;
+        n /= 100;
+        i -= 2;
+        let pair = DIGIT_PAIRS[rem];
+        buf[i] = pair[0];
+        buf[i + 1] = pair[1];
+    }
+    if n >= 10 {
+        let pair = DIGIT_PAIRS[n as usize];
+        i -= 2;
+        buf[i] = pair[0];
+        buf[i + 1] = pair[1];
+    } else {
         i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+        buf[i] = b'0' + n as u8;
     }
     out.extend_from_slice(&buf[i..]);
 }

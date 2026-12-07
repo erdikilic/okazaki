@@ -9,9 +9,10 @@ use crate::header::Header;
 use crate::record::{Record, RecordRef};
 
 const IO_BUF_BYTES: usize = 1 << 20;
+const BATCH_FLUSH_BYTES: usize = 64 * 1024;
 
 #[inline]
-fn strip_crlf(mut line: &[u8]) -> &[u8] {
+pub(crate) fn strip_crlf(mut line: &[u8]) -> &[u8] {
     if let Some(rest) = line.strip_suffix(b"\n") {
         line = rest;
     }
@@ -32,7 +33,7 @@ fn trim_line_end(buf: &mut Vec<u8>) {
 }
 
 /// Appends one line (including its `\n`, if any) to `dst`, scanning `fill_buf()` with `memchr`.
-fn read_line_simd<R: BufRead>(reader: &mut R, dst: &mut Vec<u8>) -> io::Result<usize> {
+pub(crate) fn read_line_simd<R: BufRead>(reader: &mut R, dst: &mut Vec<u8>) -> io::Result<usize> {
     let mut total = 0usize;
     loop {
         let avail = match reader.fill_buf() {
@@ -64,8 +65,8 @@ fn read_line_simd<R: BufRead>(reader: &mut R, dst: &mut Vec<u8>) -> io::Result<u
 /// decoded into a reusable owned record ([`read_record`](Self::read_record)). Lines may end in
 /// `\n` or `\r\n`; empty lines are skipped.
 pub struct Reader<R> {
-    inner: R,
-    pending_line: Option<Vec<u8>>,
+    pub(crate) inner: R,
+    pub(crate) pending_line: Option<Vec<u8>>,
     scratch: Vec<u8>,
 }
 
@@ -362,11 +363,29 @@ impl FormatSam for Record {
 
 /// Streaming SAM v1 text writer.
 ///
-/// Records are written as given; the writer does not check them against the header. Call
-/// [`flush`](Self::flush) before dropping a buffered writer to observe write errors.
+/// Records are written as given; the writer does not check them against the header. Formatted
+/// records are batched in an internal 64 KiB buffer before being passed to the inner writer.
+/// [`get_ref`](Self::get_ref), [`get_mut`](Self::get_mut), [`into_inner`](Self::into_inner),
+/// [`flush`](Self::flush) and [`finish`](Self::finish) first pass the buffered records to the
+/// inner writer and return any error from doing so; a failed write keeps the records that were
+/// not written, so a later call retries them.
+///
+/// Dropping the writer passes buffered records to the inner writer but ignores errors; call
+/// [`finish`](Self::finish) (or [`flush`](Self::flush)) to observe them. Because the writer
+/// implements [`Drop`], a writer over a borrowed buffer (`Writer::new(&mut out)`) keeps the
+/// borrow until it is dropped; read `out` after [`finish`](Self::finish) or
+/// [`into_inner`](Self::into_inner), or through [`get_ref`](Self::get_ref).
 pub struct Writer<W: Write> {
-    inner: W,
+    inner: Option<W>,
     scratch: Vec<u8>,
+}
+
+impl<W: Write> Drop for Writer<W> {
+    fn drop(&mut self) {
+        if self.inner.is_some() {
+            let _ = self.flush_scratch();
+        }
+    }
 }
 
 impl<W: Write> fmt::Debug for Writer<W> {
@@ -391,9 +410,50 @@ impl<W: Write> Writer<W> {
     /// Wraps `inner`. No header is written until [`write_header`](Self::write_header) is called.
     pub fn new(inner: W) -> Self {
         Self {
-            inner,
-            scratch: Vec::with_capacity(64 * 1024),
+            inner: Some(inner),
+            scratch: Vec::with_capacity(BATCH_FLUSH_BYTES),
         }
+    }
+
+    #[inline]
+    fn inner_ref(&self) -> &W {
+        self.inner.as_ref().expect("writer inner already taken")
+    }
+
+    #[inline]
+    fn inner_mut(&mut self) -> &mut W {
+        self.inner.as_mut().expect("writer inner already taken")
+    }
+
+    /// Writes any buffered records in `self.scratch` to the underlying writer. On error, the
+    /// bytes that were not written stay in `self.scratch`.
+    #[inline]
+    fn flush_scratch(&mut self) -> io::Result<()> {
+        if self.scratch.is_empty() {
+            return Ok(());
+        }
+        let inner = self.inner.as_mut().expect("writer inner already taken");
+        let mut written = 0;
+        let mut res = Ok(());
+        while written < self.scratch.len() {
+            match inner.write(&self.scratch[written..]) {
+                Ok(0) => {
+                    res = Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write buffered SAM records",
+                    ));
+                    break;
+                },
+                Ok(n) => written += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                },
+            }
+        }
+        self.scratch.drain(..written);
+        res
     }
 
     /// Writes the header records as SAM text (see [`Header::to_sam_text`]).
@@ -417,8 +477,9 @@ impl<W: Write> Writer<W> {
                 ),
             ));
         }
+        self.flush_scratch()?;
         let text = header.to_sam_text();
-        self.inner.write_all(&text)
+        self.inner_mut().write_all(&text)
     }
 
     /// Formats one owned [`Record`] as a SAM line terminated by `\n` and writes it.
@@ -427,9 +488,11 @@ impl<W: Write> Writer<W> {
     ///
     /// Returns any error from the underlying writer.
     pub fn write_record(&mut self, rec: &Record) -> io::Result<()> {
-        self.scratch.clear();
         rec.format_into(&mut self.scratch);
-        self.inner.write_all(&self.scratch)
+        if self.scratch.len() >= BATCH_FLUSH_BYTES {
+            self.flush_scratch()?;
+        }
+        Ok(())
     }
 
     /// Formats any [`FormatSam`] record, such as a BAM or CRAM record, as a SAM line and writes
@@ -444,9 +507,15 @@ impl<W: Write> Writer<W> {
         header: &Header,
         record: &T,
     ) -> io::Result<()> {
-        self.scratch.clear();
-        record.format_sam_into(header, &mut self.scratch)?;
-        self.inner.write_all(&self.scratch)
+        let start = self.scratch.len();
+        if let Err(e) = record.format_sam_into(header, &mut self.scratch) {
+            self.scratch.truncate(start);
+            return Err(e);
+        }
+        if self.scratch.len() >= BATCH_FLUSH_BYTES {
+            self.flush_scratch()?;
+        }
+        Ok(())
     }
 
     /// Writes the original line of a [`RecordRef`] unchanged, followed by `\n`.
@@ -455,45 +524,76 @@ impl<W: Write> Writer<W> {
     ///
     /// Returns any error from the underlying writer.
     pub fn write_record_ref(&mut self, rec: RecordRef<'_>) -> io::Result<()> {
-        self.inner.write_all(rec.raw_line())?;
-        self.inner.write_all(b"\n")
+        let raw = rec.raw_line();
+        if raw.len() + 1 >= BATCH_FLUSH_BYTES {
+            self.flush_scratch()?;
+            let inner = self.inner_mut();
+            inner.write_all(raw)?;
+            return inner.write_all(b"\n");
+        }
+        self.scratch.extend_from_slice(raw);
+        self.scratch.push(b'\n');
+        if self.scratch.len() >= BATCH_FLUSH_BYTES {
+            self.flush_scratch()?;
+        }
+        Ok(())
     }
 
-    /// Flushes the underlying writer.
+    /// Flushes any buffered records to the inner writer and flushes it.
     ///
     /// # Errors
     ///
     /// Returns any error from the underlying writer.
     pub fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+        self.flush_scratch()?;
+        self.inner_mut().flush()
     }
 
-    /// Returns the underlying writer without flushing it.
-    pub fn into_inner(self) -> W {
-        self.inner
-    }
-
-    /// Returns a shared reference to the inner writer.
-    pub fn get_ref(&self) -> &W {
-        &self.inner
-    }
-
-    /// Returns a mutable reference to the inner writer.
-    pub fn get_mut(&mut self) -> &mut W {
-        &mut self.inner
-    }
-
-    /// Flushes the inner writer and returns it.
+    /// Writes any buffered records to the underlying writer and returns it without flushing it.
     ///
-    /// Records are passed to the inner writer as they are written, so finishing only flushes.
+    /// # Errors
+    ///
+    /// Returns any error from writing the buffered records. The writer is then dropped, which
+    /// retries the records that were not written once and ignores the result.
+    pub fn into_inner(mut self) -> io::Result<W> {
+        self.flush_scratch()?;
+        Ok(self.inner.take().expect("writer inner already taken"))
+    }
+
+    /// Writes any buffered records to the inner writer and returns a shared reference to it, so
+    /// every record written so far is visible through it. The inner writer is not flushed.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from writing the buffered records.
+    pub fn get_ref(&mut self) -> io::Result<&W> {
+        self.flush_scratch()?;
+        Ok(self.inner_ref())
+    }
+
+    /// Writes any buffered records to the inner writer and returns a mutable reference to it.
+    /// The inner writer is not flushed.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from writing the buffered records.
+    pub fn get_mut(&mut self) -> io::Result<&mut W> {
+        self.flush_scratch()?;
+        Ok(self.inner_mut())
+    }
+
+    /// Flushes any buffered records and the inner writer, then returns the inner writer.
+    ///
     /// When the inner writer is an `okazaki_bgzf::Writer`, call its `finish` as well to write the
     /// BGZF end-of-file marker.
     ///
     /// # Errors
     ///
-    /// Returns any error from flushing the inner writer.
+    /// Returns any error from writing buffered records or flushing the inner writer.
     pub fn finish(mut self) -> io::Result<W> {
-        self.inner.flush()?;
-        Ok(self.inner)
+        self.flush_scratch()?;
+        let mut inner = self.inner.take().expect("writer inner already taken");
+        inner.flush()?;
+        Ok(inner)
     }
 }
