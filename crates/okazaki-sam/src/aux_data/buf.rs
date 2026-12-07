@@ -269,9 +269,30 @@ impl AuxValueBuf {
     ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::InvalidInput`] if an array has more than `u32::MAX` elements. The
-    /// tag bytes are already appended to `dst` in that case.
+    /// Returns [`io::ErrorKind::InvalidInput`] if a `Z` or `H` value contains an embedded NUL byte
+    /// or an array has more than `u32::MAX` elements. On error `dst` is unchanged.
     pub fn encode_bam(&self, tag: Tag, dst: &mut Vec<u8>) -> io::Result<()> {
+        match self {
+            Self::String(s) if memchr::memchr(0, s).is_some() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "BAM Z aux string contains an embedded NUL byte",
+                ));
+            },
+            Self::Hex(h) if memchr::memchr(0, h).is_some() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "BAM H aux hex string contains an embedded NUL byte",
+                ));
+            },
+            Self::Array(arr) if u32::try_from(arr.len()).is_err() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "BAM B aux array length exceeds u32::MAX",
+                ));
+            },
+            _ => {},
+        }
         dst.extend_from_slice(tag.as_bytes());
         match self {
             Self::Character(c) => {
@@ -317,8 +338,7 @@ impl AuxValueBuf {
                 dst.push(0);
             },
             Self::Array(arr) => {
-                let count = u32::try_from(arr.len())
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                let count = arr.len() as u32;
                 dst.push(b'B');
                 dst.push(arr.subtype().as_byte());
                 dst.extend_from_slice(&count.to_le_bytes());

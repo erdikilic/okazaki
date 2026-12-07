@@ -417,3 +417,73 @@ fn writer_finish_flushes_and_returns_the_inner_writer() {
     let out = writer.finish().unwrap();
     assert_eq!(out.get_ref().as_slice(), b"@SQ\tSN:c\tLN:100\n");
 }
+
+#[test]
+fn record_rejects_empty_mandatory_columns_and_trailing_tab() {
+    let cases = [
+        // Empty RNAME (col 3)
+        "r\t4\t\t0\t255\t*\t*\t0\t0\t*\t*",
+        // Empty RNEXT (col 7)
+        "r\t4\t*\t0\t255\t*\t\t0\t0\t*\t*",
+        // Empty SEQ (col 10)
+        "r\t4\t*\t0\t255\t*\t*\t0\t0\t\t*",
+        // Empty QUAL (col 11), no aux
+        "r\t4\t*\t0\t255\t*\t*\t0\t0\t*\t",
+        // Empty QUAL (col 11), with aux
+        "r\t4\t*\t0\t255\t*\t*\t0\t0\t*\t\tNM:i:0",
+        // Trailing TAB after QUAL with no aux field
+        "r\t4\t*\t0\t255\t*\t*\t0\t0\t*\t*\t",
+        "r\t0\tc\t1\t60\t1M\t*\t0\t0\tA\tI\t",
+    ];
+    for line in cases {
+        assert_invalid_data(RecordRef::parse_line(line.as_bytes()));
+        assert_invalid_data(decode_line(line));
+    }
+}
+
+#[test]
+fn aux_encode_bam_rejects_embedded_nul_without_mutating_dst() {
+    let tag = Tag::new(b'X', b'Z');
+    for val in [
+        AuxValueBuf::String(b"ab\0cd".to_vec()),
+        AuxValueBuf::String(b"\0".to_vec()),
+        AuxValueBuf::Hex(b"AA\0BB".to_vec()),
+    ] {
+        let mut dst = b"prefix".to_vec();
+        let err = val.encode_bam(tag, &mut dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        assert_eq!(dst, b"prefix");
+    }
+}
+
+#[test]
+fn header_push_program_rejects_empty_base_id_and_preserves_non_utf8_suffix() {
+    let mut header = Header::new();
+    let err = header.push_program(b"", None, None, None).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    assert_eq!(header.programs().count(), 0);
+
+    let raw_id: &[u8] = b"prog\xff";
+    let first = header.push_program(raw_id, None, None, None).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].id, raw_id);
+
+    let second = header.push_program(raw_id, None, None, None).unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].id, b"prog\xff.1");
+    assert_eq!(second[0].previous_id.as_deref(), Some(raw_id));
+
+    let third = header.push_program(raw_id, None, None, None).unwrap();
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0].id, b"prog\xff.2");
+    assert_eq!(third[0].previous_id.as_deref(), Some(&b"prog\xff.1"[..]));
+}
+
+#[test]
+fn header_rejects_trailing_tab_on_structured_lines() {
+    for text in [&b"@HD\t\n"[..], b"@RG\t\n", b"@PG\t\n", b"@HD\tVN:1.6\t\n"] {
+        assert_invalid_data(Header::parse_sam_text(text));
+    }
+    let h = Header::parse_sam_text(b"@HD\n@CO\t\n").unwrap();
+    assert_eq!(h.records().len(), 2);
+}

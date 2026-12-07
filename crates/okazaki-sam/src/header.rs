@@ -278,7 +278,7 @@ impl Header {
                 ));
             }
             let mut fields = Vec::new();
-            if line.len() > 4 {
+            if line.len() >= 4 {
                 for tok in line[4..].split(|&b| b == b'\t') {
                     if tok.len() < 3 || tok[2] != b':' {
                         return Err(io::Error::new(
@@ -626,10 +626,11 @@ impl Header {
     ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::InvalidData`] if the existing records do not form valid chains:
-    /// two `@PG` records share an `ID`, a `PP` names no `@PG` record, or `PP` links form a
-    /// cycle. The header is unchanged on error, so a caller can warn and keep the header as
-    /// it is, or add a record without `PP` with [`push_record`](Self::push_record).
+    /// Returns [`io::ErrorKind::InvalidInput`] if `base_id` is empty, and
+    /// [`io::ErrorKind::InvalidData`] if the existing records do not form valid chains: two `@PG`
+    /// records share an `ID`, a `PP` names no `@PG` record, or `PP` links form a cycle. The header
+    /// is unchanged on error, so a caller can warn and keep the header as it is, or add a record
+    /// without `PP` with [`push_record`](Self::push_record).
     pub fn push_program(
         &mut self,
         base_id: &[u8],
@@ -637,6 +638,12 @@ impl Header {
         version: Option<&[u8]>,
         command_line: Option<&[u8]>,
     ) -> io::Result<Vec<AddedProgram>> {
+        if base_id.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "program base ID is empty",
+            ));
+        }
         let broken = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
         let lossy = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
 
@@ -688,7 +695,9 @@ impl Header {
         for leaf in leaves {
             let mut id = base_id.to_vec();
             while used.contains(&id) {
-                id = format!("{}.{suffix}", lossy(base_id)).into_bytes();
+                id.truncate(base_id.len());
+                id.push(b'.');
+                id.extend_from_slice(suffix.to_string().as_bytes());
                 suffix += 1;
             }
             used.insert(id.clone());

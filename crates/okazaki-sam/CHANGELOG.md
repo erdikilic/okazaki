@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.1 - 2026-12-07
+
+### Changed
+
+  * Stricter SAM parsing: empty or >254-byte QNAME, bad CIGAR, SEQ/QUAL length mismatch,
+    duplicate or incomplete `@SQ`, duplicate aux tags, lowercase or odd-length `H` values,
+    empty `B` arrays.
+
+### Fixed
+
+  * Range checks when encoding aux fields to BAM.
+
 ## 0.1.0 - 2026-12-02
 
 Initial release.

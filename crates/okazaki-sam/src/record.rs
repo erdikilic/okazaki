@@ -190,12 +190,14 @@ impl<'a> RecordRef<'a> {
     /// Splits a SAM alignment line (with the trailing `\r`/`\n` already removed) into its 11
     /// mandatory columns and the optional aux tail, without allocating.
     ///
-    /// Only the column count and QNAME length are validated here.
+    /// Validates column count, non-empty mandatory columns, QNAME length, and absence of a
+    /// trailing TAB after QUAL.
     ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::InvalidData`] if the line has fewer than 11 columns or QNAME is
-    /// empty or longer than 254 bytes.
+    /// Returns [`io::ErrorKind::InvalidData`] if the line has fewer than 11 columns, any mandatory
+    /// column is empty, QNAME is longer than 254 bytes, or a trailing TAB follows QUAL with no
+    /// auxiliary field.
     pub fn parse_line(line: &'a [u8]) -> io::Result<Self> {
         let mut tabs = [line.len(); 11];
         let mut pos = 0usize;
@@ -209,12 +211,30 @@ impl<'a> RecordRef<'a> {
                     ),
                 )
             })?;
+            if i > 0 && rel == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("empty mandatory SAM column {}", i + 1),
+                ));
+            }
             *slot = pos + rel;
             pos = *slot + 1;
         }
         // Optional 11th tab separating QUAL from optional aux tags.
         if let Some(rel) = memchr::memchr(b'\t', &line[pos..]) {
             tabs[10] = pos + rel;
+            if tabs[10] + 1 == line.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "trailing TAB after SAM QUAL column",
+                ));
+            }
+        }
+        if tabs[10] == pos {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty mandatory SAM column 11",
+            ));
         }
         // QNAME is `*` or 1..=254 bytes; longer names cannot be represented in BAM.
         if tabs[0] == 0 || tabs[0] > MAX_QNAME_LEN {
