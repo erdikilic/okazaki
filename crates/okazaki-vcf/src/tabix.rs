@@ -7,8 +7,10 @@
 //! the `.tbi` file. [`IndexedReader`] uses an index to read only the BGZF blocks that can hold
 //! records overlapping a region, and returns the records that overlap it.
 //!
-//! A VCF record covers the 1-based interval `POS..=POS + len(REF) - 1`, or `POS..=END` when INFO
-//! has an `END` value at or after POS, as htslib computes it when it builds an index. Positions
+//! A VCF record covers the 1-based interval from POS to the largest of `POS + len(REF) - 1`,
+//! INFO `END` (when at or after POS), `POS + |SVLEN| - 1` for a symbolic `<DEL>`, `<DUP>`,
+//! `<CNV>` or `<INV>` ALT allele, and `POS + LEN - 1` for the FORMAT `LEN` of a `<*>` or
+//! `<NON_REF>` reference block, as htslib 1.24 computes it when it builds an index. Positions
 //! are limited to below 2^29, the range of the tabix binning scheme; larger coordinates need a
 //! CSI index.
 //!
@@ -55,7 +57,7 @@ use okazaki_csi::merge_chunks;
 pub use okazaki_csi::{BinningIndex, Chunk};
 
 use crate::header::Header;
-use crate::indexing::{FORMAT_SAM, FORMAT_VCF, ReferenceBuilder, ZERO_BASED, walk_lines};
+use crate::indexing::{FORMAT_SAM, FORMAT_VCF, ReferenceBuilder, ZERO_BASED, vcf_end, walk_lines};
 use crate::reader::Reader as VcfReader;
 use crate::record::Record;
 
@@ -134,7 +136,8 @@ impl Config {
         meta: b'#',
         skip: 0,
     };
-    /// VCF: sequence in column 1, POS in column 2, the end derived from REF and INFO `END`.
+    /// VCF: sequence in column 1, POS in column 2, the end derived from REF, INFO `END`, INFO
+    /// `SVLEN` and FORMAT `LEN` (see the module documentation).
     pub const VCF: Self = Self {
         format: FORMAT_VCF,
         col_seq: 1,
@@ -181,6 +184,28 @@ fn read_i32<R: Read>(r: &mut R) -> io::Result<i32> {
 
 fn read_u64<R: Read>(r: &mut R) -> io::Result<u64> {
     read_bytes::<8, _>(r).map(u64::from_le_bytes)
+}
+
+/// Reads an optional trailing little-endian `u64`, returning `Ok(None)` at clean EOF and
+/// [`io::ErrorKind::UnexpectedEof`] if fewer than 8 bytes remain.
+fn read_optional_u64<R: Read>(r: &mut R) -> io::Result<Option<u64>> {
+    let mut buf = [0u8; 8];
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) if n == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated trailing unplaced record count",
+                ));
+            },
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(u64::from_le_bytes(buf)))
 }
 
 fn read_count<R: Read>(r: &mut R, what: &str) -> io::Result<usize> {
@@ -247,12 +272,7 @@ impl Index {
             references.push(ReferenceIndex { bins, intervals });
         }
 
-        let mut tail = [0u8; 8];
-        let unplaced_unmapped_count = match reader.read_exact(&mut tail) {
-            Ok(()) => Some(u64::from_le_bytes(tail)),
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => None,
-            Err(e) => return Err(e),
-        };
+        let unplaced_unmapped_count = read_optional_u64(reader)?;
 
         Ok(Self {
             format: config.format,
@@ -440,8 +460,10 @@ impl Index {
         let Some(reference) = self.references.get(ref_id) else {
             return Vec::new();
         };
-        let start = start.min(MAX_POSITION - 1);
-        let end = end.clamp(start + 1, MAX_POSITION);
+        let end = end.min(MAX_POSITION);
+        if start >= end {
+            return Vec::new();
+        }
         let bins = reg2bins(start, end, LINEAR_SHIFT, DEPTH);
         let window = (start >> LINEAR_SHIFT) as usize;
         let min_offset = reference
@@ -531,6 +553,12 @@ pub(crate) fn read_layout<R: Read>(reader: &mut R) -> io::Result<(Config, Vec<St
 pub(crate) fn write_layout(config: &Config, names: &[String], out: &mut Vec<u8>) -> io::Result<()> {
     let mut raw_names = Vec::new();
     for name in names {
+        if name.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tabix sequence name is empty",
+            ));
+        }
         if name.as_bytes().contains(&0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -650,8 +678,9 @@ impl<R: Read + Seek> IndexedReader<R> {
         Ok(Query {
             reader: &mut self.reader,
             chromosome: region.name().to_owned(),
-            start: region.start(),
-            end: region.end().unwrap_or(u64::MAX),
+            meta: self.index.meta,
+            start,
+            end,
             chunks,
             next_chunk: 0,
             chunk_end: None,
@@ -665,7 +694,10 @@ impl<R: Read + Seek> IndexedReader<R> {
 pub struct Query<'a, R> {
     reader: &'a mut VcfReader<okazaki_bgzf::Reader<R>>,
     chromosome: String,
+    meta: u8,
+    /// 0-based start of the region.
     start: u64,
+    /// 0-based exclusive end of the region.
     end: u64,
     chunks: Vec<Chunk>,
     next_chunk: usize,
@@ -675,7 +707,8 @@ pub struct Query<'a, R> {
 }
 
 impl<R: Read + Seek> Query<'_, R> {
-    /// Returns the next line inside the current chunk, moving to the next chunk as needed.
+    /// Returns the next data record inside the current chunk, moving to the next chunk as needed.
+    /// Blank lines and comment/header lines starting with `meta` are skipped without indexing.
     fn next_line(&mut self, record: &mut Record) -> io::Result<bool> {
         loop {
             let end = match self.chunk_end {
@@ -692,50 +725,48 @@ impl<R: Read + Seek> Query<'_, R> {
                     chunk.end
                 },
             };
-            if self.reader.get_ref().virtual_position() >= end
-                || self.reader.get_mut().fill_buf()?.is_empty()
-            {
+            if self.reader.get_ref().virtual_position() >= end {
                 self.chunk_end = None;
                 continue;
             }
-            if self.reader.read_record(record)? {
-                return Ok(true);
+            let buf = record.buf_mut();
+            if self.reader.get_mut().read_line(buf)? == 0 {
+                self.chunk_end = None;
+                continue;
             }
-            self.chunk_end = None;
+            let len = buf.trim_end_matches(['\n', '\r']).len();
+            buf.truncate(len);
+            if buf.is_empty() || buf.as_bytes()[0] == self.meta {
+                continue;
+            }
+            record.index()?;
+            return Ok(true);
         }
     }
 
-    /// Returns the 1-based inclusive interval covered by `record`: from POS to INFO `END`, or to
-    /// POS + len(REF) - 1 when `END` is absent, not an integer or before POS, as when the index
-    /// is built.
+    /// Returns the 0-based half-open interval covered by `record`, computed from its line as for
+    /// index construction: `beg = POS.saturating_sub(1)` and `end` as htslib's tabix computes
+    /// it from REF, INFO `END`, INFO `SVLEN` and FORMAT `LEN`.
     fn interval(record: &Record) -> io::Result<(u64, u64)> {
-        let start = record.position()?;
-        let end = record
-            .info()
-            .get("END")
-            .flatten()
-            .and_then(|end| end.parse::<u64>().ok())
-            .filter(|&end| end >= start);
-        let end = match end {
-            Some(end) => end,
-            None => start
-                .checked_add(record.reference_bases().len().max(1) as u64 - 1)
-                .ok_or_else(|| invalid(format!("VCF record at POS {start} ends beyond 2^64")))?,
-        };
-        Ok((start, end))
+        let pos = record.position()?;
+        let beg = i64::try_from(pos.saturating_sub(1))
+            .map_err(|_| invalid(format!("VCF record at POS {pos} is beyond 2^63")))?;
+        let end = vcf_end(record.as_str().as_bytes(), beg)
+            .ok_or_else(|| invalid(format!("VCF record at POS {pos} has no REF column")))?;
+        Ok((beg as u64, end as u64))
     }
 
     fn advance(&mut self) -> io::Result<Option<Record>> {
         let mut record = Record::default();
         while self.next_line(&mut record)? {
-            if record.as_str().starts_with('#') || record.chromosome() != self.chromosome {
+            if record.chromosome() != self.chromosome {
                 continue;
             }
-            let (start, end) = Self::interval(&record)?;
-            if start > self.end {
+            let (beg, end) = Self::interval(&record)?;
+            if beg >= self.end {
                 return Ok(None);
             }
-            if end >= self.start {
+            if end > self.start {
                 return Ok(Some(record));
             }
         }

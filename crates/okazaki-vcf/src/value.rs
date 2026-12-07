@@ -75,7 +75,8 @@ impl Value {
     /// # Errors
     ///
     /// Returns [`io::ErrorKind::InvalidData`] if a number does not parse, a Character value has
-    /// more than one character, or a non-flag field has no value.
+    /// more than one character, or a non-flag field has no value. A value given to a flag (as
+    /// in `DB=1`) is ignored, as htslib accepts it.
     pub fn parse(text: Option<&str>, number: Number, ty: Type) -> io::Result<Option<Self>> {
         if ty == Type::Flag {
             return Ok(Some(Self::Flag));
@@ -137,6 +138,9 @@ fn write_list<T>(
     items: &[Option<T>],
     w: impl Fn(&T) -> String,
 ) -> fmt::Result {
+    if items.is_empty() {
+        return f.write_str(".");
+    }
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
             f.write_str(",")?;

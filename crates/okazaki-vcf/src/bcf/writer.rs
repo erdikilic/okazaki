@@ -1,5 +1,6 @@
 //! BCF 2.2 writing.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use okazaki_bgzf::{AnyWriter, VirtualPosition};
@@ -47,8 +48,10 @@ fn invalid_data(msg: impl Into<String>) -> io::Error {
 /// - In FORMAT data, a sample that omits a trailing field stores it as missing (`.`), as htslib
 ///   does, so it is decoded as `.`. Values shorter than the longest of the record are padded with
 ///   end-of-vector markers (NUL bytes for strings).
-/// - `rlen` is `END - POS + 1` when INFO has an `END` at or after POS, and the length of REF
-///   otherwise.
+/// - `rlen` follows htslib 1.24: the record ends at the largest of INFO `END`, `POS + |SVLEN|` for
+///   a symbolic `<DEL>`, `<DUP>`, `<CNV>` or `<INV>` ALT allele, and `POS + LEN - 1` for the FORMAT
+///   `LEN` of a `<*>` or `<NON_REF>` reference block; `rlen` is at least the length of REF. `END`,
+///   `SVLEN` and `LEN` count only when the header defines them with `Type=Integer`.
 ///
 /// The header text is written unchanged; its string and contig dictionaries are derived as BCF
 /// 2.2 specifies (see [`crate::bcf`]), so readers that build them the same way decode the
@@ -98,7 +101,9 @@ struct Indexing<W> {
     indexer: Indexer,
     sort: SortCheck,
     /// Contig names by BCF contig index, set by [`Writer::write_header`].
-    contigs: Vec<Option<String>>,
+    contigs: BTreeMap<usize, String>,
+    /// Number of CSI reference slots derived from `contigs`.
+    n_refs: usize,
     /// Set when a record was written without being indexed; the index is then unusable.
     incomplete: bool,
 }
@@ -113,10 +118,15 @@ impl<W> Indexing<W> {
     ) -> io::Result<()> {
         let field = |i: usize| i32::from_le_bytes(shared[4 * i..4 * i + 4].try_into().unwrap());
         let (chrom, pos, rlen) = (field(0), field(1), field(2));
+        if pos < -1 {
+            self.incomplete = true;
+            return Err(invalid_data(format!(
+                "BCF record has invalid position {pos}"
+            )));
+        }
         let tid = usize::try_from(chrom).unwrap_or(usize::MAX);
-        let beg = u64::try_from(pos).unwrap_or(0);
-        let end = beg + u64::try_from(rlen).unwrap_or(0).max(1);
-        let name = self.contigs.get(tid).cloned().flatten().unwrap_or_default();
+        let (beg, end) = crate::bcf::site_interval(pos, rlen);
+        let name = self.contigs.get(&tid).map_or_default(String::as_str);
         let result = self
             .sort
             .check(tid, beg, |last| match last {
@@ -208,7 +218,7 @@ impl<W: Write> Writer<AnyWriter<W>> {
         bgzf.flush()?;
         indexer.replace_end(tail, bgzf.virtual_position());
         let inner = bgzf.finish()?;
-        Ok((inner, indexer.build(indexing.contigs.len())))
+        Ok((inner, indexer.build(indexing.n_refs)))
     }
 }
 
@@ -254,6 +264,13 @@ impl<W: Write> Writer<W> {
     /// text contains a NUL byte or exceeds 4 GiB, and any error from the underlying sink.
     pub fn write_header(&mut self, header: &Header) -> io::Result<()> {
         let dicts = Dictionaries::new(header)?;
+        let index_contigs = if self.indexing.is_some() {
+            let contigs = header.contig_dictionary()?;
+            let n_refs = csi::reference_count(&contigs)?;
+            Some((contigs, n_refs))
+        } else {
+            None
+        };
         let mut text = header.to_text().into_bytes();
         if text.contains(&0) {
             return Err(invalid_input("VCF header text contains a NUL byte"));
@@ -265,8 +282,11 @@ impl<W: Write> Writer<W> {
         self.inner.write_all(&l_text.to_le_bytes())?;
         self.inner.write_all(&text)?;
         self.dicts = Some(dicts);
-        if let Some(indexing) = self.indexing.as_deref_mut() {
-            indexing.contigs = header.contig_dictionary();
+        if let (Some(indexing), Some((contigs, n_refs))) =
+            (self.indexing.as_deref_mut(), index_contigs)
+        {
+            indexing.contigs = contigs;
+            indexing.n_refs = n_refs;
         }
         Ok(())
     }
@@ -324,6 +344,15 @@ impl<W: Write> Writer<W> {
     ///
     /// Returns any error from the underlying sink.
     pub fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+        let Some(indexing) = self.indexing.as_deref_mut() else {
+            return self.inner.flush();
+        };
+        let tail = (indexing.position)(&self.inner);
+        self.inner.flush()?;
+        let next = (indexing.position)(&self.inner);
+        if next != tail {
+            indexing.indexer.replace_end(tail, next);
+        }
+        Ok(())
     }
 }

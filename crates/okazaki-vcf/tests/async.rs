@@ -58,3 +58,32 @@ async fn reader_and_writer_match_blocking_for_plain_bgzf_and_gzip() {
         assert_eq!(writer.finish().await.unwrap(), blocking.into_inner());
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_reader_detects_bgzf_with_leading_extra_subfields() {
+    let text = b"##fileformat=VCFv4.3\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t5\t.\tA\tG\t.\tPASS\t.\n";
+    let mut bgzf = BgzfWriter::with_level(Vec::new(), CompressionLevel::FAST);
+    bgzf.write_all(text).unwrap();
+    let mut block = bgzf.finish().unwrap();
+
+    // Insert a 12-byte custom gzip extra subfield ('X','X', len=8, 8 zero bytes) before the BC
+    // subfield so the BC subfield sits past byte 18, and update XLEN and BSIZE accordingly.
+    let extra = [b'X', b'X', 8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let old_xlen = u16::from_le_bytes([block[10], block[11]]);
+    let new_xlen = old_xlen + extra.len() as u16;
+    block[10..12].copy_from_slice(&new_xlen.to_le_bytes());
+    let old_bsize = u16::from_le_bytes([block[16], block[17]]);
+    let new_bsize = old_bsize + extra.len() as u16;
+    block[16..18].copy_from_slice(&new_bsize.to_le_bytes());
+    block.splice(12..12, extra);
+    assert!(okazaki_bgzf::is_bgzf(&block));
+
+    let mut reader = AsyncReader::from_compressed(Cursor::new(block))
+        .await
+        .unwrap();
+    let header = reader.read_header().await.unwrap();
+    assert_eq!(header.file_format(), "VCFv4.3");
+    let mut rec = Record::default();
+    assert!(reader.read_record(&mut rec).await.unwrap());
+    assert_eq!(rec.position().unwrap(), 5);
+}

@@ -1,0 +1,57 @@
+##fileformat=VCFv4.5
+##contig=<ID=c1,length=100000>
+##contig=<ID=c2,length=100000>
+##contig=<ID=c3,length=100000>
+##contig=<ID=c4,length=100000>
+##contig=<ID=c5,length=100000>
+##contig=<ID=c6,length=100000>
+##contig=<ID=c7,length=100000>
+##contig=<ID=c8,length=100000>
+##contig=<ID=c9,length=100000>
+##contig=<ID=c10,length=100000>
+##contig=<ID=c11,length=100000>
+##contig=<ID=c12,length=100000>
+##contig=<ID=c13,length=100000>
+##contig=<ID=c14,length=100000>
+##contig=<ID=c15,length=100000>
+##contig=<ID=c16,length=100000>
+##contig=<ID=c17,length=100000>
+##contig=<ID=c18,length=100000>
+##contig=<ID=c19,length=100000>
+##contig=<ID=c20,length=100000>
+##contig=<ID=c21,length=100000>
+##contig=<ID=c22,length=100000>
+##contig=<ID=c23,length=100000>
+##contig=<ID=c24,length=100000>
+##INFO=<ID=END,Number=1,Type=Integer,Description="End">
+##INFO=<ID=SVLEN,Number=A,Type=Integer,Description="SV length">
+##INFO=<ID=XSVLEN,Number=1,Type=Integer,Description="x">
+##INFO=<ID=X,Number=.,Type=Integer,Description="x">
+##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description="DP">
+##FORMAT=<ID=LEN,Number=1,Type=Integer,Description="LEN">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	S1	S2
+c1	1000	del1	A	<DEL>	.	PASS	SVLEN=-30000	GT	0/1	0/0
+c2	1000	dup	A	G,<DUP:TANDEM>	.	PASS	SVLEN=.,500	GT	0/1	0/0
+c3	10	shortend	ACGTACGT	A	.	PASS	END=11	GT	0/1	0/0
+c4	100	block	A	<*>	.	PASS	.	GT:LEN	0/0:500	0/0:20
+c5	300	endsv	A	<DEL>	.	PASS	END=350;SVLEN=1000	GT	0/1	0/0
+c6	400	endref	ACG	<DEL>	.	PASS	END=401	GT	0/1	0/0
+c7	100	ins	A	<INS>	.	PASS	SVLEN=500	GT	0/1	0/0
+c8	100	delme	A	<DEL:ME:ALU>	.	PASS	SVLEN=-200	GT	0/1	0/0
+c9	100	delx	A	<DELX>	.	PASS	SVLEN=-200	GT	0/1	0/0
+c10	100	quirk	A	G,<DEL>	.	PASS	SVLEN=3;X=1,800	GT	0/1	0/0
+c11	100	nonref	A	<NON_REF>	.	PASS	.	GT:DP:LEN	0/0:5:50	./.:3
+c12	100	lenmiss	A	<*>	.	PASS	.	GT:LEN	0/0:.	0/0:.
+c13	100	xsvlen	A	<DEL>	.	PASS	XSVLEN=5;SVLEN=-300	GT	0/1	0/0
+c14	100	svend	A	<DEL>	.	PASS	SVLEN=-300;END=150	GT	0/1	0/0
+c15	100	enddot	A	<DEL>	.	PASS	END=.	GT	0/1	0/0
+c16	100	refblock	ACGT	<*>	.	PASS	.	GT:LEN	0/0:2	0/0:1
+c17	100	dupplus	A	<DUP>	.	PASS	SVLEN=+250	GT	0/1	0/0
+c18	100	cnv	A	<CNV>	.	PASS	SVLEN=10	GT	0/1	0/0
+c19	100	lennoblock	A	<DEL>	.	PASS	.	GT:LEN	0/0:500	0/0:1
+c20	100	inv	A	<INV>	.	PASS	SVLEN=-40;END=120	GT	0/1	0/0
+c21	100	endlow	A	<DEL>	.	PASS	END=50;SVLEN=-10	GT	0/1	0/0
+c22	100	twoSV	A	<DEL>,<DUP>	.	PASS	SVLEN=-70,90	GT	0/1	0/0
+c23	100	lenend	A	<*>	.	PASS	END=180	GT:LEN	0/0:50	0/0:1
+c24	100	lenend2	A	<*>	.	PASS	END=130	GT:LEN	0/0:50	0/0:1

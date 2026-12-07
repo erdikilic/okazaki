@@ -178,13 +178,16 @@ impl Record {
 
     /// Sample columns.
     pub fn samples(&self) -> Samples<'_> {
-        let rest = match self.format_str() {
-            Some(_) if self.ends[8] < self.line.len() => &self.line[self.ends[8] + 1..],
-            _ => "",
+        let has_samples = self.ends.len() == MAX_FIXED && self.ends[8] < self.line.len();
+        let rest = if has_samples {
+            &self.line[self.ends[8] + 1..]
+        } else {
+            ""
         };
         Samples {
             format: self.format_str().unwrap_or_default(),
             rest,
+            has_samples,
         }
     }
 }
@@ -229,12 +232,13 @@ impl<'a> Info<'a> {
 pub struct Samples<'a> {
     format: &'a str,
     rest: &'a str,
+    has_samples: bool,
 }
 
 impl<'a> Samples<'a> {
     /// Number of sample columns.
     pub fn len(&self) -> usize {
-        if self.rest.is_empty() {
+        if !self.has_samples {
             0
         } else {
             memchr_iter(b'\t', self.rest.as_bytes()).count() + 1
@@ -243,13 +247,13 @@ impl<'a> Samples<'a> {
 
     /// Returns `true` if the record has no sample columns.
     pub fn is_empty(&self) -> bool {
-        self.rest.is_empty()
+        !self.has_samples
     }
 
     /// Iterates over the samples in column order.
     pub fn iter(&self) -> impl Iterator<Item = Sample<'a>> + 'a {
         let format = self.format;
-        (!self.rest.is_empty())
+        self.has_samples
             .then(|| self.rest.split('\t'))
             .into_iter()
             .flatten()
@@ -518,6 +522,9 @@ impl RecordBuilder {
             out.push(sample.clone());
         }
         self.samples = out;
+        if self.samples.is_empty() {
+            self.format.clear();
+        }
         Ok(self)
     }
 
@@ -588,6 +595,9 @@ impl RecordBuilder {
             if self.format.is_empty() {
                 return Err(bad("VCF samples without FORMAT keys"));
             }
+            if self.samples.is_empty() {
+                return Err(bad("VCF FORMAT keys without samples"));
+            }
             line.push('\t');
             push_list(&mut line, &self.format, ':');
             for sample in &self.samples {
@@ -611,11 +621,11 @@ impl RecordBuilder {
                 }
             }
         }
-        if line.contains(['\n', '\r'])
+        if line.contains(['\n', '\r', '\0'])
             || line.matches('\t').count()
                 != 7 + usize::from(!self.format.is_empty()) + self.samples.len()
         {
-            return Err(bad("VCF field contains a tab or line break"));
+            return Err(bad("VCF field contains a tab, line break or NUL byte"));
         }
         Record::parse(&line)
     }

@@ -162,9 +162,10 @@ pub(super) fn parse_floats(text: &str, out: &mut Vec<Option<f32>>) -> io::Result
 /// Encodes a VCF genotype as BCF allele codes, `(allele + 1) << 1 | phased`, with code 0 for a
 /// missing allele.
 ///
-/// A leading `|` or `/` (VCF 4.4) sets the phase of the first allele; without it, the first
-/// allele is phased when every separator is `|`, so a haploid call is phased. The value `.`
-/// alone is a single missing allele.
+/// The first allele's phasing bit follows htslib: an explicit VCF 4.4 leading `|` or `/` sets or
+/// clears it; otherwise it is set for a haploid call with a non-missing allele and for a call
+/// whose separators are all `|`. So `0|1` encodes as `03 05` and `0` as `03`. The value `.` alone
+/// is a single missing allele.
 pub(super) fn parse_genotype(text: &str, out: &mut Vec<i32>) -> io::Result<()> {
     let bad = || invalid_data(format!("invalid VCF genotype: {text}"));
     if text == "." {
@@ -177,9 +178,9 @@ pub(super) fn parse_genotype(text: &str, out: &mut Vec<i32>) -> io::Result<()> {
         _ => (None, text),
     };
     let start = out.len();
-    let mut all_phased = true;
     // Phase of the separator before the current allele.
     let mut sep_phased = false;
+    let mut all_phased = true;
     let mut rest = body;
     loop {
         let (allele, next) = match rest.find(['/', '|']) {
@@ -192,6 +193,9 @@ pub(super) fn parse_genotype(text: &str, out: &mut Vec<i32>) -> io::Result<()> {
         let code = if allele == "." {
             GT_MISSING
         } else {
+            if allele.is_empty() || !allele.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad());
+            }
             let a: i32 = allele.parse().map_err(|_| bad())?;
             if !(0..i32::MAX >> 1).contains(&a) {
                 return Err(bad());
@@ -201,14 +205,20 @@ pub(super) fn parse_genotype(text: &str, out: &mut Vec<i32>) -> io::Result<()> {
         out.push(code | i32::from(sep_phased));
         match next {
             Some((phased, tail)) => {
-                all_phased &= phased;
                 sep_phased = phased;
+                all_phased &= phased;
                 rest = tail;
             },
             None => break,
         }
     }
-    if explicit.unwrap_or(all_phased) {
+    let haploid = out.len() - start == 1;
+    let implied = if haploid {
+        out[start] != GT_MISSING
+    } else {
+        all_phased
+    };
+    if explicit.unwrap_or(implied) {
         out[start] |= 1;
     }
     Ok(())
@@ -226,16 +236,25 @@ mod tests {
 
     #[test]
     fn genotype_codes_match_the_bcf_specification() {
+        // Bytes written by bcftools 1.24 for the same text.
         assert_eq!(gt("0/1"), [0x02, 0x04]);
         assert_eq!(gt("0|1"), [0x03, 0x05]);
         assert_eq!(gt("./."), [0x00, 0x00]);
         assert_eq!(gt(".|."), [0x01, 0x01]);
+        assert_eq!(gt("0|."), [0x03, 0x01]);
         assert_eq!(gt("0"), [0x03]);
+        assert_eq!(gt("1"), [0x05]);
         assert_eq!(gt("."), [0x00]);
         assert_eq!(gt("0/1|2"), [0x02, 0x04, 0x07]);
+        assert_eq!(gt("0|1/1"), [0x02, 0x05, 0x04]);
+        assert_eq!(gt("1|0|1"), [0x05, 0x03, 0x05]);
         assert_eq!(gt("|0/1"), [0x03, 0x04]);
         assert_eq!(gt("/0|1"), [0x02, 0x05]);
-        for bad in ["", "a", "0/", "-1", "0//1", "|"] {
+        assert_eq!(gt("|."), [0x01]);
+        assert_eq!(gt("/0"), [0x02]);
+        assert_eq!(gt("|./."), [0x01, 0x00]);
+        assert_eq!(gt("/.|."), [0x00, 0x01]);
+        for bad in ["", "a", "0/", "-1", "+0/1", "0/+1", "0//1", "|"] {
             assert!(parse_genotype(bad, &mut Vec::new()).is_err(), "{bad}");
         }
     }

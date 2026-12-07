@@ -46,8 +46,8 @@ use crate::record::Record;
 /// Decoded input of [`Reader::from_path`] and [`Reader::from_compressed`].
 pub type Decompressed = BufReader<Pin<Box<dyn AsyncRead + Send>>>;
 
-/// Bytes read ahead to detect the compression format (a full BGZF header).
-const MAGIC_LEN: usize = 18;
+/// Bytes read ahead to detect the compression format (a BGZF header with optional subfields).
+const MAGIC_LEN: usize = 64;
 
 /// An asynchronous VCF reader. Call [`Reader::read_header`] once, then
 /// [`Reader::read_record`] until it returns `Ok(false)`.

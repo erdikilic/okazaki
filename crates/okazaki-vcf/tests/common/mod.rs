@@ -208,12 +208,14 @@ pub fn generated_vcf(seed: u64, n: usize) -> Vec<u8> {
     out
 }
 
-/// Overlap test used by htslib when it indexes VCF: `POS..=POS + len(REF) - 1`, or `END`.
+/// Overlap test used by htslib when it indexes VCF records without `SVLEN` or `LEN`: the record
+/// ends at the larger of `POS + len(REF) - 1` and INFO `END`.
 pub fn overlaps(record: &Record, start: u64, end: u64) -> bool {
     let pos = record.position().unwrap();
+    let ref_end = pos + record.reference_bases().len() as u64 - 1;
     let rec_end = match record.info().get("END") {
-        Some(Some(e)) => e.parse().unwrap(),
-        _ => pos + record.reference_bases().len() as u64 - 1,
+        Some(Some(e)) => ref_end.max(e.parse().unwrap()),
+        _ => ref_end,
     };
     pos <= end && rec_end >= start
 }

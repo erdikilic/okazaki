@@ -33,6 +33,7 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Read};
 use std::path::Path;
@@ -61,6 +62,7 @@ const TYPE_CHAR: u8 = 7;
 
 const FLOAT_MISSING: u32 = 0x7f80_0001;
 const FLOAT_END_OF_VECTOR: u32 = 0x7f80_0002;
+const CHAR_MISSING: u8 = 0x07;
 
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
@@ -152,6 +154,9 @@ impl<'a> Cursor<'a> {
             count = usize::try_from(self.typed_int()?)
                 .map_err(|_| invalid("negative BCF vector length"))?;
         }
+        if ty == TYPE_MISSING && count != 0 {
+            return Err(invalid("BCF missing type with non-zero length"));
+        }
         Ok((ty, count))
     }
 
@@ -187,7 +192,9 @@ impl<'a> Cursor<'a> {
         if ty != TYPE_CHAR {
             return Err(invalid("expected a BCF character vector"));
         }
-        trim_nul(raw)
+        let s = trim_nul(raw)?;
+        check_field_str(s)?;
+        Ok(s)
     }
 }
 
@@ -197,17 +204,36 @@ fn trim_nul(raw: &[u8]) -> io::Result<&str> {
     std::str::from_utf8(&raw[..end]).map_err(|_| invalid("BCF string is not UTF-8"))
 }
 
+/// Rejects tabs, line breaks and NUL bytes that would shift VCF columns or inject lines.
+fn check_field_str(s: &str) -> io::Result<()> {
+    if s.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r' | 0)) {
+        return Err(invalid("BCF string contains a tab, line break or NUL byte"));
+    }
+    Ok(())
+}
+
+/// Appends a NUL-terminated BCF character vector to `out`, translating `0x07` (`bcf_str_missing`)
+/// to `.`. Returns the number of bytes appended.
+fn push_bcf_str(out: &mut String, raw: &[u8]) -> io::Result<usize> {
+    let s = trim_nul(raw)?;
+    check_field_str(s)?;
+    if memchr::memchr(CHAR_MISSING, s.as_bytes()).is_some() {
+        for c in s.chars() {
+            out.push(if c == '\x07' { '.' } else { c });
+        }
+    } else {
+        out.push_str(s);
+    }
+    Ok(s.len())
+}
+
 /// Looks up dictionary entry `idx`.
-fn lookup<'d>(dict: &'d [Option<String>], idx: i32, what: &str) -> io::Result<&'d str> {
-    usize::try_from(idx)
-        .ok()
-        .and_then(|i| dict.get(i))
-        .and_then(Option::as_deref)
-        .ok_or_else(|| {
-            invalid(format!(
-                "BCF {what} index {idx} not in the header dictionary"
-            ))
-        })
+fn lookup<'d>(dict: &'d HashMap<i32, String>, idx: i32, what: &str) -> io::Result<&'d str> {
+    dict.get(&idx).map(String::as_str).ok_or_else(|| {
+        invalid(format!(
+            "BCF {what} index {idx} not in the header dictionary"
+        ))
+    })
 }
 
 /// Appends a numeric vector as comma-separated VCF text, stopping at the end-of-vector marker.
@@ -238,11 +264,7 @@ fn push_numbers(out: &mut String, ty: u8, count: usize, raw: &[u8]) -> usize {
 /// for a vector without elements.
 fn push_vector(out: &mut String, ty: u8, count: usize, raw: &[u8]) -> io::Result<()> {
     let written = match ty {
-        TYPE_CHAR => {
-            let s = trim_nul(raw)?;
-            out.push_str(s);
-            s.len()
-        },
+        TYPE_CHAR => push_bcf_str(out, raw)?,
         TYPE_MISSING => 0,
         _ => push_numbers(out, ty, count, raw),
     };
@@ -254,13 +276,39 @@ fn push_vector(out: &mut String, ty: u8, count: usize, raw: &[u8]) -> io::Result
 
 /// Appends a BCF genotype vector (`(allele + 1) << 1 | phased`) as VCF text. Returns `false`
 /// if the vector holds no alleles.
-fn push_genotype(out: &mut String, ty: u8, count: usize, raw: &[u8]) -> bool {
+///
+/// As in htslib, the first allele's phasing bit is written as a VCF 4.4 leading `|` or `/` only
+/// when `explicit_phase` is set (header version 4.4 or later) and the bit differs from the phase
+/// the text implies: set for a non-missing haploid allele, otherwise set when every separator
+/// is `|`. Earlier versions never get a leading separator, so BCF written by htslib releases
+/// that left the bit clear decodes the same.
+fn push_genotype(out: &mut String, ty: u8, count: usize, raw: &[u8], explicit_phase: bool) -> bool {
+    let code = |i: usize| match element(ty, raw, i) {
+        Element::EndOfVector => None,
+        Element::Int(v) => Some(v),
+        Element::Missing | Element::Float(_) => Some(0),
+    };
+    if explicit_phase && let Some(first) = code(0) {
+        let mut ploidy = 1;
+        let mut rest_phased = true;
+        while let Some(v) = (ploidy < count).then(|| code(ploidy)).flatten() {
+            rest_phased &= v & 1 == 1;
+            ploidy += 1;
+        }
+        let implied = if ploidy == 1 {
+            first >> 1 != 0
+        } else {
+            rest_phased
+        };
+        let phased = first & 1 == 1;
+        if phased != implied {
+            out.push(if phased { '|' } else { '/' });
+        }
+    }
     let mut n = 0;
     for i in 0..count {
-        let v = match element(ty, raw, i) {
-            Element::EndOfVector => break,
-            Element::Int(v) => v,
-            Element::Missing | Element::Float(_) => 0,
+        let Some(v) = code(i) else {
+            break;
         };
         if n > 0 {
             out.push(if v & 1 == 1 { '|' } else { '/' });
@@ -276,27 +324,67 @@ fn push_genotype(out: &mut String, ty: u8, count: usize, raw: &[u8]) -> bool {
     n > 0
 }
 
+/// Returns the 0-based half-open interval `[beg, end)` of a BCF record from its stored `pos`
+/// (0-based, at least -1) and `rlen`, as htslib indexes it: `end = pos + rlen`, with `beg`
+/// clamped to 0 and the interval at least one base long.
+pub(crate) fn site_interval(pos: i32, rlen: i32) -> (u64, u64) {
+    let beg = u64::try_from(pos).unwrap_or(0);
+    let end = u64::try_from(i64::from(pos) + i64::from(rlen.max(1))).unwrap_or(0);
+    (beg, end.max(beg + 1))
+}
+
 /// Decoding tables derived from the header.
 #[derive(Debug, Default)]
 struct Dictionaries {
-    strings: Vec<Option<String>>,
-    contigs: Vec<Option<String>>,
-    /// INFO and FORMAT key types by string dictionary index.
-    info_types: Vec<Option<Type>>,
+    strings: HashMap<i32, String>,
+    contigs: HashMap<i32, String>,
+    /// INFO key types by string dictionary index.
+    info_types: HashMap<i32, Type>,
+    /// Sample columns declared by the header.
+    samples: usize,
+    /// Whether the header version (VCF 4.4 or later) allows a leading genotype phase.
+    explicit_phase: bool,
 }
 
 impl Dictionaries {
-    fn new(header: &Header) -> Self {
-        let strings = header.string_dictionary();
-        let info_types = strings
-            .iter()
-            .map(|s| s.as_deref().and_then(|id| header.info(id)).map(|d| d.ty))
-            .collect();
-        Self {
-            strings,
-            contigs: header.contig_dictionary(),
-            info_types,
+    fn new(header: &Header) -> io::Result<Self> {
+        let raw_strings = header.string_dictionary()?;
+        let raw_contigs = header.contig_dictionary()?;
+        let mut strings = HashMap::with_capacity(raw_strings.len());
+        let mut info_types = HashMap::new();
+        for (idx, name) in raw_strings {
+            check_field_str(&name)?;
+            let key = idx as i32;
+            if let Some(def) = header.info(&name) {
+                info_types.insert(key, def.ty);
+            }
+            strings.insert(key, name);
         }
+        let mut contigs = HashMap::with_capacity(raw_contigs.len());
+        for (idx, name) in raw_contigs {
+            check_field_str(&name)?;
+            contigs.insert(idx as i32, name);
+        }
+        Ok(Self {
+            strings,
+            contigs,
+            info_types,
+            samples: header.samples().len(),
+            explicit_phase: allows_explicit_phase(header.file_format()),
+        })
+    }
+}
+
+/// Whether a `##fileformat` version such as `VCFv4.4` is VCF 4.4 or later.
+fn allows_explicit_phase(file_format: &str) -> bool {
+    let Some(version) = file_format.strip_prefix("VCFv") else {
+        return false;
+    };
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) >= (4, 4),
+        (Some(major), None) => major > 4,
+        _ => false,
     }
 }
 
@@ -342,6 +430,11 @@ impl<R> Reader<R> {
         }
     }
 
+    /// Returns a shared reference to the underlying stream.
+    pub fn get_ref(&self) -> &R {
+        &self.inner
+    }
+
     /// Returns a mutable reference to the underlying stream.
     pub fn get_mut(&mut self) -> &mut R {
         &mut self.inner
@@ -371,8 +464,9 @@ impl<R: Read> Reader<R> {
         let l_text = u32::from_le_bytes([magic[5], magic[6], magic[7], magic[8]]) as usize;
         let mut text = Vec::new();
         read_exact_into(&mut self.inner, &mut text, l_text)?;
-        let header = Header::parse(&text)?;
-        self.dicts = Dictionaries::new(&header);
+        let end = memchr::memchr(0, &text).unwrap_or(text.len());
+        let header = Header::parse(&text[..end])?;
+        self.dicts = Dictionaries::new(&header)?;
         Ok(header)
     }
 
@@ -514,6 +608,12 @@ fn decode(dicts: &Dictionaries, shared: &[u8], indiv: &[u8], line: &mut String) 
     let n_allele = n_allele_info >> 16;
     let n_sample = (n_fmt_sample & 0x00ff_ffff) as usize;
     let n_fmt = n_fmt_sample >> 24;
+    if n_fmt > 0 && n_sample != dicts.samples {
+        return Err(invalid(format!(
+            "BCF record has {n_sample} samples, the header declares {}",
+            dicts.samples
+        )));
+    }
 
     line.push_str(lookup(&dicts.contigs, chrom, "contig")?);
     let pos = i64::from(pos) + 1;
@@ -555,6 +655,9 @@ fn decode(dicts: &Dictionaries, shared: &[u8], indiv: &[u8], line: &mut String) 
 
     line.push('\t');
     let (ty, count, raw) = c.typed()?;
+    if !matches!(ty, TYPE_MISSING | TYPE_INT8 | TYPE_INT16 | TYPE_INT32) {
+        return Err(invalid("expected integer or missing BCF FILTER vector"));
+    }
     let mut n_filters = 0;
     for i in 0..count {
         match element(ty, raw, i) {
@@ -585,11 +688,10 @@ fn decode(dicts: &Dictionaries, shared: &[u8], indiv: &[u8], line: &mut String) 
         }
         line.push_str(name);
         let (ty, count, raw) = c.typed()?;
-        let is_flag = usize::try_from(key)
-            .ok()
-            .and_then(|k| dicts.info_types.get(k).copied().flatten())
-            == Some(Type::Flag);
-        if !is_flag {
+        let is_flag = dicts.info_types.get(&key).copied() == Some(Type::Flag);
+        // A flag carries no value unless one was given in the text (`DB=1`), which htslib
+        // stores and prints back.
+        if !is_flag || (ty != TYPE_MISSING && count > 0) {
             line.push('=');
             push_vector(line, ty, count, raw)?;
         }
@@ -659,12 +761,12 @@ fn decode_samples(
             let size = type_size(f.ty)?;
             let raw = &f.raw[s * f.count * size..(s + 1) * f.count * size];
             let field_start = line.len();
-            let present = if f.name == "GT" && matches!(f.ty, TYPE_INT8 | TYPE_INT16 | TYPE_INT32) {
-                push_genotype(line, f.ty, f.count, raw)
+            let present = if f.ty == TYPE_MISSING {
+                false
+            } else if f.name == "GT" && matches!(f.ty, TYPE_INT8 | TYPE_INT16 | TYPE_INT32) {
+                push_genotype(line, f.ty, f.count, raw, dicts.explicit_phase)
             } else if f.ty == TYPE_CHAR {
-                let s = trim_nul(raw)?;
-                line.push_str(s);
-                !s.is_empty()
+                push_bcf_str(line, raw)? > 0
             } else {
                 push_numbers(line, f.ty, f.count, raw) > 0
             };
@@ -681,4 +783,61 @@ fn decode_samples(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(codes: &[u8], explicit_phase: bool) -> String {
+        let mut out = String::new();
+        push_genotype(&mut out, TYPE_INT8, codes.len(), codes, explicit_phase);
+        out
+    }
+
+    #[test]
+    fn genotypes_print_like_htslib() {
+        // (bytes, text under a VCF 4.4 header, text under VCF 4.3 or earlier), as printed by
+        // bcftools 1.24.
+        let cases: &[(&[u8], &str, &str)] = &[
+            (&[0x03, 0x05], "0|1", "0|1"),
+            (&[0x02, 0x05], "/0|1", "0|1"),
+            (&[0x02, 0x04], "0/1", "0/1"),
+            (&[0x03, 0x04], "|0/1", "0/1"),
+            (&[0x03], "0", "0"),
+            (&[0x02], "/0", "0"),
+            (&[0x05], "1", "1"),
+            (&[0x00], ".", "."),
+            (&[0x01], "|.", "."),
+            (&[0x01, 0x01], ".|.", ".|."),
+            (&[0x00, 0x00], "./.", "./."),
+            (&[0x00, 0x01], "/.|.", ".|."),
+            (&[0x01, 0x00], "|./.", "./."),
+            (&[0x02, 0x05, 0x04], "0|1/1", "0|1/1"),
+            (&[0x05, 0x02, 0x05], "|1/0|1", "1/0|1"),
+            (&[0x04, 0x03, 0x05], "/1|0|1", "1|0|1"),
+            (&[0x03, 0x04, 0x81], "|0/1", "0/1"),
+        ];
+        for &(codes, v44, v43) in cases {
+            assert_eq!(text(codes, true), v44, "{codes:02x?}");
+            assert_eq!(text(codes, false), v43, "{codes:02x?}");
+        }
+    }
+
+    #[test]
+    fn explicit_phase_follows_the_header_version() {
+        for (version, expected) in [
+            ("VCFv4.4", true),
+            ("VCFv4.5", true),
+            ("VCFv5.0", true),
+            ("VCFv5", true),
+            ("VCFv4.3", false),
+            ("VCFv4.2", false),
+            ("VCFv4", false),
+            ("", false),
+            ("4.4", false),
+        ] {
+            assert_eq!(allows_explicit_phase(version), expected, "{version}");
+        }
+    }
 }

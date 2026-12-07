@@ -7,6 +7,7 @@
 //! key-value pairs; INFO, FORMAT, FILTER and contig lines are also available as typed
 //! definitions ([`InfoDef`], [`FormatDef`], [`FilterDef`], [`Contig`]).
 
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use std::{fmt, io};
 
@@ -329,11 +330,23 @@ fn parse_map(value: &str) -> io::Result<Vec<(String, String)>> {
     let mut chars = inner.chars().peekable();
     while chars.peek().is_some() {
         let mut key = String::new();
+        let mut found_eq = false;
         for c in chars.by_ref() {
             if c == '=' {
+                found_eq = true;
                 break;
             }
+            if c == ',' {
+                return Err(invalid(format!(
+                    "missing '=' in structured VCF meta value: {value}"
+                )));
+            }
             key.push(c);
+        }
+        if !found_eq {
+            return Err(invalid(format!(
+                "missing '=' in structured VCF meta value: {value}"
+            )));
         }
         let mut val = String::new();
         if chars.peek() == Some(&'"') {
@@ -428,7 +441,17 @@ impl Header {
                 continue;
             }
             if let Some(meta) = line.strip_prefix("##") {
-                header.push_record(HeaderRecord::parse(meta)?)?;
+                let record = HeaderRecord::parse(meta)?;
+                // As in htslib, the first definition of an INFO, FORMAT, FILTER or contig ID wins
+                // and later ones are dropped.
+                let duplicate = matches!(record.key(), "INFO" | "FORMAT" | "FILTER" | "contig")
+                    && header
+                        .records
+                        .iter()
+                        .any(|r| r.key() == record.key() && r.id() == record.id());
+                if !duplicate {
+                    header.push_record(record)?;
+                }
             } else if line.starts_with('#') {
                 header.samples = parse_column_line(line)?;
                 saw_columns = true;
@@ -496,7 +519,16 @@ impl Header {
             },
             _ => {},
         }
-        self.records.push(record);
+        if matches!(record.key(), "INFO" | "FORMAT" | "FILTER" | "contig")
+            && let Some(slot) = self
+                .records
+                .iter_mut()
+                .find(|r| r.key() == record.key() && r.id() == record.id())
+        {
+            *slot = record;
+        } else {
+            self.records.push(record);
+        }
         Ok(())
     }
 
@@ -624,47 +656,107 @@ impl Header {
         out
     }
 
-    /// Builds the BCF string dictionary: `PASS` first, then the IDs of FILTER, INFO and FORMAT
-    /// lines in header order, each once. An `IDX` field places an ID at that index instead.
-    pub(crate) fn string_dictionary(&self) -> Vec<Option<String>> {
-        let mut dict = vec![Some("PASS".to_owned())];
-        for record in &self.records {
-            if !matches!(record.key(), "FILTER" | "INFO" | "FORMAT") {
-                continue;
-            }
-            let Some(id) = record.id() else { continue };
-            place(&mut dict, id, record.get("IDX"));
-        }
-        dict
+    /// Builds the BCF string dictionary: `PASS` at index 0, then the IDs of FILTER, INFO and
+    /// FORMAT lines in header order, each once, honouring `IDX` fields.
+    ///
+    /// IDs are numbered in header order as htslib does: an explicit `IDX` is validated and used,
+    /// and an ID without one takes the index after the highest assigned so far.
+    pub(crate) fn string_dictionary(&self) -> io::Result<BTreeMap<usize, String>> {
+        let entries = self.records.iter().filter_map(|r| {
+            matches!(r.key(), "FILTER" | "INFO" | "FORMAT")
+                .then(|| r.id().map(|id| (id, r.get("IDX"))))
+                .flatten()
+        });
+        build_dictionary(entries, "string", true)
     }
 
     /// Builds the BCF contig dictionary from the contig lines, honouring `IDX` fields.
-    pub(crate) fn contig_dictionary(&self) -> Vec<Option<String>> {
-        let mut dict = Vec::new();
-        for record in self.records.iter().filter(|r| r.key() == "contig") {
-            if let Some(id) = record.id() {
-                place(&mut dict, id, record.get("IDX"));
-            }
-        }
-        dict
+    ///
+    /// Explicit `IDX` entries are validated and placed first; unindexed contigs are then assigned
+    /// to the next free slot from 0 upwards.
+    pub(crate) fn contig_dictionary(&self) -> io::Result<BTreeMap<usize, String>> {
+        let entries = self.records.iter().filter_map(|r| {
+            (r.key() == "contig")
+                .then(|| r.id().map(|id| (id, r.get("IDX"))))
+                .flatten()
+        });
+        build_dictionary(entries, "contig", false)
     }
 }
 
-/// Inserts `id` into a BCF dictionary at `idx`, or appends it unless already present.
-fn place(dict: &mut Vec<Option<String>>, id: &str, idx: Option<&str>) {
-    match idx.and_then(|i| i.parse::<usize>().ok()) {
-        Some(i) if i < (1 << 24) => {
-            if dict.len() <= i {
-                dict.resize(i + 1, None);
-            }
-            dict[i] = Some(id.to_owned());
-        },
-        _ => {
-            if !dict.iter().any(|d| d.as_deref() == Some(id)) {
-                dict.push(Some(id.to_owned()));
-            }
-        },
+/// Parses a non-negative BCF `IDX` value fitting in `i32`.
+fn parse_idx(raw: &str) -> io::Result<usize> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid(format!("invalid BCF IDX value: {raw}")));
     }
+    let idx = raw
+        .parse::<i32>()
+        .map_err(|_| invalid(format!("BCF IDX value out of range: {raw}")))?;
+    usize::try_from(idx).map_err(|_| invalid(format!("BCF IDX value out of range: {raw}")))
+}
+
+/// Builds a sparse BCF dictionary (`idx -> id`) in header order as htslib does: explicit `IDX`
+/// entries are validated and placed at their requested slot, and unindexed IDs receive the index
+/// after the highest assigned so far. When `reserve_pass` is true, slot 0 is reserved for `PASS`.
+fn build_dictionary<'a>(
+    entries: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    what: &str,
+    reserve_pass: bool,
+) -> io::Result<BTreeMap<usize, String>> {
+    let mut dict = BTreeMap::new();
+    let mut id_to_idx: HashMap<&'a str, usize> = HashMap::new();
+    if reserve_pass {
+        dict.insert(0, "PASS".to_owned());
+        id_to_idx.insert("PASS", 0);
+    }
+
+    // One pass in header order, as htslib does: an ID without IDX takes the index after the
+    // highest one assigned so far.
+    let mut next = usize::from(reserve_pass);
+    for (id, idx) in entries {
+        let Some(raw) = idx else {
+            if id_to_idx.contains_key(id) {
+                continue;
+            }
+            if i32::try_from(next).is_err() {
+                return Err(invalid(format!(
+                    "BCF {what} dictionary exceeds 2^31 - 1 entries"
+                )));
+            }
+            if let Some(other) = dict.get(&next) {
+                return Err(invalid(format!(
+                    "BCF {what} dictionary IDX={next} is claimed by both {other} and {id}"
+                )));
+            }
+            dict.insert(next, id.to_owned());
+            id_to_idx.insert(id, next);
+            next = next.saturating_add(1);
+            continue;
+        };
+        let i = parse_idx(raw)?;
+        if reserve_pass && i == 0 && id != "PASS" {
+            return Err(invalid(format!(
+                "BCF {what} dictionary IDX=0 is reserved for PASS, not {id}"
+            )));
+        }
+        if let Some(&prev) = id_to_idx.get(id) {
+            if prev != i {
+                return Err(invalid(format!(
+                    "BCF {what} dictionary ID {id} has conflicting IDX values {prev} and {i}"
+                )));
+            }
+            continue;
+        }
+        if let Some(other) = dict.get(&i) {
+            return Err(invalid(format!(
+                "BCF {what} dictionary IDX={i} is claimed by both {other} and {id}"
+            )));
+        }
+        dict.insert(i, id.to_owned());
+        id_to_idx.insert(id, i);
+        next = next.max(i.saturating_add(1));
+    }
+    Ok(dict)
 }
 
 /// Replaces the definition with the same ID as `def`, or appends `def`.
@@ -708,5 +800,27 @@ fn parse_column_line(line: &str) -> io::Result<Vec<String>> {
         None => Ok(Vec::new()),
         Some("FORMAT") => Ok(columns.map(str::to_owned).collect()),
         Some(_) => Err(invalid(format!("malformed VCF #CHROM line: {line}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_without_idx_follow_the_highest_index_as_in_htslib() {
+        // bcftools 1.24 numbers this header PASS=0, C=1, A=3, B=4.
+        let header = Header::parse(
+            b"##fileformat=VCFv4.2\n\
+              ##contig=<ID=1>\n\
+              ##INFO=<ID=A,Number=1,Type=Integer,Description=\"a\",IDX=3>\n\
+              ##INFO=<ID=B,Number=1,Type=Integer,Description=\"b\">\n\
+              ##INFO=<ID=C,Number=1,Type=Integer,Description=\"c\",IDX=1>\n\
+              #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        )
+        .unwrap();
+        let dict: Vec<(usize, String)> = header.string_dictionary().unwrap().into_iter().collect();
+        let expected = [(0, "PASS"), (1, "C"), (3, "A"), (4, "B")];
+        assert_eq!(dict, expected.map(|(i, id)| (i, id.to_owned())).to_vec());
     }
 }

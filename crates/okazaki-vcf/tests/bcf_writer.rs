@@ -100,17 +100,13 @@ fn round_trips_wide_vectors_and_unusual_genotypes() {
     vcf.push_str("c0\t2\tr1;r2\tAC\tA,<DEL>\t0\t.\t.\tGT\t60/61\t|0/1\t.\n");
     vcf.push_str("c0\t0\t.\t.\t.\t.\tPASS\t.\tGT:XT\t.\t1\t0/0\n");
     let decoded = check_round_trip(vcf.as_bytes());
-    // Omitted trailing fields are stored as missing values, and the leading phase of `|0/1` is
-    // stored but not printed by the decoder.
+    // Omitted trailing fields are stored as missing values; leading `|` on `|0/1` round-trips.
     let (_, records) = okazaki_records(vcf.as_bytes());
     assert_eq!(
         decoded[0].as_str(),
         records[0].as_str().replace("\t.:.\t1", "\t.:.:.\t1:.:.")
     );
-    assert_eq!(
-        decoded[1].as_str().replace("\t0/1\t", "\t|0/1\t"),
-        records[1].as_str()
-    );
+    assert_eq!(decoded[1].as_str(), records[1].as_str());
     assert_eq!(
         decoded[2].as_str(),
         "c0\t0\t.\t.\t.\t.\tPASS\t.\tGT:XT\t.:.\t1:.\t0/0:."
@@ -143,7 +139,6 @@ fn rejects_records_the_header_cannot_encode() {
         ("c0\t1\t.\tA\t.\t.\tq10\t.", io::ErrorKind::InvalidInput),
         ("c0\t1\t.\tA\t.\t.\tDP\t.", io::ErrorKind::InvalidInput),
         ("c0\t1\t.\tA\t.\t.\t.\tXX=1", io::ErrorKind::InvalidInput),
-        ("c0\t1\t.\tA\t.\t.\t.\tFL=1", io::ErrorKind::InvalidData),
         ("c0\t1\t.\tA\t.\t.\t.\tDP", io::ErrorKind::InvalidData),
         ("c0\t1\t.\tA\t.\t.\t.\tDP=x", io::ErrorKind::InvalidData),
         (
@@ -175,4 +170,188 @@ fn rejects_records_the_header_cannot_encode() {
     writer
         .write_record(&record("c0\t1\t.\tA\t.\t.\t.\tDP=3;FL\tGT\t0"))
         .unwrap();
+}
+
+#[test]
+fn genotype_phasing_and_vcf_4_4_round_trip_through_bcf() {
+    let vcf = concat!(
+        "##fileformat=VCFv4.4\n",
+        "##contig=<ID=c0>\n",
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\ts3\ts4\n",
+        "c0\t10\t.\tA\tC\t.\tPASS\t.\tGT\t0|1\t.|.\t0\t|0/1\n",
+        "c0\t11\t.\tA\tC\t.\tPASS\t.\tGT\t/0|1\t|.\t/0\t0|1/1\n",
+    );
+    let decoded = check_round_trip(vcf.as_bytes());
+    let (_, records) = okazaki_records(vcf.as_bytes());
+    assert_eq!(decoded, records);
+
+    // Leading '+' on genotype allele is rejected.
+    let (header, _) = okazaki_records(vcf.as_bytes());
+    let mut writer = bcf::Writer::from_uncompressed(Vec::new());
+    writer.write_header(&header).unwrap();
+    let bad = Record::parse("c0\t10\t.\tA\tC\t.\tPASS\t.\tGT\t+0/1\t0/1\t0/1\t0/1").unwrap();
+    assert_eq!(
+        writer.write_record(&bad).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn bcf_position_and_rlen_boundary_handling() {
+    let header = Header::parse(
+        b"##fileformat=VCFv4.3\n\
+          ##contig=<ID=c0>\n\
+          ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+          #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+    )
+    .unwrap();
+    let rec_zero = Record::parse("c0\t0\t.\tN\t<DEL>\t.\t.\tEND=10").unwrap();
+    let rec_max = Record::parse("c0\t2147483648\t.\tA\tC\t.\t.\t.").unwrap();
+    let mut writer = bcf::Writer::from_uncompressed(Vec::new());
+    writer.write_header(&header).unwrap();
+    writer.write_record(&rec_zero).unwrap();
+    writer.write_record(&rec_max).unwrap();
+    let raw = writer.into_inner();
+
+    let mut reader = bcf::Reader::from_decompressed(raw.as_slice());
+    reader.read_header().unwrap();
+    let got: Vec<Record> = reader.records().collect::<io::Result<_>>().unwrap();
+    assert_eq!(got, [rec_zero, rec_max]);
+
+    // POS = 2^31 + 1 and overflowing INFO/END are rejected without panicking.
+    let mut writer = bcf::Writer::from_uncompressed(Vec::new());
+    writer.write_header(&header).unwrap();
+    for line in [
+        "c0\t2147483649\t.\tA\tC\t.\t.\t.",
+        "c0\t0\t.\tN\t<DEL>\t.\t.\tEND=18446744073709551615",
+        "c0\t1\t.\tA\t<DEL>\t.\t.\tEND=18446744073709551615",
+    ] {
+        let rec = Record::parse(line).unwrap();
+        assert_eq!(
+            writer.write_record(&rec).unwrap_err().kind(),
+            io::ErrorKind::InvalidData,
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn bcf_writer_validates_sample_count_with_missing_format_or_zero_samples() {
+    let header_with_sample = Header::parse(
+        b"##fileformat=VCFv4.3\n\
+          ##contig=<ID=c0>\n\
+          ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n\
+          #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\n",
+    )
+    .unwrap();
+    let mut writer = bcf::Writer::from_uncompressed(Vec::new());
+    writer.write_header(&header_with_sample).unwrap();
+
+    // Sites-only record (n_fmt == 0 && samples.is_empty()) is allowed.
+    writer
+        .write_record(&Record::parse("c0\t1\t.\tA\tC\t.\t.\t.").unwrap())
+        .unwrap();
+    // FORMAT = `.` with matching sample count is allowed.
+    writer
+        .write_record(&Record::parse("c0\t2\t.\tA\tC\t.\t.\t.\t.\t.").unwrap())
+        .unwrap();
+    // FORMAT = `.` with mismatched sample count is rejected.
+    let bad = Record::parse("c0\t3\t.\tA\tC\t.\t.\t.\t.\t.\t.").unwrap();
+    assert_eq!(
+        writer.write_record(&bad).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // Header with 0 samples rejects records with FORMAT keys or extra sample columns.
+    let header_no_samples = Header::parse(
+        b"##fileformat=VCFv4.3\n\
+          ##contig=<ID=c0>\n\
+          ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n\
+          #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+    )
+    .unwrap();
+    let mut writer = bcf::Writer::from_uncompressed(Vec::new());
+    writer.write_header(&header_no_samples).unwrap();
+    for line in [
+        "c0\t1\t.\tA\tC\t.\t.\t.\tGT",
+        "c0\t1\t.\tA\tC\t.\t.\t.\tGT\t0/1",
+        "c0\t1\t.\tA\tC\t.\t.\t.\t.\t.",
+    ] {
+        let rec = Record::parse(line).unwrap();
+        assert_eq!(
+            writer.write_record(&rec).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "{line}"
+        );
+    }
+}
+
+/// Header and flag handling compared with bcftools 1.24.
+#[test]
+fn header_and_flag_handling_match_htslib() {
+    // The first of duplicate definitions wins; a FORMAT flag is accepted in the header.
+    let header = Header::parse(
+        b"##fileformat=VCFv4.2\n\
+          ##contig=<ID=1>\n\
+          ##INFO=<ID=DP,Number=1,Type=Integer,Description=\"first\">\n\
+          ##INFO=<ID=DP,Number=1,Type=String,Description=\"second\">\n\
+          ##INFO=<ID=DB,Number=0,Type=Flag,Description=\"d\">\n\
+          ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n\
+          ##FORMAT=<ID=FL,Number=0,Type=Flag,Description=\"f\">\n\
+          #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n",
+    )
+    .unwrap();
+    assert_eq!(header.info("DP").unwrap().description, "first");
+    assert_eq!(
+        header
+            .records()
+            .iter()
+            .filter(|r| r.key() == "INFO" && r.id() == Some("DP"))
+            .count(),
+        1
+    );
+
+    // A value given to a flag survives BCF as in htslib; POS=0 with END=10 stores rlen 11.
+    let records = [
+        Record::parse("1\t1\t.\tA\tC\t.\t.\tDB=1\tGT\t0/1").unwrap(),
+        Record::parse("1\t2\t.\tA\tC\t.\t.\tDB\tGT\t0/1").unwrap(),
+    ];
+    let mut writer = bcf::Writer::from_uncompressed(Vec::new());
+    writer.write_header(&header).unwrap();
+    for r in &records {
+        writer.write_record(r).unwrap();
+    }
+    let raw = writer.into_inner();
+    let mut reader = bcf::Reader::from_decompressed(raw.as_slice());
+    reader.read_header().unwrap();
+    let got: Vec<Record> = reader.records().collect::<io::Result<_>>().unwrap();
+    assert_eq!(got, records);
+
+    // A FORMAT flag used in a record cannot be stored, as in htslib.
+    let mut writer = bcf::Writer::from_uncompressed(Vec::new());
+    writer.write_header(&header).unwrap();
+    let flagged = Record::parse("1\t1\t.\tA\tC\t.\t.\t.\tGT:FL\t0/1:1").unwrap();
+    assert_eq!(
+        writer.write_record(&flagged).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    let header = Header::parse(
+        b"##fileformat=VCFv4.3\n\
+          ##contig=<ID=c0>\n\
+          ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+          #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+    )
+    .unwrap();
+    let mut writer = bcf::Writer::from_uncompressed(Vec::new());
+    writer.write_header(&header).unwrap();
+    writer
+        .write_record(&Record::parse("c0\t0\t.\tN\t<DEL>\t.\t.\tEND=10").unwrap())
+        .unwrap();
+    let raw = writer.into_inner();
+    let header_len = u32::from_le_bytes(raw[5..9].try_into().unwrap()) as usize;
+    let rec = &raw[9 + header_len..];
+    // l_shared, l_indiv, CHROM, POS, then rlen.
+    assert_eq!(i32::from_le_bytes(rec[16..20].try_into().unwrap()), 11);
 }

@@ -1,7 +1,7 @@
 //! Record encoding: the dictionaries derived from the header, the site (shared) data and the
 //! per-sample (individual) data.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 
 use super::typed::{
@@ -11,6 +11,7 @@ use super::typed::{
 use super::{invalid_data, invalid_input};
 use crate::bcf::{FLOAT_MISSING, TYPE_CHAR, TYPE_FLOAT, TYPE_MISSING};
 use crate::header::{Header, Type};
+use crate::indexing::{is_reference_block, svlen_on_ref};
 use crate::record::Record;
 
 /// A FORMAT or INFO key: its string dictionary index and value type.
@@ -31,11 +32,8 @@ pub(super) struct Dictionaries {
 }
 
 /// Maps the names of a BCF dictionary to their indices.
-fn invert(dict: Vec<Option<String>>) -> HashMap<String, i32> {
-    dict.into_iter()
-        .enumerate()
-        .filter_map(|(i, name)| Some((name?, i as i32)))
-        .collect()
+fn invert(dict: BTreeMap<usize, String>) -> HashMap<String, i32> {
+    dict.into_iter().map(|(i, name)| (name, i as i32)).collect()
 }
 
 impl Dictionaries {
@@ -46,7 +44,7 @@ impl Dictionaries {
                 "BCF holds at most 2^24 - 1 samples, the header has {n_samples}"
             )));
         }
-        let strings = invert(header.string_dictionary());
+        let strings = invert(header.string_dictionary()?);
         let keys = |id: &str, ty: Type| strings.get(id).map(|&idx| Key { idx, ty });
         let infos = header
             .infos()
@@ -66,7 +64,7 @@ impl Dictionaries {
             .filter_map(|id| Some((id.to_owned(), *strings.get(id)?)))
             .collect();
         Ok(Self {
-            contigs: invert(header.contig_dictionary()),
+            contigs: invert(header.contig_dictionary()?),
             filters,
             infos,
             formats,
@@ -88,18 +86,105 @@ pub(super) struct Scratch {
     fields: Vec<Vec<(usize, usize)>>,
 }
 
-/// Returns the reference length of `record` stored as `rlen`.
-fn reference_length(record: &Record, pos: u64) -> u64 {
-    let end = record
-        .info()
-        .get("END")
-        .flatten()
-        .and_then(|e| e.parse::<u64>().ok())
-        .filter(|&end| end >= pos);
-    match end {
-        Some(end) => end - pos + 1,
-        None => record.reference_bases().len() as u64,
+impl Dictionaries {
+    /// Returns whether the INFO key `key` is defined with `Type=Integer`.
+    fn info_is_int(&self, key: &str) -> bool {
+        self.infos.get(key).is_some_and(|k| k.ty == Type::Integer)
     }
+}
+
+/// Returns the largest of the integer values of `text`, missing values counting as 0, applying
+/// `map` to each value and considering only the values for which `keep(i)` holds.
+fn max_int(
+    text: &str,
+    ints: &mut Vec<Option<i32>>,
+    keep: impl Fn(usize) -> bool,
+    map: impl Fn(i64) -> i64,
+) -> io::Result<i64> {
+    ints.clear();
+    parse_ints(text, ints)?;
+    Ok(ints
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| keep(i))
+        .map(|(_, v)| map(v.map_or(0, i64::from)))
+        .fold(0, i64::max))
+}
+
+/// Returns the reference length of `record` stored as `rlen`, as htslib 1.24 computes it
+/// (`vcf.c` `get_rlen`) whatever the VCF version. With `pos0 = POS - 1`, the record ends at the
+/// largest of:
+/// - INFO `END`;
+/// - `pos0 + max|SVLEN| + 1` over the ALT alleles for which SVLEN gives the reference length
+///   (`<DEL>`, `<DUP>`, `<CNV>`, `<INV>` and their subtypes), or `END` when there is no such value;
+/// - `pos0 + max LEN` over the FORMAT `LEN` values of the samples when an ALT allele is `<*>` or
+///   `<NON_REF>`, or `END` when there is no such value;
+///
+/// and `rlen` is that end minus `pos0`, but at least the length of REF. `END`, `SVLEN` and `LEN`
+/// count only when the header defines them with `Type=Integer`; `END` must hold a single value,
+/// and missing values count as 0. So `POS=0`, `END=10` gives 11.
+fn reference_length(
+    dicts: &Dictionaries,
+    record: &Record,
+    pos: u64,
+    ints: &mut Vec<Option<i32>>,
+) -> io::Result<i32> {
+    let too_long = || {
+        invalid_data(format!(
+            "VCF record at {}:{pos} is too long for BCF",
+            record.chromosome()
+        ))
+    };
+    let pos0 = i64::try_from(pos).map_err(|_| too_long())? - 1;
+    let len_ref = i64::try_from(record.reference_bases().len()).map_err(|_| too_long())?;
+    let alts: Vec<&str> = record.alternate_bases().collect();
+    let sv_alt = |i: usize| alts.get(i).is_some_and(|a| svlen_on_ref(a.as_bytes()));
+    let info = record.info();
+
+    let mut end = 0;
+    if dicts.info_is_int("END")
+        && let Some(Some(text)) = info.get("END")
+    {
+        ints.clear();
+        parse_ints(text, ints)?;
+        if let [value] = ints[..] {
+            end = value.map_or(0, i64::from);
+        }
+    }
+
+    let mut len = 0;
+    if (0..alts.len()).any(sv_alt)
+        && dicts.info_is_int("SVLEN")
+        && let Some(Some(text)) = info.get("SVLEN")
+    {
+        len = max_int(text, ints, sv_alt, i64::abs)?;
+    }
+    if len == 0 && end != 0 {
+        len = if end > pos0 { end - pos0 - 1 } else { 0 };
+    }
+    let end_svlen = pos0 + len + 1;
+
+    let mut len = 0;
+    if alts.iter().any(|a| is_reference_block(a.as_bytes()))
+        && dicts
+            .formats
+            .get("LEN")
+            .is_some_and(|k| k.ty == Type::Integer)
+        && record.format().any(|k| k == "LEN")
+    {
+        for sample in record.samples().iter() {
+            if let Some(text) = sample.get("LEN") {
+                len = len.max(max_int(text, ints, |_| true, |v| v)?);
+            }
+        }
+    }
+    if len == 0 && end != 0 {
+        len = if end > pos0 { end - pos0 } else { 0 };
+    }
+    let end_fmtlen = pos0 + len;
+
+    let rlen = (end.max(end_svlen).max(end_fmtlen) - pos0).max(len_ref);
+    i32::try_from(rlen).map_err(|_| too_long())
 }
 
 /// Encodes the site (shared) data: fixed fields, ID, alleles, FILTER and INFO.
@@ -116,11 +201,11 @@ pub(super) fn encode_shared(
         ))
     })?;
     let pos = record.position()?;
-    let pos0 = i32::try_from(pos)
-        .map(|p| p - 1)
-        .map_err(|_| invalid_data(format!("VCF POS {pos} exceeds the BCF limit of 2^31 - 1")))?;
-    let rlen = i32::try_from(reference_length(record, pos))
-        .map_err(|_| invalid_data(format!("VCF record at {chrom}:{pos} is too long for BCF")))?;
+    let pos0 = i64::try_from(pos)
+        .ok()
+        .and_then(|p| i32::try_from(p - 1).ok())
+        .ok_or_else(|| invalid_data(format!("VCF POS {pos} exceeds the BCF limit of 2^31")))?;
+    let rlen = reference_length(dicts, record, pos, &mut scratch.ints)?;
     let qual = record.quality_score()?.map_or(FLOAT_MISSING, f32::to_bits);
 
     let n_allele = 1 + record.alternate_bases().count();
@@ -178,10 +263,11 @@ fn encode_info_value(
     scratch: &mut Scratch,
 ) -> io::Result<()> {
     if ty == Type::Flag {
-        if text.is_some() {
-            return Err(invalid_data(format!("INFO flag {key} has a value")));
-        }
-        return put_descriptor(out, TYPE_MISSING, 0);
+        // htslib keeps a value given to a flag (`DB=1`) as a character vector.
+        return match text {
+            Some(v) => put_typed_str(out, v.as_bytes()),
+            None => put_descriptor(out, TYPE_MISSING, 0),
+        };
     }
     let text = text.ok_or_else(|| invalid_data(format!("INFO {key} has no value")))?;
     match ty {
@@ -212,15 +298,21 @@ pub(super) fn encode_indiv(
 ) -> io::Result<()> {
     let samples = record.samples();
     let mut keys = record.format().peekable();
-    if keys.peek().is_none() {
-        return Ok(());
+    let has_fmt = keys.peek().is_some();
+    if has_fmt && dicts.n_samples == 0 {
+        return Err(invalid_input(
+            "VCF record has FORMAT keys, but the header has no samples",
+        ));
     }
-    if samples.len() != dicts.n_samples {
+    if (has_fmt || !samples.is_empty()) && samples.len() != dicts.n_samples {
         return Err(invalid_input(format!(
             "VCF record has {} sample columns, the header has {}",
             samples.len(),
             dicts.n_samples
         )));
+    }
+    if !has_fmt {
+        return Ok(());
     }
 
     // Field boundaries of every sample, as byte ranges into the sample text.
@@ -252,7 +344,14 @@ pub(super) fn encode_indiv(
             match def.ty {
                 Type::Integer => encode_sample_ints(&values, out, scratch)?,
                 Type::Float => encode_sample_floats(&values, out, scratch)?,
-                Type::String | Type::Character | Type::Flag => encode_sample_strings(&values, out)?,
+                Type::String | Type::Character => encode_sample_strings(&values, out)?,
+                Type::Flag => {
+                    // htslib rejects FORMAT flags in records too; it accepts them only in the
+                    // header.
+                    return Err(invalid_data(format!(
+                        "FORMAT {key} has Type=Flag, which BCF cannot store"
+                    )));
+                },
             }
         }
     }

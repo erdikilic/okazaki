@@ -1,5 +1,6 @@
 //! [`WriterBuilder`]: compression, threads and index building of a BCF [`Writer`].
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::num::NonZeroUsize;
@@ -152,7 +153,8 @@ impl WriterBuilder {
                 position: virtual_position::<W>,
                 indexer: csi::indexer(),
                 sort: SortCheck::default(),
-                contigs: Vec::new(),
+                contigs: BTreeMap::new(),
+                n_refs: 0,
                 incomplete: false,
             }));
         }

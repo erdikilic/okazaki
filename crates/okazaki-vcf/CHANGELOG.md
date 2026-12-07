@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.1 - 2026-12-07
+
+### Added
+
+  * `bcf::Reader::get_ref`.
+
+### Changed
+
+  * BCF genotype phasing, header duplicate handling, `IDX` numbering, flag values and `rlen`
+    follow htslib/bcftools 1.24.
+  * BCF records whose sample count disagrees with the header are rejected.
+
+### Fixed
+
+  * Tabix/CSI queries and BCF `rlen` use the htslib record end (END, SVLEN, FORMAT/LEN), so
+    structural variants are found by region queries.
+  * Tabix, CSI, BCF and async VCF parsing reject malformed input instead of panicking.
+
 ## 0.1.0 - 2026-12-02
 
 Initial release.

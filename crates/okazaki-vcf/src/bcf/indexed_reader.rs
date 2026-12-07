@@ -1,5 +1,6 @@
 //! Region queries on BGZF-compressed BCF with a CSI index.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -16,9 +17,8 @@ use crate::record::Record;
 /// Reads BGZF-compressed BCF records overlapping a region, using a CSI index.
 ///
 /// A record covers the 0-based interval `pos..pos + rlen` stored in BCF (one base when `rlen`
-/// is not positive); for records written by [`super::Writer`] this is `POS..=END` when INFO has
-/// an `END` at or after POS, and `POS..=POS + len(REF) - 1` otherwise. Only records that
-/// overlap the region are decoded.
+/// is not positive); [`super::Writer`] computes `rlen` as htslib does, from REF, INFO `END`,
+/// INFO `SVLEN` and FORMAT `LEN`. Only records that overlap the region are decoded.
 ///
 /// ```
 /// use std::io::Cursor;
@@ -53,8 +53,8 @@ use crate::record::Record;
 #[derive(Debug)]
 pub struct IndexedReader<R> {
     reader: Reader<okazaki_bgzf::Reader<R>>,
-    /// Contig names by BCF contig index, set by [`IndexedReader::read_header`].
-    contigs: Option<Vec<Option<String>>>,
+    /// BCF contig index by contig name, set by [`IndexedReader::read_header`].
+    contigs: Option<HashMap<String, usize>>,
     index: csi::Index,
 }
 
@@ -125,7 +125,13 @@ impl<R: Read + Seek> IndexedReader<R> {
             .inner
             .seek_to_virtual_position(VirtualPosition::MIN)?;
         let header = self.reader.read_header()?;
-        self.contigs = Some(header.contig_dictionary());
+        self.contigs = Some(
+            header
+                .contig_dictionary()?
+                .into_iter()
+                .map(|(tid, name)| (name, tid))
+                .collect(),
+        );
         Ok(header)
     }
 
@@ -144,15 +150,12 @@ impl<R: Read + Seek> IndexedReader<R> {
                 "the BCF header has not been read (call IndexedReader::read_header first)",
             )
         })?;
-        let tid = contigs
-            .iter()
-            .position(|c| c.as_deref() == Some(region.name()))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("contig {} is not in the BCF header", region.name()),
-                )
-            })?;
+        let tid = *contigs.get(region.name()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("contig {} is not in the BCF header", region.name()),
+            )
+        })?;
         let (start, end) = region.to_zero_based();
         let chunks = self.index.query_chunks(tid, start, end);
         Ok(Query {
@@ -213,11 +216,17 @@ impl<R: Read + Seek> Query<'_, R> {
             if usize::try_from(chrom).ok() != Some(self.tid) {
                 continue;
             }
-            let beg = u64::try_from(pos).unwrap_or(0);
+            if pos < -1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid BCF position {pos}"),
+                ));
+            }
+            let (beg, end) = crate::bcf::site_interval(pos, rlen);
             if beg >= self.end {
                 return Ok(None);
             }
-            if beg + u64::try_from(rlen).unwrap_or(0).max(1) > self.start {
+            if end > self.start {
                 let mut record = Record::default();
                 self.reader.decode_raw(&mut record)?;
                 return Ok(Some(record));

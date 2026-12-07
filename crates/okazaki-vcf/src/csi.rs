@@ -41,8 +41,9 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub use okazaki_csi::{Bin, Index, Metadata, ReferenceIndex, binning};
@@ -61,8 +62,32 @@ pub const DEFAULT_DEPTH: u8 = 5;
 /// Largest depth of built indexes; with [`MIN_SHIFT`] it addresses coordinates below 2^35.
 pub const MAX_BUILD_DEPTH: u8 = 7;
 
+/// Maximum number of empty reference slots permitted in a CSI index built from a sparse BCF
+/// contig dictionary.
+const MAX_CSI_SPARSE_SLOTS: usize = 1 << 16;
+
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// Computes the CSI reference count (`max_rid + 1`) for a BCF contig dictionary, rejecting
+/// excessively sparse `IDX` gaps that would allocate a huge dense reference table.
+pub(crate) fn reference_count(contigs: &BTreeMap<usize, String>) -> io::Result<usize> {
+    let Some(&max_rid) = contigs.keys().next_back() else {
+        return Ok(0);
+    };
+    let n_ref = max_rid
+        .checked_add(1)
+        .filter(|&n| i32::try_from(n).is_ok())
+        .ok_or_else(|| invalid("BCF contig IDX exceeds CSI reference limit"))?;
+    if n_ref - contigs.len() > MAX_CSI_SPARSE_SLOTS {
+        return Err(invalid(format!(
+            "BCF contig dictionary has too many sparse IDX gaps for a CSI index ({n_ref} slots \
+             for {} contigs)",
+            contigs.len()
+        )));
+    }
+    Ok(n_ref)
 }
 
 /// Returns an indexer for VCF and BCF: `min_shift` 14, depth 5 growing up to
@@ -86,10 +111,10 @@ fn add(indexer: &mut Indexer, tid: usize, beg: u64, end: u64, chunk: Chunk) -> i
 
 /// Builds an index of BGZF-compressed, sorted VCF, reading it from the start.
 ///
-/// Records are placed as in a tabix index (see [`crate::tabix`]): a record covers
-/// `POS..=POS + len(REF) - 1`, or `POS..=END` when INFO has an `END` at or after POS. The
-/// auxiliary data holds the tabix layout of VCF ([`Config::VCF`]) and the sequence names in
-/// order of first appearance; see [`layout`].
+/// Records are placed as in a tabix index: a record covers the interval htslib's tabix computes
+/// from REF, INFO `END`, INFO `SVLEN` and FORMAT `LEN` (see [`crate::tabix`]). The auxiliary data
+/// holds the tabix layout of VCF ([`Config::VCF`]) and the sequence names in order of first
+/// appearance; see [`layout`].
 ///
 /// # Errors
 ///
@@ -129,7 +154,8 @@ pub fn build_from_vcf<R: Read>(mut reader: okazaki_bgzf::Reader<R>) -> io::Resul
 /// [`bcf::Reader::read_header`].
 pub fn build_from_bcf<R: Read>(mut reader: okazaki_bgzf::Reader<R>) -> io::Result<Index> {
     let header = bcf::Reader::from_decompressed(&mut reader).read_header()?;
-    let contigs = header.contig_dictionary();
+    let contigs = header.contig_dictionary()?;
+    let n_refs = reference_count(&contigs)?;
     let mut indexer = indexer();
     let mut sort = SortCheck::default();
     let mut fixed = [0u8; 24];
@@ -169,15 +195,19 @@ pub fn build_from_bcf<R: Read>(mut reader: okazaki_bgzf::Reader<R>) -> io::Resul
         let (chrom, pos, rlen) = (field(0), field(1), field(2));
         let tid = usize::try_from(chrom)
             .ok()
-            .filter(|&t| contigs.get(t).is_some_and(Option::is_some))
+            .filter(|t| contigs.contains_key(t))
             .ok_or_else(|| {
                 invalid(format!(
                     "BCF record {record_no} refers to contig {chrom}, which is not in the header"
                 ))
             })?;
-        let beg = u64::try_from(pos).unwrap_or(0);
-        let end = beg + u64::try_from(rlen).unwrap_or(0).max(1);
-        let name = contigs[tid].as_deref().unwrap_or_default();
+        if pos < -1 {
+            return Err(invalid(format!(
+                "BCF record {record_no} has invalid position {pos}"
+            )));
+        }
+        let (beg, end) = bcf::site_interval(pos, rlen);
+        let name = contigs[&tid].as_str();
         sort.check(tid, beg, |last| match last {
             Some(last) => format!(
                 "BCF record {record_no} at {name}:{} follows {name}:{}",
@@ -188,7 +218,22 @@ pub fn build_from_bcf<R: Read>(mut reader: okazaki_bgzf::Reader<R>) -> io::Resul
         })?;
         add(&mut indexer, tid, beg, end, Chunk::new(start, stop))?;
     }
-    Ok(indexer.build(contigs.len()))
+    Ok(indexer.build(n_refs))
+}
+
+/// Reader adapter that records every byte read from `inner`, used when sniffing a non-seekable
+/// input stream.
+struct RecordingReader<R> {
+    inner: R,
+    recorded: Vec<u8>,
+}
+
+impl<R: Read> Read for RecordingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.recorded.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
 }
 
 /// Builds an index of the BGZF-compressed VCF or BCF file at `path`, detecting BCF from its
@@ -198,17 +243,32 @@ pub fn build_from_bcf<R: Read>(mut reader: okazaki_bgzf::Reader<R>) -> io::Resul
 ///
 /// Returns an error if the file cannot be opened or read, and the errors of the builder.
 pub fn build_from_path(path: impl AsRef<Path>) -> io::Result<Index> {
-    let path = path.as_ref();
+    let mut file = File::open(path)?;
     let mut magic = [0u8; 3];
-    let n = read_full(
-        &mut okazaki_bgzf::Reader::new(BufReader::new(File::open(path)?)),
-        &mut magic,
-    )?;
-    let reader = okazaki_bgzf::Reader::new(BufReader::new(File::open(path)?));
-    if magic[..n] == *b"BCF" {
-        build_from_bcf(reader)
+    if file.seek(SeekFrom::Start(0)).is_ok() {
+        let n = read_full(
+            &mut okazaki_bgzf::Reader::new(BufReader::new(&mut file)),
+            &mut magic,
+        )?;
+        file.seek(SeekFrom::Start(0))?;
+        let reader = okazaki_bgzf::Reader::new(BufReader::new(file));
+        if magic[..n] == *b"BCF" {
+            build_from_bcf(reader)
+        } else {
+            build_from_vcf(reader)
+        }
     } else {
-        build_from_vcf(reader)
+        let mut rec = RecordingReader {
+            inner: BufReader::new(file),
+            recorded: Vec::new(),
+        };
+        let n = read_full(&mut okazaki_bgzf::Reader::new(&mut rec), &mut magic)?;
+        let reader = okazaki_bgzf::Reader::new(Cursor::new(rec.recorded).chain(rec.inner));
+        if magic[..n] == *b"BCF" {
+            build_from_bcf(reader)
+        } else {
+            build_from_vcf(reader)
+        }
     }
 }
 

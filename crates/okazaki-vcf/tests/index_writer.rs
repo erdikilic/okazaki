@@ -555,3 +555,379 @@ fn csi_built_while_writing_bcf_matches_the_csi_of_the_file() {
         );
     }
 }
+
+#[test]
+fn bcf_writer_flush_keeps_csi_index_synchronized() {
+    let vcf = concat!(
+        "##fileformat=VCFv4.3\n",
+        "##contig=<ID=chr1>\n",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        "chr1\t10\t.\tA\tC\t.\t.\t.\n",
+        "chr1\t20\t.\tA\tG\t.\t.\t.\n",
+        "chr1\t30000\t.\tC\tT\t.\t.\t.\n",
+    );
+    let (header, records) = okazaki_records(vcf.as_bytes());
+    let mut writer = bcf::WriterBuilder::new()
+        .set_index(true)
+        .build_from_writer(Vec::new())
+        .unwrap();
+    writer.write_header(&header).unwrap();
+    writer.write_record(&records[0]).unwrap();
+    writer.flush().unwrap();
+    writer.write_record(&records[1]).unwrap();
+    writer.flush().unwrap();
+    writer.write_record(&records[2]).unwrap();
+    let (data, index) = writer.finish_with_index().unwrap();
+    let built =
+        okazaki_vcf::csi::build_from_bcf(okazaki_bgzf::Reader::new(data.as_slice())).unwrap();
+    assert_eq!(index, built);
+}
+
+#[test]
+fn telomere_pos_zero_with_end_indexes_and_queries_consistently() {
+    let vcf = concat!(
+        "##fileformat=VCFv4.3\n",
+        "##contig=<ID=chr1>\n",
+        "##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        "chr1\t0\t.\tN\t<DEL>\t.\t.\tEND=10\n",
+        "chr1\t50\t.\tA\tC\t.\t.\t.\n",
+    );
+
+    // Tabix indexing and querying.
+    let vcf_bgzf = bgzf(vcf.as_bytes());
+    let tbi = Index::build(okazaki_bgzf::Reader::new(vcf_bgzf.as_slice()), &Config::VCF).unwrap();
+    let mut tbi_reader = IndexedReader::new(io::Cursor::new(vcf_bgzf), tbi).unwrap();
+    assert_eq!(query_ours(&mut tbi_reader, "chr1", 1, 1), [0]);
+    assert_eq!(query_ours(&mut tbi_reader, "chr1", 10, 10), [0]);
+    assert_eq!(
+        query_ours(&mut tbi_reader, "chr1", 11, 49),
+        Vec::<u64>::new()
+    );
+    assert_eq!(query_ours(&mut tbi_reader, "chr1", 10, 50), [0, 50]);
+
+    // BCF streaming CSI, file CSI, and BCF IndexedReader all agree on [0, 10).
+    let (header, records) = okazaki_records(vcf.as_bytes());
+    let mut writer = bcf::WriterBuilder::new()
+        .set_index(true)
+        .build_from_writer(Vec::new())
+        .unwrap();
+    writer.write_header(&header).unwrap();
+    for r in &records {
+        writer.write_record(r).unwrap();
+    }
+    let (bcf_data, stream_csi) = writer.finish_with_index().unwrap();
+    let file_csi =
+        okazaki_vcf::csi::build_from_bcf(okazaki_bgzf::Reader::new(bcf_data.as_slice())).unwrap();
+    assert_eq!(stream_csi, file_csi);
+
+    let mut bcf_reader = bcf::IndexedReader::new(io::Cursor::new(bcf_data), file_csi).unwrap();
+    bcf_reader.read_header().unwrap();
+    let bcf_query = |r: &mut bcf::IndexedReader<_>, start: u64, end: u64| -> Vec<u64> {
+        r.query(&reg("chr1", start, end))
+            .unwrap()
+            .map(|rec| rec.unwrap().position().unwrap())
+            .collect()
+    };
+    assert_eq!(bcf_query(&mut bcf_reader, 1, 1), [0]);
+    assert_eq!(bcf_query(&mut bcf_reader, 10, 10), [0]);
+    assert_eq!(bcf_query(&mut bcf_reader, 11, 49), Vec::<u64>::new());
+    assert_eq!(bcf_query(&mut bcf_reader, 10, 50), [0, 50]);
+}
+
+#[test]
+fn tabix_query_skips_meta_lines_and_respects_chunk_end_across_blank_lines() {
+    // Interleaved comment line and blank lines between records in the same BGZF stream.
+    let vcf = concat!(
+        "##fileformat=VCFv4.3\n",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        "chr1\t10\t.\tA\tC\t.\t.\t.\n",
+        "#comment inside chunk\n",
+        "\n",
+        "\n",
+        "chr1\t20\t.\tG\tT\t.\t.\t.\n",
+        "\n",
+        "\n",
+        "chr1\t100000\t.\tA\tG\t.\t.\t.\n",
+    );
+    let data = bgzf(vcf.as_bytes());
+    let index = Index::build(okazaki_bgzf::Reader::new(data.as_slice()), &Config::VCF).unwrap();
+    let mut reader = IndexedReader::new(io::Cursor::new(data.clone()), index.clone()).unwrap();
+    assert_eq!(query_ours(&mut reader, "chr1", 1, 100), [10, 20]);
+    assert_eq!(query_ours(&mut reader, "chr1", 99_000, 101_000), [100_000]);
+
+    // Empty and out-of-range query intervals return no chunks.
+    assert!(index.query_chunks(0, 10, 10).is_empty());
+    assert!(index.query_chunks(0, 20, 10).is_empty());
+    assert!(index.query_chunks(0, 1 << 29, (1 << 29) + 100).is_empty());
+
+    // A chunk ending after blank lines does not read a record starting at or after chunk.end.
+    let mut bgzf_r = okazaki_bgzf::Reader::new(data.as_slice());
+    let mut line = String::new();
+    let mut positions = Vec::new();
+    loop {
+        let start = bgzf_r.virtual_position();
+        line.clear();
+        if bgzf_r.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        positions.push((start, bgzf_r.virtual_position(), line.clone()));
+    }
+    let rec20 = positions
+        .iter()
+        .find(|(_, _, l)| l.contains("\t20\t"))
+        .unwrap();
+    let rec100k = positions
+        .iter()
+        .find(|(_, _, l)| l.contains("\t100000\t"))
+        .unwrap();
+    // Build an index whose chunk starts at the header (including `#` lines) and ends right before
+    // `chr1:100000` (after the blank lines).
+    let mut synthetic = index;
+    synthetic.references[0].intervals.clear();
+    synthetic.references[0].bins = vec![okazaki_vcf::tabix::Bin {
+        bin: 4681,
+        chunks: vec![okazaki_vcf::tabix::Chunk::new(positions[0].0, rec100k.0)],
+    }];
+    let mut reader = IndexedReader::new(io::Cursor::new(data), synthetic).unwrap();
+    // Querying 1..=200000 includes bin 4681; stopping at rec100k.0 ensures chr1:100000 is not read.
+    let got = query_ours(&mut reader, "chr1", 1, 200_000);
+    assert_eq!(got, [10, 20]);
+    let _ = rec20;
+}
+
+#[test]
+fn tabix_rejects_empty_names_negative_positions_and_truncated_tail() {
+    // Empty sequence name rejected during build.
+    let bad_seq = bgzf(b"##fileformat=VCFv4.3\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\t10\t.\tA\tC\t.\t.\t.\n");
+    assert_eq!(
+        Index::build(okazaki_bgzf::Reader::new(bad_seq.as_slice()), &Config::VCF)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // Negative start position rejected in VCF and BED indexing.
+    let neg_vcf = bgzf(b"##fileformat=VCFv4.3\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t-5\t.\tA\tC\t.\t.\t.\n");
+    assert_eq!(
+        Index::build(okazaki_bgzf::Reader::new(neg_vcf.as_slice()), &Config::VCF)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    let neg_bed = bgzf(b"chr1\t-1\t10\n");
+    assert_eq!(
+        Index::build(okazaki_bgzf::Reader::new(neg_bed.as_slice()), &Config::BED)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // Empty sequence name rejected when writing a tabix index.
+    let mut idx = Index::build(
+        okazaki_bgzf::Reader::new(bgzf(b"chr1\t1\t5\n").as_slice()),
+        &Config::BED,
+    )
+    .unwrap();
+    idx.names[0] = String::new();
+    assert_eq!(
+        idx.write(Vec::new()).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // Truncated trailing n_no_coor (1..7 bytes) returns UnexpectedEof; 0 bytes returns None.
+    let idx = Index::build(
+        okazaki_bgzf::Reader::new(bgzf(b"chr1\t1\t5\n").as_slice()),
+        &Config::BED,
+    )
+    .unwrap();
+    let mut tbi = Vec::new();
+    idx.write(&mut tbi).unwrap();
+    let mut plain = Vec::new();
+    io::Read::read_to_end(&mut okazaki_bgzf::Reader::new(tbi.as_slice()), &mut plain).unwrap();
+    // 0 trailing bytes -> unplaced_unmapped_count is None.
+    let no_tail = bgzf(&plain[..plain.len() - 8]);
+    assert_eq!(
+        Index::read(no_tail.as_slice())
+            .unwrap()
+            .unplaced_unmapped_count,
+        None
+    );
+    // 3 trailing bytes -> UnexpectedEof.
+    let partial_tail = bgzf(&plain[..plain.len() - 5]);
+    assert_eq!(
+        Index::read(partial_tail.as_slice()).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+}
+
+#[test]
+fn csi_rejects_excessively_sparse_bcf_contigs_and_negative_positions() {
+    let sparse_header = okazaki_vcf::Header::parse(
+        b"##fileformat=VCFv4.3\n\
+          ##contig=<ID=c0,IDX=16000000>\n\
+          #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+    )
+    .unwrap();
+    // Streaming CSI writer rejects excessively sparse contig IDX before allocating.
+    let mut indexed_writer = bcf::WriterBuilder::new()
+        .set_index(true)
+        .build_from_writer(Vec::new())
+        .unwrap();
+    assert_eq!(
+        indexed_writer
+            .write_header(&sparse_header)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // Non-indexed BCF writes fine, and csi::build_from_bcf rejects it cleanly.
+    let mut writer = bcf::Writer::new(Vec::new());
+    writer.write_header(&sparse_header).unwrap();
+    let data = writer.finish().unwrap();
+    assert_eq!(
+        okazaki_vcf::csi::build_from_bcf(okazaki_bgzf::Reader::new(data.as_slice()))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // BCF record with pos < -1 is rejected by csi::build_from_bcf.
+    let hdr = "##fileformat=VCFv4.3\n##contig=<ID=c0,IDX=0>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\0";
+    let mut shared = Vec::new();
+    for v in [0i32, -2, 1, 0x7f80_0001u32 as i32, 2 << 16, 0] {
+        shared.extend_from_slice(&v.to_le_bytes());
+    }
+    shared.extend_from_slice(&[0x07, 0x17, b'A', 0x17, b'C', 0x00]);
+    let mut raw = b"BCF\x02\x02".to_vec();
+    raw.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+    raw.extend_from_slice(hdr.as_bytes());
+    raw.extend_from_slice(&(shared.len() as u32).to_le_bytes());
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw.extend_from_slice(&shared);
+    let data = bgzf(&raw);
+    assert_eq!(
+        okazaki_vcf::csi::build_from_bcf(okazaki_bgzf::Reader::new(data.as_slice()))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+/// `tests/data/extents.vcf`: one record per contig (`c1` to `c24`) whose extent depends on REF,
+/// INFO `END`, INFO `SVLEN` and FORMAT `LEN`. `extents.vcf.gz` and its `.tbi` were written by
+/// bgzip and tabix 1.24, and `extents.bcf` by `bcftools view -Ob` 1.24.
+const EXTENTS_VCF: &[u8] = include_bytes!("data/extents.vcf");
+const EXTENTS_VCF_GZ: &[u8] = include_bytes!("data/extents.vcf.gz");
+const EXTENTS_TBI: &[u8] = include_bytes!("data/extents.vcf.gz.tbi");
+const EXTENTS_BCF: &[u8] = include_bytes!("data/extents.bcf");
+
+/// The last 1-based position at which `tabix extents.vcf.gz c<i>:<p>-<p>` (tabix 1.24) returns
+/// the record of contig `c<i>`.
+const TABIX_ENDS: [u64; 24] = [
+    30999, 1499, 17, 599, 1299, 402, 100, 299, 100, 899, 149, 100, 399, 399, 100, 103, 349, 109,
+    100, 139, 109, 189, 180, 149,
+];
+
+/// The `rlen` of each record of `extents.bcf` (bcftools 1.24).
+const BCFTOOLS_RLENS: [i32; 24] = [
+    30001, 501, 8, 500, 1001, 3, 1, 201, 1, 1, 50, 1, 301, 301, 1, 4, 251, 11, 1, 41, 11, 91, 81,
+    50,
+];
+
+/// Returns the `rlen` of every record of a BGZF-compressed BCF file.
+fn bcf_rlens(data: &[u8]) -> Vec<i32> {
+    let mut raw = Vec::new();
+    io::Read::read_to_end(&mut okazaki_bgzf::Reader::new(data), &mut raw).unwrap();
+    let u32_at = |i: usize| u32::from_le_bytes(raw[i..i + 4].try_into().unwrap()) as usize;
+    let mut at = 9 + u32_at(5);
+    let mut rlens = Vec::new();
+    while at < raw.len() {
+        rlens.push(i32::from_le_bytes(
+            raw[at + 16..at + 20].try_into().unwrap(),
+        ));
+        at += 8 + u32_at(at) + u32_at(at + 4);
+    }
+    rlens
+}
+
+#[test]
+fn tabix_queries_use_htslib_record_extents() {
+    let (_, records) = okazaki_records(EXTENTS_VCF);
+    let ours_gz = bgzf(EXTENTS_VCF);
+    let readers = [
+        (
+            "htslib index",
+            EXTENTS_VCF_GZ.to_vec(),
+            Index::read(EXTENTS_TBI).unwrap(),
+        ),
+        (
+            "built index of the htslib file",
+            EXTENTS_VCF_GZ.to_vec(),
+            Index::build(okazaki_bgzf::Reader::new(EXTENTS_VCF_GZ), &Config::VCF).unwrap(),
+        ),
+        (
+            "built index",
+            ours_gz.clone(),
+            Index::build(okazaki_bgzf::Reader::new(ours_gz.as_slice()), &Config::VCF).unwrap(),
+        ),
+    ];
+    for (what, data, index) in readers {
+        let mut reader = IndexedReader::new(io::Cursor::new(data), index).unwrap();
+        for (record, &end) in records.iter().zip(&TABIX_ENDS) {
+            let chrom = record.chromosome();
+            let pos = record.position().unwrap();
+            let msg = format!("{what}: {chrom}:{pos} ends at {end}");
+            assert_eq!(query_ours(&mut reader, chrom, pos, pos), [pos], "{msg}");
+            assert_eq!(query_ours(&mut reader, chrom, end, end), [pos], "{msg}");
+            assert!(
+                query_ours(&mut reader, chrom, end + 1, end + 1).is_empty(),
+                "{msg}"
+            );
+        }
+    }
+}
+
+#[test]
+fn csi_of_vcf_uses_htslib_record_extents() {
+    let index =
+        okazaki_vcf::csi::build_from_vcf(okazaki_bgzf::Reader::new(EXTENTS_VCF_GZ)).unwrap();
+    let (_, names) = okazaki_vcf::csi::layout(&index).unwrap().unwrap();
+    for (id, &end) in TABIX_ENDS.iter().enumerate() {
+        assert_eq!(names[id], format!("c{}", id + 1));
+        // A record past the first linear window is still found from a region near its end.
+        assert!(
+            !index.query_chunks(id, end - 1, end).is_empty(),
+            "c{}",
+            id + 1
+        );
+    }
+}
+
+#[test]
+fn bcf_writer_rlen_matches_bcftools() {
+    assert_eq!(bcf_rlens(EXTENTS_BCF), BCFTOOLS_RLENS);
+    let ours = to_bcf(EXTENTS_VCF);
+    assert_eq!(bcf_rlens(&ours), BCFTOOLS_RLENS);
+
+    let index =
+        okazaki_vcf::csi::build_from_bcf(okazaki_bgzf::Reader::new(ours.as_slice())).unwrap();
+    let (_, records) = okazaki_records(EXTENTS_VCF);
+    let mut reader = bcf::IndexedReader::new(io::Cursor::new(ours), index).unwrap();
+    reader.read_header().unwrap();
+    for (record, &rlen) in records.iter().zip(&BCFTOOLS_RLENS) {
+        let chrom = record.chromosome();
+        let pos = record.position().unwrap();
+        let end = pos + rlen as u64 - 1;
+        let query = |reader: &mut bcf::IndexedReader<_>, at: u64| -> Vec<u64> {
+            reader
+                .query(&reg(chrom, at, at))
+                .unwrap()
+                .map(|r| r.unwrap().position().unwrap())
+                .collect()
+        };
+        assert_eq!(query(&mut reader, end), [pos], "{chrom}:{pos}");
+        assert!(query(&mut reader, end + 1).is_empty(), "{chrom}:{pos}");
+    }
+}

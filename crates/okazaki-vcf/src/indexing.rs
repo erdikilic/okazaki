@@ -4,7 +4,7 @@
 //! Coordinates are 0-based and intervals half-open. Bin arithmetic comes from
 //! `okazaki_csi::binning`; tabix uses `min_shift = 14` and `depth = 5`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufRead, Read};
 
 use okazaki_bgzf::VirtualPosition;
@@ -97,8 +97,8 @@ impl ReferenceBuilder {
 /// Tracks reference order and position order of records, reporting unsorted input.
 #[derive(Debug, Default)]
 pub(crate) struct SortCheck {
-    /// Whether each reference has been seen, by reference ID.
-    seen: Vec<bool>,
+    /// Reference IDs already seen.
+    seen: HashSet<usize>,
     last: Option<(usize, u64)>,
 }
 
@@ -121,10 +121,7 @@ impl SortCheck {
                 }
             },
             _ => {
-                if self.seen.len() <= tid {
-                    self.seen.resize(tid + 1, false);
-                }
-                if std::mem::replace(&mut self.seen[tid], true) {
+                if !self.seen.insert(tid) {
                     return Err(invalid(format!(
                         "unsorted input: {} starts a second block of its sequence (records of a \
                          sequence must be contiguous)",
@@ -163,20 +160,156 @@ fn parse_i64(field: &[u8]) -> Option<i64> {
     std::str::from_utf8(field).ok()?.parse().ok()
 }
 
-/// Returns the value of the INFO field `END`, if present and numeric.
-fn info_end(info: &[u8]) -> Option<i64> {
-    info.split(|&b| b == b';')
-        .find_map(|f| f.strip_prefix(b"END="))
-        .and_then(parse_i64)
+/// Parses the leading integer of `s` as C `strtoll` does: optional leading whitespace, an optional
+/// sign, then digits. With `auto_base` the base follows the prefix (`0x` hexadecimal, `0` octal,
+/// otherwise decimal), as with base 0; without it the base is 10. Returns 0 when there are no
+/// digits and saturates on overflow.
+fn c_strtoll(s: &[u8], auto_base: bool) -> i64 {
+    let mut i = s
+        .iter()
+        .position(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+        .unwrap_or(s.len());
+    let negative = match s.get(i) {
+        Some(b'-') => {
+            i += 1;
+            true
+        },
+        Some(b'+') => {
+            i += 1;
+            false
+        },
+        _ => false,
+    };
+    let mut base = 10;
+    if auto_base && s.get(i) == Some(&b'0') {
+        if matches!(s.get(i + 1), Some(b'x' | b'X'))
+            && s.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+        {
+            base = 16;
+            i += 2;
+        } else {
+            base = 8;
+        }
+    }
+    let mut value: i64 = 0;
+    for &b in &s[i..] {
+        let Some(digit) = char::from(b).to_digit(base) else {
+            break;
+        };
+        let digit = i64::from(digit);
+        value = value
+            .saturating_mul(i64::from(base))
+            .saturating_add(if negative { -digit } else { digit });
+    }
+    value
+}
+
+/// Returns the value of the INFO key `key` (given with its trailing `=`) through the end of the
+/// INFO column, as htslib's tabix finds it: the key must start the column or follow a `;`.
+fn info_value_from<'a>(info: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    if let Some(rest) = info.strip_prefix(key) {
+        return Some(rest);
+    }
+    info.windows(key.len() + 1)
+        .position(|w| w[0] == b';' && &w[1..] == key)
+        .map(|i| &info[i + 1 + key.len()..])
+}
+
+/// Returns whether `SVLEN` gives the reference length of a VCF ALT allele: a symbolic `<CNV>`,
+/// `<DEL>`, `<DUP>` or `<INV>` allele, or a subtype such as `<DEL:ME>`.
+pub(crate) fn svlen_on_ref(alt: &[u8]) -> bool {
+    alt.len() >= 5
+        && matches!(&alt[..4], b"<CNV" | b"<DEL" | b"<DUP" | b"<INV")
+        && matches!(alt[4], b'>' | b':')
+        && alt[alt.len() - 1] == b'>'
+}
+
+/// Returns whether a VCF ALT allele is the gVCF reference-block allele `<*>` or `<NON_REF>`.
+pub(crate) fn is_reference_block(alt: &[u8]) -> bool {
+    alt == b"<*>" || alt == b"<NON_REF>"
+}
+
+/// Largest number of ALT alleles htslib reads from one VCF line.
+const MAX_ALT_ALLELES: usize = 65_535;
+
+/// Returns the 0-based exclusive end of a VCF data line whose 0-based start is `beg`, as htslib
+/// 1.24 tabix computes it (`tbx_parse1`), or `None` if the line has no REF column.
+///
+/// The end is the larger of:
+/// - INFO `END` (read with C `strtoll` in base 0) when it is greater than `beg`, and otherwise `beg
+///   + len(REF)`;
+/// - `beg + max(len(REF), SVLEN, LEN)`, where SVLEN is the largest `|SVLEN|` of the ALT alleles for
+///   which [`svlen_on_ref`] holds (other ALT alleles count as 1), and LEN is the largest FORMAT
+///   `LEN` of the samples when an ALT allele is `<*>` or `<NON_REF>`.
+///
+/// As in htslib, the SVLEN values are taken one per ALT allele from the text after `SVLEN=`,
+/// split at commas up to the end of the INFO column. The result is at least `beg`; it equals
+/// `beg` only for an empty REF.
+pub(crate) fn vcf_end(line: &[u8], beg: i64) -> Option<i64> {
+    let mut columns = line.split(|&b| b == b'\t');
+    let reference = columns.nth(3)?;
+    let alts = columns.next();
+    let info = columns.nth(2);
+    let format = columns.next();
+    let alleles = || {
+        alts.into_iter()
+            .flat_map(|a| a.split(|&b| b == b','))
+            .take(MAX_ALT_ALLELES)
+    };
+    let reflen = reference.len() as i64;
+    let mut end = if reflen > 0 {
+        beg.saturating_add(reflen)
+    } else {
+        1
+    };
+    let mut svlen = 0i64;
+    if let Some(info) = info {
+        if let Some(value) = info_value_from(info, b"END=")
+            && value.first() != Some(&b'.')
+        {
+            let info_end = c_strtoll(value, true);
+            if info_end > beg {
+                end = info_end;
+            }
+        }
+        if let Some(mut value) = info_value_from(info, b"SVLEN=") {
+            for alt in alleles() {
+                let len = if svlen_on_ref(alt) {
+                    c_strtoll(value, false).saturating_abs()
+                } else {
+                    1
+                };
+                svlen = svlen.max(len);
+                match value.iter().position(|&b| b == b',') {
+                    Some(comma) => value = &value[comma + 1..],
+                    None => break,
+                }
+            }
+        }
+    }
+    let mut fmtlen = 0i64;
+    if alleles().any(is_reference_block)
+        && let Some(format) = format
+        && let Some(lenpos) = format.split(|&b| b == b':').position(|k| k == b"LEN")
+    {
+        for sample in columns {
+            let len = sample
+                .split(|&b| b == b':')
+                .nth(lenpos)
+                .map_or(0, |v| c_strtoll(v, false));
+            fmtlen = fmtlen.max(len);
+        }
+    }
+    Some(end.max(beg.saturating_add(reflen.max(svlen).max(fmtlen))))
 }
 
 /// Computes the 0-based half-open interval of a line as htslib does when it builds a tabix
 /// index.
 ///
 /// The start column is 1-based unless `config.format` has [`ZERO_BASED`]. For VCF the end is
-/// `POS + len(REF) - 1`, or INFO `END` when it is at or after POS; for other formats it is the
-/// end column (1-based inclusive or 0-based exclusive, the same number either way), or the start
-/// when there is no end column. An empty interval is widened to one base.
+/// [`vcf_end`]; for other formats it is the end column (1-based inclusive or 0-based exclusive,
+/// the same number either way), or the start when there is no end column. An empty interval is
+/// widened to one base.
 fn line_interval(line: &[u8], config: &Config) -> Result<(u64, u64), String> {
     let field = |col: i32, what: &str| {
         column(line, col).ok_or_else(|| format!("missing {what} column {col}"))
@@ -189,28 +322,16 @@ fn line_interval(line: &[u8], config: &Config) -> Result<(u64, u64), String> {
         )
     };
     let pos = parse_i64(pos_text).ok_or_else(invalid_start)?;
-    let zero_based = config.format & ZERO_BASED != 0;
-    let beg = if zero_based {
-        Some(pos)
-    } else {
-        pos.checked_sub(1)
+    if pos < 0 {
+        return Err(invalid_start());
     }
-    .ok_or_else(invalid_start)?
-    .max(0);
+    let zero_based = config.format & ZERO_BASED != 0;
+    let beg = if zero_based { pos } else { (pos - 1).max(0) };
     // Positions at the limit of the type have no following base.
     let one_past = beg.checked_add(1).ok_or_else(invalid_start)?;
     let mut end = if zero_based { one_past } else { pos };
     if config.format & 0xffff == FORMAT_VCF {
-        let reference = field(4, "REF")?;
-        end = i64::try_from(reference.len().max(1))
-            .ok()
-            .and_then(|len| beg.checked_add(len))
-            .ok_or_else(invalid_start)?;
-        if let Some(info_end) = column(line, 8).and_then(info_end)
-            && info_end > beg
-        {
-            end = info_end;
-        }
+        end = vcf_end(line, beg).ok_or_else(|| "missing REF column 4".to_owned())?;
     } else if config.col_end > 0 {
         let end_text = field(config.col_end, "end")?;
         end = parse_i64(end_text).ok_or_else(|| {
@@ -263,6 +384,9 @@ pub(crate) fn walk_lines<R: Read>(
         let at_line = |msg: String| invalid(format!("line {line_no}: {msg}"));
         let name = column(text, config.col_seq)
             .ok_or_else(|| at_line(format!("missing sequence column {}", config.col_seq)))?;
+        if name.is_empty() {
+            return Err(at_line("empty sequence name".to_owned()));
+        }
         let name = std::str::from_utf8(name)
             .map_err(|_| at_line("sequence name is not UTF-8".to_owned()))?;
         let (beg, end) = line_interval(text, config).map_err(at_line)?;
@@ -307,6 +431,32 @@ mod tests {
         assert_eq!(iv("c\t10\t.\tA\t<DEL>\t.\t.\tEND=5", &vcf), Ok((9, 10)));
         assert_eq!(iv("c\t10\t.\tA\t<DEL>\t.\t.\tXEND=50", &vcf), Ok((9, 10)));
         assert_eq!(iv("c\t0\t.\tN\t.\t.\t.\t.", &vcf), Ok((0, 1)));
+        assert_eq!(
+            iv("c\t1000\t.\tA\t<DEL>\t.\t.\tSVLEN=-30000", &vcf),
+            Ok((999, 30999))
+        );
+        assert_eq!(
+            iv("c\t1000\t.\tA\tG,<DUP:TANDEM>\t.\t.\tSVLEN=.,500", &vcf),
+            Ok((999, 1499))
+        );
+        assert_eq!(iv("c\t10\t.\tACGTACGT\tA\t.\t.\tEND=11", &vcf), Ok((9, 17)));
+        assert_eq!(
+            iv("c\t100\t.\tA\t<*>\t.\t.\t.\tGT:LEN\t0/0:500", &vcf),
+            Ok((99, 599))
+        );
+        // Values as tabix 1.24 reads them: END with C `strtoll` in base 0, SVLEN values one per
+        // ALT allele split at commas up to the end of INFO.
+        let del = |info: &str| iv(&format!("c\t100\t.\tA\t<DEL>\t.\t.\t{info}"), &vcf);
+        assert_eq!(del("END=0x200"), Ok((99, 512)));
+        assert_eq!(del("END=0200"), Ok((99, 128)));
+        assert_eq!(del("END=300abc"), Ok((99, 300)));
+        assert_eq!(del("END=1e3"), Ok((99, 100)));
+        assert_eq!(del("SVLEN=-50x"), Ok((99, 149)));
+        assert_eq!(del("SVLEN="), Ok((99, 100)));
+        assert_eq!(
+            iv("c\t100\t.\tA\tG,<DEL>\t.\t.\tSVLEN=3;X=1,800", &vcf),
+            Ok((99, 899))
+        );
         assert_eq!(iv("c\t5\t9", &Config::BED), Ok((5, 9)));
         assert_eq!(iv("c\t5\t5", &Config::BED), Ok((5, 6)));
         assert_eq!(iv("c\tx\tg\t5\t9", &Config::GFF), Ok((4, 9)));
