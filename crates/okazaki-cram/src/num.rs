@@ -26,6 +26,9 @@ pub(crate) const MAX_STREAM_SIZE: usize = 1 << 30;
 /// allocation.
 pub(crate) const MAX_PREALLOC_ITEMS: usize = 1 << 16;
 
+/// Largest byte buffer reserved up front for a declared uncompressed size.
+pub(crate) const MAX_PREALLOC_BYTES: usize = 4 << 20;
+
 /// Checks a declared decoded size against [`MAX_STREAM_SIZE`].
 pub(crate) fn stream_size(n: usize) -> io::Result<usize> {
     if n > MAX_STREAM_SIZE {
@@ -128,6 +131,9 @@ pub(crate) fn read_uint7(src: &mut &[u8]) -> io::Result<u32> {
     let mut n: u32 = 0;
     for _ in 0..5 {
         let b = read_u8(src)?;
+        if n > (u32::MAX >> 7) {
+            return Err(invalid_data("uint7 value exceeds u32::MAX"));
+        }
         n = (n << 7) | u32::from(b & 0x7f);
         if b & 0x80 == 0 {
             return Ok(n);
@@ -314,6 +320,13 @@ mod tests {
         assert_eq!(read_uint7(&mut src).unwrap(), 128);
         assert_eq!(read_uint7(&mut src).unwrap(), (2 << 14) | 1);
         assert!(read_uint7(&mut &[0x80u8][..]).is_err());
+        // Five-byte value with upper bits > 0x8f overflows u32.
+        let mut overflow = &[0x90u8, 0x80, 0x80, 0x80, 0x00][..];
+        let err = read_uint7(&mut overflow).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Five-byte u32::MAX (leading byte 0x8f) succeeds.
+        let mut max = &[0x8fu8, 0xff, 0xff, 0xff, 0x7f][..];
+        assert_eq!(read_uint7(&mut max).unwrap(), u32::MAX);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Region queries on CRAM files through a CRAI index.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -171,7 +171,7 @@ impl<R: Read + Seek> IndexedReader<R> {
     pub fn query(&mut self, region: &Region) -> io::Result<Query<'_, R>> {
         let reference_id = self
             .inner
-            .header()?
+            .require_header()?
             .references()
             .iter()
             .position(|r| r.name == region.name().as_bytes())
@@ -208,7 +208,7 @@ impl<R: Read + Seek> IndexedReader<R> {
     /// Returns [`io::ErrorKind::InvalidInput`] if [`read_header`](Self::read_header) has not
     /// been called. The iterator yields the errors listed for [`IndexedReader::query`].
     pub fn query_unmapped(&mut self) -> io::Result<Query<'_, R>> {
-        self.inner.header()?;
+        self.inner.require_header()?;
         let entries = dedup(self.index.query_unmapped());
         Ok(Query::new(&mut self.inner, entries, Target::Unmapped))
     }
@@ -217,13 +217,10 @@ impl<R: Read + Seek> IndexedReader<R> {
 /// Keeps the first index line of each slice; slices holding several references have one line
 /// per reference.
 fn dedup<'i>(entries: impl Iterator<Item = &'i crai::Record>) -> Vec<crai::Record> {
-    let mut out: Vec<crai::Record> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
     for entry in entries {
-        let key = (entry.container_offset, entry.slice_offset);
-        if !out
-            .iter()
-            .any(|e| (e.container_offset, e.slice_offset) == key)
-        {
+        if seen.insert((entry.container_offset, entry.slice_offset)) {
             out.push(*entry);
         }
     }
@@ -312,5 +309,34 @@ impl<R: Read + Seek> Iterator for Query<'_, R> {
             self.buffer
                 .extend(self.decoded.drain(..).filter(|r| target.matches(r)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_preserves_order_and_drops_duplicate_slices() {
+        let entry = |c: u64, s: u64, r: i32| {
+            let mut rec = crai::Index::read(format!("{r}\t1\t10\t{c}\t{s}\t50\n").as_bytes())
+                .unwrap()
+                .records()[0];
+            rec.reference_id = r;
+            rec
+        };
+        let list = [
+            entry(100, 10, 0),
+            entry(200, 20, 0),
+            entry(100, 10, 1),
+            entry(300, 30, 0),
+            entry(200, 20, 2),
+        ];
+        let out = dedup(list.iter());
+        let keys: Vec<(u64, u64, i32)> = out
+            .iter()
+            .map(|r| (r.container_offset, r.slice_offset, r.reference_id))
+            .collect();
+        assert_eq!(keys, [(100, 10, 0), (200, 20, 0), (300, 30, 0)]);
     }
 }

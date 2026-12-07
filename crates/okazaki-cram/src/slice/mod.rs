@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io;
 
+use md5::Digest;
 use okazaki_sam::{Flags, Header};
 
 use crate::compression_header::{CompressionHeader, DataSeries};
@@ -17,7 +18,9 @@ mod md_nm;
 mod reconstruct;
 mod record_decoder;
 
-use codec::{BitReader, Codec, Streams};
+use codec::{
+    BitReader, Codec, MAX_SLICE_DECODED_BYTES, MAX_SLICE_FEATURES, MAX_SLICE_RECORDS, Streams,
+};
 use mates::resolve_mates;
 use reconstruct::finish_record;
 use record_decoder::RecordDecoder;
@@ -162,9 +165,13 @@ impl Pending {
         let mut span = self.read_length as i64;
         for &(_, f) in &self.features {
             match f {
-                Feature::Insertion(_, n) | Feature::SoftClip(_, n) => span -= n as i64,
-                Feature::InsertBase(_) => span -= 1,
-                Feature::Deletion(n) | Feature::ReferenceSkip(n) => span += i64::from(n),
+                Feature::Insertion(_, n) | Feature::SoftClip(_, n) => {
+                    span = span.saturating_sub(n as i64);
+                },
+                Feature::InsertBase(_) => span = span.saturating_sub(1),
+                Feature::Deletion(n) | Feature::ReferenceSkip(n) => {
+                    span = span.saturating_add(i64::from(n));
+                },
                 _ => {},
             }
         }
@@ -262,6 +269,12 @@ impl<'a> Slice<'a> {
             match block.content_type {
                 ContentType::CoreData => core_data = block.decode()?,
                 ContentType::ExternalData => {
+                    if ids.contains_key(&block.content_id) {
+                        return Err(invalid_data(format!(
+                            "duplicate external block content id {} in slice",
+                            block.content_id
+                        )));
+                    }
                     ids.insert(block.content_id, external_data.len());
                     external_data.push((block.content_id, block.decode()?));
                 },
@@ -277,8 +290,12 @@ impl<'a> Slice<'a> {
         let ch = ctx.compression;
         let series: Vec<Option<Codec>> = DataSeries::ALL
             .iter()
-            .map(|&s| ch.series(s).map(|e| Codec::new(e, &ids, missing)))
-            .collect();
+            .map(|&s| {
+                ch.series(s)
+                    .map(|e| Codec::new(e, &ids, missing))
+                    .transpose()
+            })
+            .collect::<io::Result<_>>()?;
         let tag_sets = ch
             .preservation
             .tag_sets
@@ -287,18 +304,24 @@ impl<'a> Slice<'a> {
                 set.iter()
                     .map(|&key| {
                         let codec = match ch.tag_encoding(key) {
-                            Some(e) => Codec::new(e, &ids, missing),
+                            Some(e) => Codec::new(e, &ids, missing)?,
                             None => Codec::Unsupported(format!(
                                 "missing encoding for tag {}:{}",
                                 key.tag, key.ty as char
                             )),
                         };
-                        (key, codec)
+                        Ok((key, codec))
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<io::Result<Vec<_>>>()
             })
-            .collect::<Vec<_>>();
+            .collect::<io::Result<Vec<_>>>()?;
 
+        if self.header.record_count > MAX_SLICE_RECORDS {
+            return Err(invalid_data(format!(
+                "slice record count {} exceeds the limit of {MAX_SLICE_RECORDS}",
+                self.header.record_count
+            )));
+        }
         let mut streams = Streams {
             core: BitReader::new(&core_data),
             // Writers omit empty external blocks; encodings that name one read from an empty
@@ -308,7 +331,11 @@ impl<'a> Slice<'a> {
                 .map(|(_, d)| d.as_slice())
                 .chain([&[][..]])
                 .collect(),
+            remaining_bytes: MAX_SLICE_DECODED_BYTES,
+            remaining_features: MAX_SLICE_FEATURES,
         };
+        let record_overhead = size_of::<Record>() + size_of::<Pending>();
+        streams.charge_bytes(self.header.record_count.saturating_mul(record_overhead))?;
         let decoder = RecordDecoder {
             series: &series,
             tag_sets: &tag_sets,
@@ -370,14 +397,31 @@ impl<'a> Slice<'a> {
             embedded: None,
         };
         if let Some(id) = self.header.embedded_reference {
-            let data = external
+            let raw = external
                 .iter()
                 .find(|(i, _)| *i == id)
-                .map(|(_, d)| d.to_ascii_uppercase())
+                .map(|(_, d)| d.as_slice())
                 .ok_or_else(|| {
                     invalid_data("embedded reference block is missing from the slice")
                 })?;
-            windows.embedded = Some((i64::from(self.header.alignment_start), data));
+            if let Some(expected) = self.header.reference_md5 {
+                // htslib hashes the whole block as stored. okazaki 0.1.0 hashed the block without
+                // the `N` padding past the end of the reference, so that is accepted too.
+                let unpadded = raw.len() - raw.iter().rev().take_while(|&&b| b == b'N').count();
+                let stored: [u8; 16] = md5::Md5::digest(raw).into();
+                if stored != expected
+                    && segment_md5(raw) != expected
+                    && segment_md5(&raw[..unpadded]) != expected
+                {
+                    return Err(invalid_data(
+                        "embedded reference MD5 mismatch; the embedded reference block is corrupt",
+                    ));
+                }
+            }
+            windows.embedded = Some((
+                i64::from(self.header.alignment_start),
+                raw.to_ascii_uppercase(),
+            ));
             return Ok(windows);
         }
         if !ctx.compression.preservation.reference_required {

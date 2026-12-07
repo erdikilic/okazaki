@@ -12,7 +12,7 @@ use crate::record::Record;
 /// Reference span of a record for template length calculation, as computed from its features.
 fn alignment_end(record: &Record, p: &Pending) -> Option<i64> {
     let start = i64::from(record.alignment_start?);
-    Some(start + p.reference_span() - 1)
+    start.checked_add(p.reference_span().max(1) - 1)
 }
 
 /// Links records whose mates follow in the same slice, fills in mate fields and template lengths,
@@ -28,13 +28,20 @@ pub(super) fn resolve_mates(
 ) -> io::Result<()> {
     let n = records.len();
     let mut next: Vec<Option<usize>> = Vec::with_capacity(n);
+    let mut has_prev = vec![false; n];
     for (i, p) in pending.iter().enumerate() {
         let j = match p.mate_distance {
             Some(d) => {
-                let j = i + d + 1;
-                if j >= n {
+                let j = i
+                    .checked_add(d)
+                    .and_then(|x| x.checked_add(1))
+                    .filter(|&j| j < n)
+                    .ok_or_else(|| {
+                        invalid_data("mate distance points past the end of the slice")
+                    })?;
+                if std::mem::replace(&mut has_prev[j], true) {
                     return Err(invalid_data(
-                        "mate distance points past the end of the slice",
+                        "multiple records reference the same downstream mate",
                     ));
                 }
                 Some(j)
@@ -51,7 +58,8 @@ pub(super) fn resolve_mates(
             name.clear();
             name.extend_from_slice(prefix);
             name.push(b':');
-            name.extend_from_slice((counter + i as i64 + 1).to_string().as_bytes());
+            let id = counter.wrapping_add(i as i64).wrapping_add(1);
+            name.extend_from_slice(id.to_string().as_bytes());
             named[i] = true;
         }
         if next[i].is_none() {
@@ -161,7 +169,11 @@ fn template_span(chain: &[usize], records: &[Record], pending: &[Pending]) -> Op
             max_end_count += 1;
         }
     }
-    let len = i32::try_from((max_end - min_start).abs() + 1).ok()?;
+    let len = max_end
+        .checked_sub(min_start)
+        .and_then(i64::checked_abs)
+        .and_then(|d| d.checked_add(1))
+        .and_then(|d| i32::try_from(d).ok())?;
     Some(TemplateSpan {
         min_start,
         min_start_count,
@@ -169,4 +181,63 @@ fn template_span(chain: &[usize], records: &[Record], pending: &[Pending]) -> Op
         max_end_count,
         len,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::slice::Feature;
+
+    #[test]
+    fn converging_mate_chains_are_rejected() {
+        let mut records = vec![Record::default(); 3];
+        let pending = vec![
+            Pending {
+                mate_distance: Some(1), // 0 -> 2
+                ..Pending::default()
+            },
+            Pending {
+                mate_distance: Some(0), // 1 -> 2
+                ..Pending::default()
+            },
+            Pending::default(),
+        ];
+        let err = resolve_mates(&mut records, &pending, 0, b"cram").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn zero_span_alignment_end_and_max_counter_do_not_overflow() {
+        let mut records = vec![
+            Record {
+                reference_id: Some(0),
+                alignment_start: Some(100),
+                flags: Flags::SEGMENTED | Flags::FIRST_SEGMENT,
+                ..Record::default()
+            },
+            Record {
+                reference_id: Some(0),
+                alignment_start: Some(100),
+                flags: Flags::SEGMENTED | Flags::LAST_SEGMENT,
+                ..Record::default()
+            },
+        ];
+        // All-soft-clipped reads have reference_span() == 0; alignment_end uses max(1) -> 100.
+        let pending = vec![
+            Pending {
+                read_length: 5,
+                mate_distance: Some(0),
+                features: vec![(1, Feature::SoftClip(0, 5))],
+                ..Pending::default()
+            },
+            Pending {
+                read_length: 5,
+                features: vec![(1, Feature::SoftClip(0, 5))],
+                ..Pending::default()
+            },
+        ];
+        resolve_mates(&mut records, &pending, i64::MAX, b"cram").unwrap();
+        assert_eq!(records[0].template_length, 1);
+        assert_eq!(records[1].template_length, -1);
+    }
 }

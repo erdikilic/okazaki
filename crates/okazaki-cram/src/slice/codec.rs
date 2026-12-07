@@ -7,6 +7,18 @@ use std::io;
 use crate::compression_header::Encoding;
 use crate::num::{eof, invalid_data, read_itf8, split_off};
 
+/// Largest single byte array accepted during slice decoding (64 MiB).
+pub(super) const MAX_BYTE_ARRAY_LEN: usize = 1 << 26;
+
+/// Cumulative decoded byte budget per slice (256 MiB).
+pub(super) const MAX_SLICE_DECODED_BYTES: usize = 1 << 28;
+
+/// Maximum number of read features decoded in a single slice.
+pub(super) const MAX_SLICE_FEATURES: usize = 1 << 22;
+
+/// Maximum number of records decoded in a single slice.
+pub(super) const MAX_SLICE_RECORDS: usize = 1 << 20;
+
 /// MSB-first bit reader over the core data block.
 pub(super) struct BitReader<'a> {
     src: &'a [u8],
@@ -58,28 +70,52 @@ pub(super) struct Huffman {
 }
 
 impl Huffman {
-    fn new(alphabet: &[i32], lens: &[u32]) -> Self {
+    fn new(alphabet: &[i32], lens: &[u32]) -> io::Result<Self> {
+        if alphabet.is_empty() {
+            return Err(invalid_data("empty Huffman alphabet"));
+        }
         let mut pairs: Vec<(u32, i32)> =
             lens.iter().copied().zip(alphabet.iter().copied()).collect();
         pairs.sort_unstable();
+
+        // Validate code lengths and the Kraft inequality (sum of 2^-len <= 1).
+        let mut kraft = 0u64;
+        let max_kraft = 1u64 << 32;
+        for &(len, _) in &pairs {
+            if len == 0 || len > 31 {
+                return Err(invalid_data(format!("invalid Huffman code length {len}")));
+            }
+            kraft = kraft
+                .checked_add(1u64 << (32 - len))
+                .filter(|&k| k <= max_kraft)
+                .ok_or_else(|| invalid_data("over-subscribed Huffman code table"))?;
+        }
+
         let symbols = pairs.iter().map(|&(_, s)| s).collect();
         let mut lengths: Vec<(u32, u32, usize, usize)> = Vec::new();
         let mut code = 0u32;
-        let mut prev_len = pairs.first().map_or(0, |p| p.0);
+        let mut prev_len = pairs[0].0;
         for (i, &(len, _)) in pairs.iter().enumerate() {
             if i > 0 {
-                code += 1;
+                code = code
+                    .checked_add(1)
+                    .ok_or_else(|| invalid_data("Huffman code overflow"))?;
             }
             if len > prev_len {
-                code <<= len - prev_len;
+                code = code
+                    .checked_shl(len - prev_len)
+                    .ok_or_else(|| invalid_data("Huffman code shift overflow"))?;
                 prev_len = len;
+            }
+            if u64::from(code) >= (1u64 << len) {
+                return Err(invalid_data("over-subscribed Huffman code table"));
             }
             match lengths.last_mut() {
                 Some(last) if last.0 == len => last.3 += 1,
                 _ => lengths.push((len, code, i, 1)),
             }
         }
-        Self { symbols, lengths }
+        Ok(Self { symbols, lengths })
     }
 
     fn decode(&self, bits: &mut BitReader<'_>) -> io::Result<i32> {
@@ -114,9 +150,13 @@ pub(super) enum Codec {
 }
 
 impl Codec {
-    pub(super) fn new(enc: &Encoding, blocks: &HashMap<i32, usize>, missing: usize) -> Self {
+    pub(super) fn new(
+        enc: &Encoding,
+        blocks: &HashMap<i32, usize>,
+        missing: usize,
+    ) -> io::Result<Self> {
         let block = |id: &i32| blocks.get(id).copied().unwrap_or(missing);
-        match enc {
+        Ok(match enc {
             Encoding::Null => Self::Unsupported("NULL encoding has no values".into()),
             Encoding::External { block: id } => Self::External(block(id)),
             Encoding::Huffman { alphabet, lengths } => {
@@ -125,15 +165,21 @@ impl Codec {
                 } else if alphabet.is_empty() {
                     Self::Unsupported("empty Huffman alphabet".into())
                 } else {
-                    Self::Huffman(Huffman::new(alphabet, lengths))
+                    Self::Huffman(Huffman::new(alphabet, lengths)?)
                 }
             },
             Encoding::ByteArrayLen { len, value } => Self::ByteArrayLen(
-                Box::new(Self::new(len, blocks, missing)),
-                Box::new(Self::new(value, blocks, missing)),
+                Box::new(Self::new(len, blocks, missing)?),
+                Box::new(Self::new(value, blocks, missing)?),
             ),
             Encoding::ByteArrayStop { stop, block: id } => Self::ByteArrayStop(*stop, block(id)),
-            Encoding::Beta { offset, bits } => Self::Beta(*offset, *bits),
+            Encoding::Beta { offset, bits } => {
+                if *bits == 0 {
+                    Self::Constant(0i32.wrapping_sub(*offset))
+                } else {
+                    Self::Beta(*offset, *bits)
+                }
+            },
             Encoding::Subexp { offset, k } => match u32::try_from(*k) {
                 Ok(k) if k < 32 => Self::Subexp(*offset, k),
                 _ => Self::Unsupported(format!("SUBEXP with invalid k {k}")),
@@ -146,17 +192,35 @@ impl Codec {
                 Self::Unsupported("GOLOMB_RICE encoding (deprecated) is not supported".into())
             },
             Encoding::Other(id) => Self::Unsupported(format!("unknown encoding id {id}")),
-        }
+        })
     }
 }
 
-/// Decoded blocks of a slice with read cursors.
+/// Decoded blocks of a slice with read cursors and per-slice resource budgets.
 pub(super) struct Streams<'a> {
     pub(super) core: BitReader<'a>,
     pub(super) external: Vec<&'a [u8]>,
+    pub(super) remaining_bytes: usize,
+    pub(super) remaining_features: usize,
 }
 
 impl<'a> Streams<'a> {
+    pub(super) fn charge_bytes(&mut self, n: usize) -> io::Result<()> {
+        self.remaining_bytes = self
+            .remaining_bytes
+            .checked_sub(n)
+            .ok_or_else(|| invalid_data("slice decoded byte limit exceeded"))?;
+        Ok(())
+    }
+
+    pub(super) fn charge_features(&mut self, n: usize) -> io::Result<()> {
+        self.remaining_features = self
+            .remaining_features
+            .checked_sub(n)
+            .ok_or_else(|| invalid_data("slice read feature limit exceeded"))?;
+        Ok(())
+    }
+
     fn external(&mut self, i: usize) -> io::Result<&mut &'a [u8]> {
         self.external.get_mut(i).ok_or_else(|| {
             invalid_data("encoding refers to an external block that is not in the slice")
@@ -219,6 +283,7 @@ impl<'a> Streams<'a> {
 
     /// Appends `n` bytes decoded with a byte codec.
     pub(super) fn bytes_n(&mut self, codec: &Codec, n: usize, dst: &mut Vec<u8>) -> io::Result<()> {
+        self.charge_bytes(n)?;
         match codec {
             Codec::External(i) => dst.extend_from_slice(split_off(self.external(*i)?, n)?),
             Codec::Constant(v) => dst.resize(dst.len() + n, *v as u8),
@@ -239,14 +304,27 @@ impl<'a> Streams<'a> {
                 let n = self.int(len)?;
                 let n = usize::try_from(n)
                     .map_err(|_| invalid_data(format!("negative byte array length {n}")))?;
+                if n > MAX_BYTE_ARRAY_LEN {
+                    return Err(invalid_data(format!(
+                        "byte array length {n} exceeds the limit of {MAX_BYTE_ARRAY_LEN}"
+                    )));
+                }
                 self.bytes_n(value, n, dst)
             },
             Codec::ByteArrayStop(stop, i) => {
+                let end = {
+                    let src = self.external(*i)?;
+                    src.iter()
+                        .position(|b| b == stop)
+                        .ok_or_else(|| eof("a stop-terminated byte array"))?
+                };
+                if end > MAX_BYTE_ARRAY_LEN {
+                    return Err(invalid_data(format!(
+                        "byte array length {end} exceeds the limit of {MAX_BYTE_ARRAY_LEN}"
+                    )));
+                }
+                self.charge_bytes(end)?;
                 let src = self.external(*i)?;
-                let end = src
-                    .iter()
-                    .position(|b| b == stop)
-                    .ok_or_else(|| eof("a stop-terminated byte array"))?;
                 dst.extend_from_slice(&src[..end]);
                 *src = &src[end + 1..];
                 Ok(())
@@ -261,4 +339,52 @@ impl<'a> Streams<'a> {
 
 fn unsupported(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, msg.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huffman_rejects_invalid_tables() {
+        // Zero-length code in a multi-symbol alphabet.
+        let err = Huffman::new(&[1, 2], &[0, 1]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Over-subscribed table: three 1-bit codes violate Kraft's inequality.
+        let err = Huffman::new(&[1, 2, 3], &[1, 1, 1]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Over-subscribed with longer codes: 1/2 + 1/2 + 1/4 > 1.
+        let err = Huffman::new(&[1, 2, 3], &[1, 1, 2]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Valid complete and incomplete tables succeed.
+        assert!(Huffman::new(&[1, 2], &[1, 1]).is_ok());
+        assert!(Huffman::new(&[1, 2], &[2, 2]).is_ok());
+    }
+
+    #[test]
+    fn constant_byte_array_respects_length_and_slice_budget() {
+        let mut streams = Streams {
+            core: BitReader::new(&[]),
+            external: Vec::new(),
+            remaining_bytes: 1024,
+            remaining_features: 1024,
+        };
+        let huge = Codec::ByteArrayLen(
+            Box::new(Codec::Constant(i32::MAX)),
+            Box::new(Codec::Constant(b'A'.into())),
+        );
+        let mut dst = Vec::new();
+        let err = streams.byte_array(&huge, &mut dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(dst.is_empty());
+
+        let chunk = Codec::ByteArrayLen(
+            Box::new(Codec::Constant(600)),
+            Box::new(Codec::Constant(b'A'.into())),
+        );
+        streams.byte_array(&chunk, &mut dst).unwrap();
+        assert_eq!(dst.len(), 600);
+        let err = streams.byte_array(&chunk, &mut dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }

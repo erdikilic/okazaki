@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.1 - 2026-12-07
+
+### Added
+
+  * `Reader::header`.
+
+### Fixed
+
+  * Match htslib/htscodecs: rANS 4x8 tables summing to 4095, fqzcomp parameter selection,
+    `B`/`b` bases counted in MD/NM, embedded-reference MD5 over the stored block.
+  * Codec output sizes, name-tokeniser tokens, rANS Nx16 frequency tables and decoded tags are
+    checked against limits before allocating.
+  * Writer rejects out-of-range coordinates and NUL bytes.
+
 ## 0.1.0 - 2026-12-02
 
 Initial release.

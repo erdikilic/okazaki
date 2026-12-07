@@ -39,7 +39,7 @@ impl FileDefinition {
             return Err(invalid_data("not a CRAM file (missing CRAM magic number)"));
         }
         let (major, minor) = (buf[4], buf[5]);
-        if major != 3 {
+        if major != 3 || minor > 1 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!("unsupported CRAM version {major}.{minor}; only 3.0 and 3.1 are supported"),
@@ -281,4 +281,24 @@ pub(crate) fn read_header_text(payload: &[u8]) -> io::Result<Vec<u8>> {
         return Err(eof("the SAM header text"));
     }
     Ok(text[..len].to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unsupported_cram_minor_versions() {
+        let mut def = [0u8; 26];
+        def[..4].copy_from_slice(b"CRAM");
+        def[4] = 3;
+        def[5] = 2;
+        let err = FileDefinition::read(&mut def.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+        def[5] = 0;
+        assert_eq!(FileDefinition::read(&mut def.as_slice()).unwrap().minor, 0);
+        def[5] = 1;
+        assert_eq!(FileDefinition::read(&mut def.as_slice()).unwrap().minor, 1);
+    }
 }

@@ -124,31 +124,67 @@ impl Model {
     }
 }
 
+/// [`decode_limited`] with the global stream size limit.
+#[cfg(test)]
+pub(crate) fn decode(src: &[u8], size: usize) -> io::Result<Vec<u8>> {
+    decode_limited(src, size, crate::num::MAX_STREAM_SIZE)
+}
+
 /// Decodes an adaptive arithmetic coder stream.
 ///
 /// `size` is the uncompressed size, used only when the stream does not store its own.
+///
+/// A stream that declares more than `max` decoded bytes is rejected before its output is
+/// allocated.
 ///
 /// # Errors
 ///
 /// Returns [`io::ErrorKind::InvalidData`] for malformed streams and
 /// [`io::ErrorKind::UnexpectedEof`] for truncated input.
-pub(crate) fn decode(mut src: &[u8], size: usize) -> io::Result<Vec<u8>> {
-    let flags = read_u8(&mut src)?;
+pub(crate) fn decode_limited(src: &[u8], size: usize, max: usize) -> io::Result<Vec<u8>> {
+    decode_inner(src, size, max, true)
+}
 
-    if flags & STRIPE != 0 {
-        let len = stream_size(read_uint7_usize(&mut src)?)?;
-        return decode_stripes(&mut src, len, decode);
-    }
+/// Decodes one stripe, whose length is known exactly.
+fn decode_no_stripe(src: &[u8], size: usize) -> io::Result<Vec<u8>> {
+    decode_inner(src, size, size, false)
+}
+
+fn decode_inner(
+    mut src: &[u8],
+    size: usize,
+    max: usize,
+    allow_stripe: bool,
+) -> io::Result<Vec<u8>> {
+    let flags = read_u8(&mut src)?;
 
     let total = stream_size(if flags & NOSZ == 0 {
         read_uint7_usize(&mut src)?
     } else {
         size
     })?;
+    if total > max {
+        return Err(invalid_data(format!(
+            "arithmetic coder stream declares {total} bytes, more than the {max} expected"
+        )));
+    }
+
+    if flags & STRIPE != 0 {
+        if !allow_stripe {
+            return Err(invalid_data("nested arithmetic coder stripe stream"));
+        }
+        return decode_stripes(&mut src, total, decode_no_stripe);
+    }
     let mut len = total;
     let pack = if flags & PACK != 0 {
         let pack = Pack::read(&mut src)?;
-        len = stream_size(read_uint7_usize(&mut src)?)?;
+        // Packing only shrinks the data.
+        len = read_uint7_usize(&mut src)?;
+        if len > total {
+            return Err(invalid_data(
+                "arithmetic coder packed size exceeds the stream size",
+            ));
+        }
         Some(pack)
     } else {
         None
@@ -248,4 +284,42 @@ fn decode_rle(rc: &mut RangeDecoder<'_>, n: usize, dst: &mut [u8], order1: bool)
         last = usize::from(sym);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::num::write_uint7;
+
+    #[test]
+    fn stripe_with_nosz_uses_caller_size() {
+        let original = b"0123456789";
+        let s0 = [CAT | NOSZ, b'0', b'2', b'4', b'6', b'8'];
+        let s1 = [CAT | NOSZ, b'1', b'3', b'5', b'7', b'9'];
+        let mut stream = vec![STRIPE | NOSZ, 2];
+        write_uint7(&mut stream, s0.len() as u32);
+        write_uint7(&mut stream, s1.len() as u32);
+        stream.extend_from_slice(&s0);
+        stream.extend_from_slice(&s1);
+
+        let decoded = decode(&stream, original.len()).unwrap();
+        assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn nested_stripe_is_rejected() {
+        let inner_stripe = [CAT | NOSZ, b'x', b'y'];
+        let mut inner = vec![STRIPE | NOSZ, 1];
+        write_uint7(&mut inner, inner_stripe.len() as u32);
+        inner.extend_from_slice(&inner_stripe);
+
+        let mut outer = vec![STRIPE];
+        write_uint7(&mut outer, 2);
+        outer.push(1);
+        write_uint7(&mut outer, inner.len() as u32);
+        outer.extend_from_slice(&inner);
+
+        let err = decode(&outer, 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }

@@ -11,7 +11,8 @@ use super::mates::link_mates;
 use super::{
     BASES_LEN_ID, CF_DETACHED, CF_MATE_DOWNSTREAM, CF_NO_SEQUENCE, CF_QUALITY_AS_ARRAY,
     ContainerEncoder, EMBEDDED_REFERENCE_ID, EncodedBlock, EncodedSlice, IndexSpan,
-    MF_MATE_REVERSE, MF_MATE_UNMAPPED, MateLink, Prepared, Streams, Windows, is_mapped, series_id,
+    MF_MATE_REVERSE, MF_MATE_UNMAPPED, MateLink, Prepared, Streams, Windows, checked_i32,
+    is_mapped, series_id,
 };
 use crate::codecs::Encoder;
 use crate::compression_header::DataSeries;
@@ -149,12 +150,12 @@ impl ContainerEncoder {
                     .unwrap_or(0)
                     .min(bases.len());
                 let segment = &bases[from..to];
-                reference_md5 = segment_md5(segment);
                 if self.mode == ReferenceMode::Embedded {
                     // The embedded segment covers the whole slice span, as htslib requires;
                     // positions past the end of the reference hold N.
                     let mut segment = segment.to_vec();
                     segment.resize(usize::try_from(alignment_span).unwrap_or(0), b'N');
+                    reference_md5 = segment_md5(&segment);
                     embedded = Some(EncodedBlock {
                         encoder: Encoder::Gzip(6),
                         content_type: ContentType::ExternalData,
@@ -162,22 +163,27 @@ impl ContainerEncoder {
                         raw_size: segment.len(),
                         data: crate::codecs::compress(Encoder::Gzip(6), &segment)?,
                     });
+                } else {
+                    reference_md5 = segment_md5(segment);
                 }
             }
         }
 
+        let slice_start = checked_i32(alignment_start, "slice alignment start")?;
+        let slice_span = checked_i32(alignment_span, "slice alignment span")?;
+        let slice_records = checked_i32(records.len(), "slice record count")?;
         let mut header = Vec::new();
         write_itf8(&mut header, reference_id);
-        write_itf8(&mut header, alignment_start as i32);
-        write_itf8(&mut header, alignment_span as i32);
-        write_itf8(&mut header, records.len() as i32);
+        write_itf8(&mut header, slice_start);
+        write_itf8(&mut header, slice_span);
+        write_itf8(&mut header, slice_records);
         write_ltf8(&mut header, record_counter);
         // Block count, content ids, embedded reference id and MD5 follow in
         // `finish_slice_header`; keep what they need here.
         let slice = EncodedSlice {
             reference_id,
-            alignment_start: alignment_start as i32,
-            alignment_span: alignment_span as i32,
+            alignment_start: slice_start,
+            alignment_span: slice_span,
             record_count: records.len(),
             base_count,
             header,
@@ -220,14 +226,21 @@ impl ContainerEncoder {
         st.int(S::BamFlags, i32::from(record.flags.bits()));
         st.int(S::CramFlags, cf);
         if slice.multi {
-            st.int(S::ReferenceId, record.reference_id.map_or(-1, |i| i as i32));
+            let rid = match record.reference_id {
+                Some(i) => checked_i32(i, "reference id")?,
+                None => -1,
+            };
+            st.int(S::ReferenceId, rid);
         }
-        st.int(S::ReadLength, p.read_length as i32);
+        st.int(S::ReadLength, checked_i32(p.read_length, "read length")?);
         let start = i64::from(record.alignment_start.unwrap_or(0));
         if slice.deltas {
-            st.int(S::AlignmentStart, (start - *prev_start) as i32);
+            st.int(
+                S::AlignmentStart,
+                checked_i32(start - *prev_start, "alignment start delta")?,
+            );
         } else {
-            st.int(S::AlignmentStart, start as i32);
+            st.int(S::AlignmentStart, checked_i32(start, "alignment start")?);
         }
         *prev_start = start;
         st.int(S::ReadGroup, p.read_group);
@@ -253,21 +266,23 @@ impl ContainerEncoder {
                 if !self.read_names {
                     st.terminated(S::ReadName, name);
                 }
-                st.int(
-                    S::MateReferenceId,
-                    record.mate_reference_id.map_or(-1, |i| i as i32),
-                );
-                st.int(
-                    S::MateAlignmentStart,
-                    record.mate_alignment_start.map_or(0, |p| p as i32),
-                );
+                let mate_rid = match record.mate_reference_id {
+                    Some(i) => checked_i32(i, "mate reference id")?,
+                    None => -1,
+                };
+                st.int(S::MateReferenceId, mate_rid);
+                let mate_pos = match record.mate_alignment_start {
+                    Some(pos) => checked_i32(pos, "mate alignment start")?,
+                    None => 0,
+                };
+                st.int(S::MateAlignmentStart, mate_pos);
                 st.int(S::TemplateLength, record.template_length);
             },
-            MateLink::Downstream(d) => st.int(S::MateDistance, d as i32),
+            MateLink::Downstream(d) => st.int(S::MateDistance, checked_i32(d, "mate distance")?),
             MateLink::None | MateLink::Upstream => {},
         }
 
-        st.int(S::TagSetId, p.tag_set as i32);
+        st.int(S::TagSetId, checked_i32(p.tag_set, "tag set id")?);
         let aux = if p.read_group >= 0 {
             &record.aux[..record.aux.len() - 1]
         } else {
@@ -283,7 +298,7 @@ impl ContainerEncoder {
                     dst.push(b'\t');
                 },
                 TagLayout::Prefixed => {
-                    write_itf8(dst, buf.len() as i32);
+                    write_itf8(dst, checked_i32(buf.len(), "tag value length")?);
                     dst.extend_from_slice(buf);
                 },
             }
@@ -291,8 +306,8 @@ impl ContainerEncoder {
 
         if mapped {
             let quality = |i: usize| record.quality_scores.get(i).copied().unwrap_or(0xff);
-            let features = self.encode_features(st, record, windows, quality);
-            st.int(S::FeatureCount, features as i32);
+            let features = self.encode_features(st, record, windows, quality)?;
+            st.int(S::FeatureCount, checked_i32(features, "feature count")?);
             st.int(
                 S::MappingQuality,
                 i32::from(record.mapping_quality.unwrap_or(255)),
@@ -319,7 +334,7 @@ impl ContainerEncoder {
         record: &Record,
         windows: &Windows,
         quality: impl Fn(usize) -> u8,
-    ) -> usize {
+    ) -> io::Result<usize> {
         use DataSeries as S;
         let seq = &record.sequence;
         let has_sequence = !seq.is_empty();
@@ -327,11 +342,15 @@ impl ContainerEncoder {
         let verbatim = self.mode == ReferenceMode::None;
         let mut count = 0usize;
         let mut last_pos = 0usize;
-        let mut feature = |st: &mut Streams, code: u8, pos: usize| {
+        let mut feature = |st: &mut Streams, code: u8, pos: usize| -> io::Result<()> {
             st.byte(S::FeatureCode, code);
-            st.int(S::FeaturePosition, (pos - last_pos) as i32);
+            st.int(
+                S::FeaturePosition,
+                checked_i32(pos - last_pos, "feature position delta")?,
+            );
             last_pos = pos;
             count += 1;
+            Ok(())
         };
         let read_bases = |from: usize, n: usize| -> Vec<u8> {
             if has_sequence {
@@ -342,7 +361,12 @@ impl ContainerEncoder {
         };
 
         // A mapped read without a CIGAR is stored as a match over its whole length.
-        let whole = [CigarOp::new(CigarKind::Match, seq.len() as u32)];
+        let whole = [CigarOp::new(
+            CigarKind::Match,
+            u32::try_from(seq.len()).map_err(|_| {
+                super::invalid_input("read sequence length exceeds u32::MAX".into())
+            })?,
+        )];
         let cigar = if record.cigar.is_empty() {
             &whole[..]
         } else {
@@ -359,8 +383,8 @@ impl ContainerEncoder {
             match op.kind() {
                 CigarKind::Match | CigarKind::SequenceMatch | CigarKind::SequenceMismatch => {
                     if has_sequence && verbatim {
-                        feature(st, b'b', read_pos);
-                        st.prefixed(S::Bases, BASES_LEN_ID, &read_bases(read_pos - 1, n));
+                        feature(st, b'b', read_pos)?;
+                        st.prefixed(S::Bases, BASES_LEN_ID, &read_bases(read_pos - 1, n))?;
                     } else if has_sequence {
                         let bases = &seq[read_pos - 1..read_pos - 1 + n];
                         for (k, &base) in bases.iter().enumerate() {
@@ -371,10 +395,10 @@ impl ContainerEncoder {
                             }
                             let i = read_pos - 1 + k;
                             if let Some(code) = self.matrix.code(reference, base) {
-                                feature(st, b'X', i + 1);
+                                feature(st, b'X', i + 1)?;
                                 st.byte(S::SubstitutionCode, code);
                             } else {
-                                feature(st, b'B', i + 1);
+                                feature(st, b'B', i + 1)?;
                                 st.byte(S::Base, base);
                                 st.byte(S::QualityScore, quality(i));
                             }
@@ -384,36 +408,36 @@ impl ContainerEncoder {
                     ref_pos += n as i64;
                 },
                 CigarKind::Insertion => {
-                    feature(st, b'I', read_pos);
+                    feature(st, b'I', read_pos)?;
                     st.terminated(S::Insertion, &read_bases(read_pos - 1, n));
                     read_pos += n;
                 },
                 CigarKind::SoftClip => {
-                    feature(st, b'S', read_pos);
+                    feature(st, b'S', read_pos)?;
                     st.terminated(S::SoftClip, &read_bases(read_pos - 1, n));
                     read_pos += n;
                 },
                 CigarKind::Deletion => {
-                    feature(st, b'D', read_pos);
-                    st.int(S::DeletionLength, n as i32);
+                    feature(st, b'D', read_pos)?;
+                    st.int(S::DeletionLength, checked_i32(n, "deletion length")?);
                     ref_pos += n as i64;
                 },
                 CigarKind::Skip => {
-                    feature(st, b'N', read_pos);
-                    st.int(S::ReferenceSkip, n as i32);
+                    feature(st, b'N', read_pos)?;
+                    st.int(S::ReferenceSkip, checked_i32(n, "reference skip length")?);
                     ref_pos += n as i64;
                 },
                 CigarKind::HardClip => {
-                    feature(st, b'H', read_pos);
-                    st.int(S::HardClip, n as i32);
+                    feature(st, b'H', read_pos)?;
+                    st.int(S::HardClip, checked_i32(n, "hard clip length")?);
                 },
                 CigarKind::Pad => {
-                    feature(st, b'P', read_pos);
-                    st.int(S::Padding, n as i32);
+                    feature(st, b'P', read_pos)?;
+                    st.int(S::Padding, checked_i32(n, "padding length")?);
                 },
             }
         }
-        count
+        Ok(count)
     }
 }
 
@@ -426,18 +450,21 @@ struct SliceState {
 
 /// Completes a slice header: block count, external content ids, embedded reference id and MD5.
 /// On entry the header holds the leading fields followed by the 16-byte MD5.
-pub(super) fn finish_slice_header(slice: &mut EncodedSlice) {
+pub(super) fn finish_slice_header(slice: &mut EncodedSlice) -> io::Result<()> {
     let md5_at = slice.header.len() - 16;
     let md5: Vec<u8> = slice.header.split_off(md5_at);
     let h = &mut slice.header;
-    write_itf8(h, slice.blocks.len() as i32);
+    write_itf8(h, checked_i32(slice.blocks.len(), "slice block count")?);
     let external: Vec<i32> = slice
         .blocks
         .iter()
         .filter(|b| b.content_type == ContentType::ExternalData)
         .map(|b| b.content_id)
         .collect();
-    write_itf8(h, external.len() as i32);
+    write_itf8(
+        h,
+        checked_i32(external.len(), "slice external block count")?,
+    );
     for id in external {
         write_itf8(h, id);
     }
@@ -447,4 +474,5 @@ pub(super) fn finish_slice_header(slice: &mut EncodedSlice) {
         .any(|b| b.content_id == EMBEDDED_REFERENCE_ID);
     write_itf8(h, if embedded { EMBEDDED_REFERENCE_ID } else { -1 });
     h.extend_from_slice(&md5);
+    Ok(())
 }

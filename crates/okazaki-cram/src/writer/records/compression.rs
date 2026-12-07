@@ -6,7 +6,7 @@ use std::io;
 
 use okazaki_sam::{AuxValueBuf, Tag};
 
-use super::{BASES_LEN_ID, ContainerEncoder, SCORES_LEN_ID, series_id};
+use super::{BASES_LEN_ID, ContainerEncoder, SCORES_LEN_ID, checked_i32, series_id};
 use crate::compression_header::{DataSeries, Encoding, TagKey};
 use crate::num::write_itf8;
 use crate::writer::ReferenceMode;
@@ -133,7 +133,7 @@ impl ContainerEncoder {
         tags: &TagDictionary,
         tag_ids: &[i32],
         deltas: bool,
-    ) -> Vec<u8> {
+    ) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
 
         let mut td = Vec::new();
@@ -155,29 +155,29 @@ impl ContainerEncoder {
         map.extend_from_slice(b"SM");
         map.extend_from_slice(&self.matrix.to_bytes());
         map.extend_from_slice(b"TD");
-        write_itf8(&mut map, td.len() as i32);
+        write_itf8(&mut map, checked_i32(td.len(), "tag dictionary length")?);
         map.extend_from_slice(&td);
-        write_itf8(&mut out, map.len() as i32);
+        write_itf8(&mut out, checked_i32(map.len(), "preservation map length")?);
         out.extend_from_slice(&map);
 
         let mut ds = Vec::new();
-        write_itf8(&mut ds, series.len() as i32);
+        write_itf8(&mut ds, checked_i32(series.len(), "data series count")?);
         for &s in series {
             ds.extend_from_slice(s.key().as_bytes());
             series_encoding(s).write(&mut ds);
         }
-        write_itf8(&mut out, ds.len() as i32);
+        write_itf8(&mut out, checked_i32(ds.len(), "data series map length")?);
         out.extend_from_slice(&ds);
 
         let mut te = Vec::new();
-        write_itf8(&mut te, tag_ids.len() as i32);
+        write_itf8(&mut te, checked_i32(tag_ids.len(), "tag encoding count")?);
         for id in tag_ids {
             let (key, layout) = tags.layouts[id];
             write_itf8(&mut te, *id);
             layout.encoding(key).write(&mut te);
         }
-        write_itf8(&mut out, te.len() as i32);
+        write_itf8(&mut out, checked_i32(te.len(), "tag encoding map length")?);
         out.extend_from_slice(&te);
-        out
+        Ok(out)
     }
 }

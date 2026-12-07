@@ -274,9 +274,19 @@ pub(crate) enum Encoding {
     Other(i32),
 }
 
+/// Maximum nesting depth of [`Encoding::ByteArrayLen`] descriptors.
+const MAX_ENCODING_DEPTH: usize = 8;
+
 impl Encoding {
     /// Parses an encoding: an ITF8 id followed by an ITF8 length and that many parameter bytes.
     fn parse(src: &mut &[u8]) -> io::Result<Self> {
+        Self::parse_depth(src, 0)
+    }
+
+    fn parse_depth(src: &mut &[u8], depth: usize) -> io::Result<Self> {
+        if depth > MAX_ENCODING_DEPTH {
+            return Err(invalid_data("nested encoding exceeds maximum depth"));
+        }
         let id = read_itf8(src)?;
         let len = read_itf8_usize(src)?;
         let mut p = split_off(src, len)?;
@@ -312,8 +322,8 @@ impl Encoding {
                 Self::Huffman { alphabet, lengths }
             },
             4 => Self::ByteArrayLen {
-                len: Box::new(Self::parse(&mut p)?),
-                value: Box::new(Self::parse(&mut p)?),
+                len: Box::new(Self::parse_depth(&mut p, depth + 1)?),
+                value: Box::new(Self::parse_depth(&mut p, depth + 1)?),
             },
             5 => Self::ByteArrayStop {
                 stop: read_u8(&mut p)?,
@@ -686,5 +696,21 @@ mod tests {
             key.id(),
             (i32::from(b'N') << 16) | (i32::from(b'M') << 8) | i32::from(b'c')
         );
+    }
+
+    #[test]
+    fn deeply_nested_byte_array_len_is_rejected() {
+        let mut enc = Encoding::External { block: 1 };
+        for _ in 0..=MAX_ENCODING_DEPTH + 1 {
+            enc = Encoding::ByteArrayLen {
+                len: Box::new(Encoding::External { block: 2 }),
+                value: Box::new(enc),
+            };
+        }
+        let mut buf = Vec::new();
+        enc.write(&mut buf);
+        let mut src = buf.as_slice();
+        let err = Encoding::parse(&mut src).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

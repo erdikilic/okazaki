@@ -342,7 +342,7 @@ impl<W: Write> Writer<W> {
             0,
             data.len(),
             &data,
-        );
+        )?;
         let header = ContainerHeaderFields {
             reference_id: 0,
             alignment_start: 0,
@@ -353,7 +353,7 @@ impl<W: Write> Writer<W> {
             block_count: 1,
             landmarks: Vec::new(),
         };
-        header.write(&mut out, block.len());
+        header.write(&mut out, block.len())?;
         out.extend_from_slice(&block);
         self.write_bytes(&out)
     }
@@ -464,18 +464,18 @@ impl<W: Write> Writer<W> {
             0,
             encoded.compression_header.len(),
             &encoded.compression_header,
-        );
+        )?;
         let mut landmarks = Vec::with_capacity(encoded.slices.len());
         let mut block_count = 1;
         let mut slice_sizes = Vec::with_capacity(encoded.slices.len());
         for slice in &encoded.slices {
             landmarks.push(payload.len());
             let start = payload.len();
-            block_count += write_slice(&mut payload, slice);
+            block_count += write_slice(&mut payload, slice)?;
             slice_sizes.push(payload.len() - start);
         }
 
-        let (reference_id, alignment_start, alignment_span) = container_span(&encoded.slices);
+        let (reference_id, alignment_start, alignment_span) = container_span(&encoded.slices)?;
         let record_count: usize = encoded.slices.iter().map(|s| s.record_count).sum();
         let base_count: i64 = encoded.slices.iter().map(|s| s.base_count).sum();
         let header = ContainerHeaderFields {
@@ -489,7 +489,7 @@ impl<W: Write> Writer<W> {
             landmarks: landmarks.clone(),
         };
         let mut out = Vec::with_capacity(payload.len() + 64);
-        header.write(&mut out, payload.len());
+        header.write(&mut out, payload.len())?;
         out.extend_from_slice(&payload);
 
         let container_offset = self.position;

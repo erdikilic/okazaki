@@ -847,6 +847,53 @@ fn reference_errors() {
 }
 
 #[test]
+fn writer_rejects_embedded_nul_and_out_of_range_coordinates() {
+    let mut header = Header::new();
+    header.add_reference("chr1", 1000).unwrap();
+    let valid = Record {
+        name: b"r1".to_vec(),
+        flags: Flags::empty(),
+        reference_id: Some(0),
+        alignment_start: Some(10),
+        mapping_quality: Some(60),
+        cigar: vec![op(CigarKind::SoftClip, 4)],
+        sequence: b"ACGT".to_vec(),
+        quality_scores: vec![30; 4],
+        ..Record::default()
+    };
+
+    // Embedded NUL in read name.
+    let mut bad_name = valid.clone();
+    bad_name.name = b"r\x001".to_vec();
+    let mut writer = Writer::new(Vec::new());
+    writer.write_header(&header).unwrap();
+    let res = writer
+        .write_record(&bad_name)
+        .and_then(|()| writer.finish().map(drop));
+    assert_eq!(res.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+    // Embedded NUL in sequence.
+    let mut bad_seq = valid.clone();
+    bad_seq.sequence = b"AC\0T".to_vec();
+    let mut writer = Writer::new(Vec::new());
+    writer.write_header(&header).unwrap();
+    let res = writer
+        .write_record(&bad_seq)
+        .and_then(|()| writer.finish().map(drop));
+    assert_eq!(res.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+    // Coordinate exceeding i32::MAX.
+    let mut bad_pos = valid;
+    bad_pos.alignment_start = Some(i32::MAX as u32 + 1);
+    let mut writer = Writer::new(Vec::new());
+    writer.write_header(&header).unwrap();
+    let res = writer
+        .write_record(&bad_pos)
+        .and_then(|()| writer.finish().map(drop));
+    assert_eq!(res.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
 fn index_matches_layout_and_queries() {
     let (refs, header, input) = fixture_records(0x5eed_1007, 6_000);
     for per_container in [1, 2] {

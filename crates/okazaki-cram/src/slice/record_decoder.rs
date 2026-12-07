@@ -6,8 +6,8 @@ use okazaki_sam::{ArraySubtype, AuxArrayBuf, AuxValueBuf, Flags, Header, Tag};
 
 use super::codec::{Codec, Streams};
 use super::{
-    CF_DETACHED, CF_MATE_DOWNSTREAM, CF_QUALITY_AS_ARRAY, CRAM_TAG_FLAGS, Feature, MAX_READ_LENGTH,
-    MF_MATE_REVERSE, MF_MATE_UNMAPPED, Pending, SliceHeader,
+    CF_DETACHED, CF_MATE_DOWNSTREAM, CF_NO_SEQUENCE, CF_QUALITY_AS_ARRAY, CRAM_TAG_FLAGS, Feature,
+    MAX_READ_LENGTH, MF_MATE_REVERSE, MF_MATE_UNMAPPED, Pending, SliceHeader,
 };
 use crate::compression_header::{CompressionHeader, DataSeries, TagKey};
 use crate::num::{MAX_PREALLOC_ITEMS, eof, invalid_data};
@@ -93,15 +93,16 @@ impl RecordDecoder<'_> {
 
         let ap = i64::from(self.int(streams, S::AlignmentStart)?);
         let start = if preservation.alignment_start_deltas {
-            *prev_start + ap
+            prev_start
+                .checked_add(ap)
+                .ok_or_else(|| invalid_data("alignment start overflow"))?
         } else {
             ap
         };
         *prev_start = start;
-        if start < 0 {
-            return Err(invalid_data(format!("negative alignment start {start}")));
-        }
-        record.alignment_start = u32::try_from(start).ok().filter(|&s| s > 0);
+        let start = u32::try_from(start)
+            .map_err(|_| invalid_data(format!("alignment start {start} is out of range")))?;
+        record.alignment_start = (start > 0).then_some(start);
 
         let read_group = self.int(streams, S::ReadGroup)?;
 
@@ -149,12 +150,23 @@ impl RecordDecoder<'_> {
                 }
             }
         } else {
+            if p.cram_flags & CF_NO_SEQUENCE == 0 {
+                streams.charge_bytes(p.read_length)?;
+            }
+            if p.cram_flags & CF_QUALITY_AS_ARRAY == 0 {
+                streams.charge_bytes(p.read_length)?;
+            }
             let n = self.uint(streams, S::FeatureCount)?;
+            streams.charge_features(n)?;
+            streams.charge_bytes(n.saturating_mul(size_of::<(usize, Feature)>()))?;
             p.features.reserve(n.min(MAX_PREALLOC_ITEMS));
             let mut pos = 0usize;
             for _ in 0..n {
                 let code = self.byte(streams, S::FeatureCode)?;
-                pos += self.uint(streams, S::FeaturePosition)?;
+                let delta = self.uint(streams, S::FeaturePosition)?;
+                pos = pos
+                    .checked_add(delta)
+                    .ok_or_else(|| invalid_data("read feature position overflow"))?;
                 let f = match code {
                     b'B' => {
                         let base = self.byte(streams, S::Base)?;
@@ -194,7 +206,7 @@ impl RecordDecoder<'_> {
             }
             let mq = self.int(streams, S::MappingQuality)?;
             record.mapping_quality = u8::try_from(mq).ok().filter(|&q| q != 255);
-            if p.cram_flags & CF_QUALITY_AS_ARRAY != 0 {
+            if p.read_length > 0 && p.cram_flags & CF_QUALITY_AS_ARRAY != 0 {
                 streams.bytes_n(self.codec(S::QualityScore)?, p.read_length, &mut p.scores)?;
             }
         }
@@ -253,6 +265,8 @@ impl RecordDecoder<'_> {
                 p.tag_flags = buf[0];
                 continue;
             }
+            // Each value costs an aux entry even when its bytes are empty or constant.
+            streams.charge_bytes(size_of::<(Tag, AuxValueBuf)>())?;
             let value = parse_aux_value(key.ty, &buf).map_err(|e| {
                 invalid_data(format!(
                     "invalid value for tag {}:{}: {e}",

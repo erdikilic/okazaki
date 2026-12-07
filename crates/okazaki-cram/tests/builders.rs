@@ -46,3 +46,18 @@ fn generated_read_names_use_the_file_name_or_the_set_prefix() {
     );
     std::fs::remove_file(&path).unwrap();
 }
+
+#[test]
+fn reader_header_is_populated_after_read_header() {
+    let mut header = Header::new();
+    header.add_reference("chr1", 1000).unwrap();
+    let mut writer = okazaki_cram::Writer::new(Vec::new());
+    writer.write_header(&header).unwrap();
+    let cram = writer.finish().unwrap();
+
+    let mut reader = Reader::new(cram.as_slice());
+    assert!(reader.header().is_none());
+    let parsed = reader.read_header().unwrap();
+    assert_eq!(reader.header(), Some(&parsed));
+    assert_eq!(reader.header().unwrap().references().len(), 1);
+}

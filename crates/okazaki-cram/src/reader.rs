@@ -147,6 +147,11 @@ impl<R> Reader<R> {
         self.file_definition
     }
 
+    /// Returns the SAM header, or `None` before [`read_header`](Reader::read_header).
+    pub fn header(&self) -> Option<&Header> {
+        self.header.as_ref()
+    }
+
     /// Sets the source of reference bases, for example an
     /// [`IndexedReader`](okazaki_fasta::IndexedReader).
     pub fn set_reference(&mut self, source: impl ReferenceSource + 'static) {
@@ -347,7 +352,7 @@ impl<R: Read + Seek> Reader<R> {
 
 impl<R> Reader<R> {
     /// Returns the SAM header read by [`Reader::read_header`].
-    pub(crate) fn header(&self) -> io::Result<&Header> {
+    pub(crate) fn require_header(&self) -> io::Result<&Header> {
         self.header.as_ref().ok_or_else(header_not_read)
     }
 }

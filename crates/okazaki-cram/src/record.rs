@@ -55,9 +55,8 @@ impl Record {
             .cigar
             .iter()
             .filter(|op| op.kind().consumes_reference())
-            .map(|op| op.len())
-            .sum();
-        Some(start + span.max(1) - 1)
+            .fold(0u32, |acc, op| acc.saturating_add(op.len()));
+        Some(start.saturating_add(span.max(1) - 1))
     }
 
     /// Converts a BAM record.
@@ -209,5 +208,25 @@ impl FormatSam for Record {
     fn format_sam_into(&self, header: &Header, out: &mut Vec<u8>) -> io::Result<()> {
         self.to_sam_record(header)?.format_into(out);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use okazaki_sam::CigarKind;
+
+    use super::*;
+
+    #[test]
+    fn alignment_end_saturates_on_overflow() {
+        let record = Record {
+            alignment_start: Some(u32::MAX - 2),
+            cigar: vec![
+                CigarOp::new(CigarKind::Match, u32::MAX),
+                CigarOp::new(CigarKind::Deletion, 10),
+            ],
+            ..Record::default()
+        };
+        assert_eq!(record.alignment_end(), Some(u32::MAX));
     }
 }

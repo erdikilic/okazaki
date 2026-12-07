@@ -56,15 +56,23 @@ pub(super) fn finish_record(
         }
     ];
     let mut cigar: Vec<CigarOp> = Vec::new();
-    let mut push_op = |kind: CigarKind, len: usize| {
+    let mut push_op = |kind: CigarKind, len: usize| -> io::Result<()> {
         if len == 0 {
-            return;
+            return Ok(());
         }
-        let len = len as u32;
+        let len = u32::try_from(len)
+            .map_err(|_| invalid_data("CIGAR operation length exceeds u32::MAX"))?;
         match cigar.last_mut() {
-            Some(last) if last.kind() == kind => *last = CigarOp::new(kind, last.len() + len),
+            Some(last) if last.kind() == kind => {
+                let merged = last
+                    .len()
+                    .checked_add(len)
+                    .ok_or_else(|| invalid_data("CIGAR operation length overflows u32"))?;
+                *last = CigarOp::new(kind, merged);
+            },
             _ => cigar.push(CigarOp::new(kind, len)),
         }
+        Ok(())
     };
 
     let ref_id = record.reference_id;
@@ -75,35 +83,46 @@ pub(super) fn finish_record(
     // 1-based position of the next read base.
     let mut read_pos = 1usize;
     let range_err = || invalid_data("read feature lies outside the read");
+    let check_span = |read_pos: usize, n: usize| -> io::Result<std::ops::Range<usize>> {
+        let start = read_pos.checked_sub(1).ok_or_else(range_err)?;
+        let end = start
+            .checked_add(n)
+            .filter(|&e| e <= rl)
+            .ok_or_else(range_err)?;
+        Ok(start..end)
+    };
 
     let copy_ref = |seq: &mut Vec<u8>, read_pos: usize, ref_pos: i64, n: usize| -> io::Result<()> {
+        let range = check_span(read_pos, n)?;
         if with_sequence {
-            let dst = seq
-                .get_mut(read_pos - 1..read_pos - 1 + n)
-                .ok_or_else(range_err)?;
-            for (k, d) in dst.iter_mut().enumerate() {
+            for (k, d) in seq[range].iter_mut().enumerate() {
                 *d = windows.base(ref_id, ref_pos + k as i64);
             }
         }
         Ok(())
     };
     let copy_bytes = |seq: &mut Vec<u8>, read_pos: usize, bytes: &[u8]| -> io::Result<()> {
+        let range = check_span(read_pos, bytes.len())?;
         if with_sequence {
-            seq.get_mut(read_pos - 1..read_pos - 1 + bytes.len())
-                .ok_or_else(range_err)?
-                .copy_from_slice(bytes);
+            seq[range].copy_from_slice(bytes);
         }
         Ok(())
     };
     let set_qual = |q: &mut Vec<u8>, read_pos: usize, v: &[u8]| {
-        if let Some(dst) = q.get_mut(read_pos - 1..read_pos - 1 + v.len()) {
+        if let Some(end) = read_pos.checked_sub(1).and_then(|s| s.checked_add(v.len()))
+            && let Some(dst) = q.get_mut(read_pos - 1..end)
+        {
             dst.copy_from_slice(v);
         }
     };
 
     for &(fpos, f) in &p.features {
+        if fpos > rl + 1 {
+            return Err(range_err());
+        }
         if fpos < read_pos {
-            // Quality-only features may share a position with the preceding feature.
+            // Quality-only and zero-width clipping/padding features may share a position with the
+            // preceding feature.
             match f {
                 Feature::QualityScore(q) => {
                     set_qual(&mut qual_from_features, fpos.max(1), &[q]);
@@ -114,15 +133,15 @@ pub(super) fn finish_record(
                     continue;
                 },
                 Feature::HardClip(n) => {
-                    push_op(CigarKind::HardClip, n as usize);
+                    push_op(CigarKind::HardClip, n as usize)?;
                     continue;
                 },
                 Feature::Padding(n) => {
-                    push_op(CigarKind::Pad, n as usize);
+                    push_op(CigarKind::Pad, n as usize)?;
                     continue;
                 },
                 _ if fpos == 0 => return Err(range_err()),
-                _ => {},
+                _ => return Err(invalid_data("overlapping or out-of-order read feature")),
             }
         }
         if fpos > read_pos {
@@ -131,9 +150,9 @@ pub(super) fn finish_record(
             if let Some(m) = &mut md_nm {
                 m.matches(ref_pos, n);
             }
-            push_op(CigarKind::Match, n);
+            push_op(CigarKind::Match, n)?;
             read_pos += n;
-            ref_pos += n as i64;
+            ref_pos = ref_pos.saturating_add(n as i64);
         }
         match f {
             Feature::ReadBase(base, q) => {
@@ -142,37 +161,39 @@ pub(super) fn finish_record(
                     m.read_base(ref_pos);
                 }
                 set_qual(&mut qual_from_features, read_pos, &[q]);
-                push_op(CigarKind::Match, 1);
+                push_op(CigarKind::Match, 1)?;
                 read_pos += 1;
-                ref_pos += 1;
+                ref_pos = ref_pos.saturating_add(1);
             },
             Feature::Substitution(code) => {
+                let range = check_span(read_pos, 1)?;
                 if with_sequence {
                     let r = windows.base(ref_id, ref_pos);
-                    copy_bytes(&mut seq, read_pos, &[matrix.read_base(r, code)])?;
+                    seq[range.start] = matrix.read_base(r, code);
                 }
                 if let Some(m) = &mut md_nm {
                     m.substitution(ref_pos);
                 }
-                push_op(CigarKind::Match, 1);
+                push_op(CigarKind::Match, 1)?;
                 read_pos += 1;
-                ref_pos += 1;
+                ref_pos = ref_pos.saturating_add(1);
             },
             Feature::Bases(s, n) => {
-                copy_bytes(&mut seq, read_pos, &arena[s..s + n])?;
+                let bytes = &arena[s..s + n];
+                copy_bytes(&mut seq, read_pos, bytes)?;
                 if let Some(m) = &mut md_nm {
                     m.bases(ref_pos, n);
                 }
-                push_op(CigarKind::Match, n);
+                push_op(CigarKind::Match, n)?;
                 read_pos += n;
-                ref_pos += n as i64;
+                ref_pos = ref_pos.saturating_add(n as i64);
             },
             Feature::Insertion(s, n) => {
                 copy_bytes(&mut seq, read_pos, &arena[s..s + n])?;
                 if let Some(m) = &mut md_nm {
                     m.insertion(n);
                 }
-                push_op(CigarKind::Insertion, n);
+                push_op(CigarKind::Insertion, n)?;
                 read_pos += n;
             },
             Feature::InsertBase(base) => {
@@ -180,27 +201,27 @@ pub(super) fn finish_record(
                 if let Some(m) = &mut md_nm {
                     m.insertion(1);
                 }
-                push_op(CigarKind::Insertion, 1);
+                push_op(CigarKind::Insertion, 1)?;
                 read_pos += 1;
             },
             Feature::SoftClip(s, n) => {
                 copy_bytes(&mut seq, read_pos, &arena[s..s + n])?;
-                push_op(CigarKind::SoftClip, n);
+                push_op(CigarKind::SoftClip, n)?;
                 read_pos += n;
             },
             Feature::Deletion(n) => {
                 if let Some(m) = &mut md_nm {
                     m.deletion(ref_pos, n);
                 }
-                push_op(CigarKind::Deletion, n as usize);
-                ref_pos += i64::from(n);
+                push_op(CigarKind::Deletion, n as usize)?;
+                ref_pos = ref_pos.saturating_add(i64::from(n));
             },
             Feature::ReferenceSkip(n) => {
-                push_op(CigarKind::Skip, n as usize);
-                ref_pos += i64::from(n);
+                push_op(CigarKind::Skip, n as usize)?;
+                ref_pos = ref_pos.saturating_add(i64::from(n));
             },
-            Feature::Padding(n) => push_op(CigarKind::Pad, n as usize),
-            Feature::HardClip(n) => push_op(CigarKind::HardClip, n as usize),
+            Feature::Padding(n) => push_op(CigarKind::Pad, n as usize)?,
+            Feature::HardClip(n) => push_op(CigarKind::HardClip, n as usize)?,
             Feature::QualityScore(q) => set_qual(&mut qual_from_features, read_pos, &[q]),
             Feature::Scores(s, n) => set_qual(&mut qual_from_features, read_pos, &arena[s..s + n]),
         }
@@ -211,7 +232,7 @@ pub(super) fn finish_record(
         if let Some(m) = &mut md_nm {
             m.matches(ref_pos, n);
         }
-        push_op(CigarKind::Match, n);
+        push_op(CigarKind::Match, n)?;
     }
     if let Some(m) = md_nm {
         let at = record.aux.len() - usize::from(p.read_group_appended);
@@ -229,4 +250,39 @@ pub(super) fn finish_record(
         record.quality_scores.clear();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::compression_header::SubstitutionMatrix;
+
+    #[test]
+    fn merged_cigar_op_overflow_returns_invalid_data() {
+        let mut record = Record {
+            reference_id: Some(0),
+            alignment_start: Some(1),
+            ..Record::default()
+        };
+        let mut p = Pending {
+            read_length: 4,
+            features: vec![(1, Feature::Deletion(u32::MAX)), (1, Feature::Deletion(1))],
+            ..Pending::default()
+        };
+        let windows = ReferenceWindows {
+            windows: HashMap::new(),
+            embedded: None,
+        };
+        let err = finish_record(
+            &mut record,
+            &mut p,
+            &windows,
+            &SubstitutionMatrix::default(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }

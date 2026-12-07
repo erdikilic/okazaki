@@ -8,34 +8,70 @@ use crate::num::{
     eof, invalid_data, read_u8, read_u16_le, read_u32_le, read_uint7_usize, split_off, stream_size,
 };
 
+/// [`decode_limited`] with the global stream size limit.
+#[cfg(test)]
+pub(crate) fn decode(src: &[u8], size: usize) -> io::Result<Vec<u8>> {
+    decode_limited(src, size, crate::num::MAX_STREAM_SIZE)
+}
+
 /// Decodes a rANS Nx16 stream.
 ///
 /// `size` is the uncompressed size, used only when the stream does not store its own (the
 /// `NOSZ` flag, as in name tokeniser sub-streams and stripes).
 ///
+/// A stream that declares more than `max` decoded bytes is rejected before its output is
+/// allocated.
+///
 /// # Errors
 ///
 /// Returns [`io::ErrorKind::InvalidData`] for malformed streams and
 /// [`io::ErrorKind::UnexpectedEof`] for truncated input.
-pub(crate) fn decode(mut src: &[u8], size: usize) -> io::Result<Vec<u8>> {
-    let flags = read_u8(&mut src)?;
+pub(crate) fn decode_limited(src: &[u8], size: usize, max: usize) -> io::Result<Vec<u8>> {
+    decode_inner(src, size, max, true)
+}
 
-    if flags & STRIPE != 0 {
-        let len = stream_size(read_uint7_usize(&mut src)?)?;
-        return decode_stripes(&mut src, len, decode);
-    }
+/// Decodes one stripe, whose length is known exactly.
+fn decode_no_stripe(src: &[u8], size: usize) -> io::Result<Vec<u8>> {
+    decode_inner(src, size, size, false)
+}
+
+fn decode_inner(
+    mut src: &[u8],
+    size: usize,
+    max: usize,
+    allow_stripe: bool,
+) -> io::Result<Vec<u8>> {
+    let flags = read_u8(&mut src)?;
 
     let mut len = stream_size(if flags & NOSZ == 0 {
         read_uint7_usize(&mut src)?
     } else {
         size
     })?;
+    if len > max {
+        return Err(invalid_data(format!(
+            "rANS Nx16 stream declares {len} bytes, more than the {max} expected"
+        )));
+    }
+
+    if flags & STRIPE != 0 {
+        if !allow_stripe {
+            return Err(invalid_data("nested rANS Nx16 stripe stream"));
+        }
+        return decode_stripes(&mut src, len, decode_no_stripe);
+    }
     let total = len;
     let states = if flags & X32 != 0 { 32 } else { 4 };
 
     let pack = if flags & PACK != 0 {
         let pack = Pack::read(&mut src)?;
-        len = stream_size(read_uint7_usize(&mut src)?)?;
+        // Packing only shrinks the data.
+        len = read_uint7_usize(&mut src)?;
+        if len > total {
+            return Err(invalid_data(
+                "rANS Nx16 packed size exceeds the stream size",
+            ));
+        }
         Some(pack)
     } else {
         None
@@ -43,8 +79,15 @@ pub(crate) fn decode(mut src: &[u8], size: usize) -> io::Result<Vec<u8>> {
     let packed_len = len;
 
     let rle = if flags & RLE != 0 {
-        let meta_len = stream_size(read_uint7_usize(&mut src)?)?;
-        len = stream_size(read_uint7_usize(&mut src)?)?;
+        // Run-length coding only shrinks the data, and its metadata holds at most the run
+        // symbols and one length of up to five bytes per run.
+        let meta_len = read_uint7_usize(&mut src)?;
+        len = read_uint7_usize(&mut src)?;
+        if len > packed_len || meta_len / 2 > packed_len.saturating_mul(5).saturating_add(512) {
+            return Err(invalid_data(
+                "rANS Nx16 run-length sizes exceed the stream size",
+            ));
+        }
         let meta = if meta_len & 1 != 0 {
             split_off(&mut src, meta_len / 2)?.to_vec()
         } else {
@@ -318,6 +361,11 @@ fn decode_order0(src: &mut &[u8], dst: &mut [u8], n: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// Upper bound on the uncompressed size of an order-1 frequency table. A table holds an
+/// alphabet of at most 256 symbols (under 1 KiB with runs) and, per context, at most 256
+/// frequencies of up to 4096 (two `uint7` bytes each) or zero-run pairs: about 129 KiB.
+const MAX_ORDER1_TABLE_SIZE: usize = 1 << 20;
+
 fn decode_order1(src: &mut &[u8], dst: &mut [u8], n: usize) -> io::Result<()> {
     let header = read_u8(src)?;
     let bits = u32::from(header >> 4);
@@ -327,7 +375,13 @@ fn decode_order1(src: &mut &[u8], dst: &mut [u8], n: usize) -> io::Result<()> {
         )));
     }
     let tables = if header & 1 != 0 {
-        let len = stream_size(read_uint7_usize(src)?)?;
+        let len = read_uint7_usize(src)?;
+        if len > MAX_ORDER1_TABLE_SIZE {
+            return Err(invalid_data(format!(
+                "rANS Nx16 order-1 frequency table declares {len} bytes, more than the \
+                 {MAX_ORDER1_TABLE_SIZE} a table can take"
+            )));
+        }
         let compressed = read_uint7_usize(src)?;
         let mut buf = split_off(src, compressed)?;
         let mut freqs = vec![0; len];
@@ -381,4 +435,63 @@ fn read_order1_tables(src: &mut &[u8], bits: u32) -> io::Result<Vec<Option<Table
         tables[i] = Some(Table::new(freq, bits)?);
     }
     Ok(tables)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::num::write_uint7;
+
+    #[test]
+    fn stripe_with_nosz_uses_caller_size() {
+        let original = b"ABCDEFGHIJKL";
+        // Two stripes of 6 bytes each, stored with CAT | NOSZ.
+        let s0 = [CAT | NOSZ, b'A', b'C', b'E', b'G', b'I', b'K'];
+        let s1 = [CAT | NOSZ, b'B', b'D', b'F', b'H', b'J', b'L'];
+        let mut stream = vec![STRIPE | NOSZ, 2];
+        write_uint7(&mut stream, s0.len() as u32);
+        write_uint7(&mut stream, s1.len() as u32);
+        stream.extend_from_slice(&s0);
+        stream.extend_from_slice(&s1);
+
+        let decoded = decode(&stream, original.len()).unwrap();
+        assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn nested_stripe_is_rejected() {
+        let inner_stripe = [CAT | NOSZ, b'A', b'B'];
+        let mut inner = vec![STRIPE | NOSZ, 1];
+        write_uint7(&mut inner, inner_stripe.len() as u32);
+        inner.extend_from_slice(&inner_stripe);
+
+        let mut outer = vec![STRIPE];
+        write_uint7(&mut outer, 2);
+        outer.push(1);
+        write_uint7(&mut outer, inner.len() as u32);
+        outer.extend_from_slice(&inner);
+
+        let err = decode(&outer, 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// An order-1 frequency table that declares a 1 GiB uncompressed size is rejected before
+    /// the table is allocated or decoded.
+    #[test]
+    fn oversized_order1_frequency_table_is_rejected() {
+        let mut src = vec![ORDER];
+        write_uint7(&mut src, 8);
+        src.push(0xc1); // 12-bit frequencies, compressed table
+        write_uint7(&mut src, 1 << 30);
+        // Order-0 body: alphabet {65}, frequency 4096, four states at the lower bound. Every
+        // symbol costs no input, so it decodes to any length.
+        let body = [
+            65, 0, 0xa0, 0x00, 0, 0, 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0x80, 0,
+        ];
+        write_uint7(&mut src, body.len() as u32);
+        src.extend_from_slice(&body);
+        let err = decode(&src, 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("frequency table"), "{err}");
+    }
 }

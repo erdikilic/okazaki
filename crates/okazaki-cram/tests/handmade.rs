@@ -756,6 +756,20 @@ fn embedded_reference() {
     let records = read_all(data);
     assert_eq!(records[0].sequence, b"ACTTACGT");
     assert_eq!(records[0].aux, md_nm("2G5", 1));
+
+    // A matching non-zero MD5 passes verification.
+    let s = reference_slice(md5(b"ACGTACGT"), Some((40, b"ACGTACGT")));
+    let data = file(HEADER, &[data_container(0, 101, 8, 1, false, s)]);
+    assert_eq!(read_all(data)[0].sequence, b"ACTTACGT");
+
+    // A mismatched non-zero MD5 on an embedded reference is rejected.
+    let s = reference_slice(md5(b"TTTTTTTT"), Some((40, b"ACGTACGT")));
+    let data = file(HEADER, &[data_container(0, 101, 8, 1, false, s)]);
+    let mut reader = Reader::new(Cursor::new(data));
+    reader.read_header().unwrap();
+    let err = reader.records().next().unwrap().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("MD5"), "{err}");
 }
 
 fn md_nm(md: &str, nm: u8) -> Vec<(Tag, AuxValueBuf)> {
@@ -768,9 +782,8 @@ fn md_nm(md: &str, nm: u8) -> Vec<(Tag, AuxValueBuf)> {
     ]
 }
 
-/// MD and NM of a read with bases stored verbatim (`B`, `b`) and a deletion: as in htslib, each
-/// verbatim base counts as a mismatch against the reference base it covers, whether or not the
-/// two agree.
+/// MD and NM of a read with bases stored verbatim (`B`, `b`) and a deletion: each verbatim base
+/// is compared in upper case against the reference base it covers.
 #[test]
 fn md_and_nm_of_verbatim_bases() {
     let mut o = Out::default();
@@ -795,7 +808,8 @@ fn md_and_nm_of_verbatim_bases() {
         .build_from_reader(Cursor::new(data.clone()));
     reader.read_header().unwrap();
     let records = reader.records().collect::<io::Result<Vec<_>>>().unwrap();
-    // Reference 101..=109 is ACGTACGTA; the read is T C GG ^A CGTA.
+    // Reference 101..=109 is ACGTACGTA; the read is T C GG ^A CGTA. As in htslib, verbatim
+    // bases count as mismatches even where they equal the reference (pos 103 G).
     assert_eq!(records[0].sequence, b"TCGGCGTA");
     assert_eq!(records[0].cigar, ops("4M1D4M"));
     assert_eq!(records[0].aux, md_nm("0A1G0T0^A4", 4));
@@ -851,4 +865,356 @@ fn hostile_counts_do_not_allocate() {
     let mut reader = Reader::new(Cursor::new(data));
     reader.read_header().unwrap();
     assert!(reader.records().next().unwrap().is_err());
+
+    // A gzip block declaring 512 MiB raw_size with a tiny corrupt payload does not preallocate
+    // past ALLOCATION_LIMIT (256 MiB).
+    let mut gz_block = vec![1, 4]; // method = Gzip, content_type = ExternalData
+    gz_block.extend(itf8(1));
+    gz_block.extend(itf8(4)); // compressed size
+    gz_block.extend(itf8(512 << 20)); // raw_size = 512 MiB
+    gz_block.extend_from_slice(&[0x1f, 0x8b, 0x00, 0x00]);
+    let crc = crc32(&gz_block);
+    gz_block.extend(crc);
+
+    let mut sh = Vec::new();
+    sh.extend(itf8(0));
+    sh.extend(itf8(1));
+    sh.extend(itf8(1));
+    sh.extend(itf8(1));
+    sh.extend(ltf8(0));
+    sh.extend(itf8(1));
+    sh.extend(itf8(1));
+    sh.extend(itf8(1));
+    sh.extend(itf8(-1));
+    sh.extend([0u8; 16]);
+    let mut bad_slice = block(2, 0, &sh);
+    bad_slice.extend(gz_block);
+    let data = file(HEADER, &[data_container(0, 1, 1, 1, false, bad_slice)]);
+    let mut reader = Reader::new(Cursor::new(data));
+    reader.read_header().unwrap();
+    assert_eq!(
+        reader.records().next().unwrap().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn overlapping_and_out_of_range_features_are_rejected() {
+    // Overlapping feature: `b` of length 3 at pos 1 advances read_pos to 4, then `B` at pos 2
+    // has fpos < read_pos.
+    let mut o = Out::default();
+    prefix(&mut o, 0, 0, None, 4, 101, -1, b"r");
+    o.int(&enc("TL"), 1);
+    o.int(&enc("FN"), 2);
+    feature(&mut o, b'b', 1);
+    o.bytes(&enc("BB"), b"ACG");
+    feature(&mut o, b'B', 1); // fpos = 2 < read_pos = 4
+    o.byte(&enc("BA"), b'T');
+    o.byte(&enc("QS"), 30);
+    o.int(&enc("MQ"), 30);
+    let s = slice(0, 101, 4, 1, &o, Some((40, b"ACGT")), [0; 16]);
+    let data = file(HEADER, &[data_container(0, 101, 4, 1, false, s)]);
+    let mut reader = Reader::new(Cursor::new(data));
+    reader.read_header().unwrap();
+    assert_eq!(
+        reader.records().next().unwrap().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // CF_NO_SEQUENCE with feature position beyond read_length + 1 is rejected.
+    let mut o = Out::default();
+    prefix(&mut o, 0, 0x8, None, 4, 101, -1, b"r");
+    o.int(&enc("TL"), 1);
+    o.int(&enc("FN"), 1);
+    feature(&mut o, b'D', 6); // fpos = 6 > rl + 1 = 5
+    o.int(&enc("DL"), 1);
+    o.int(&enc("MQ"), 30);
+    let s = slice(0, 101, 4, 1, &o, Some((40, b"ACGT")), [0; 16]);
+    let data = file(HEADER, &[data_container(0, 101, 4, 1, false, s)]);
+    let mut reader = Reader::new(Cursor::new(data));
+    reader.read_header().unwrap();
+    assert_eq!(
+        reader.records().next().unwrap().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn duplicate_external_block_id_is_rejected() {
+    let mut o = Out::default();
+    prefix(&mut o, 0, 0x8, None, 4, 101, -1, b"r");
+    o.int(&enc("TL"), 1);
+    o.int(&enc("FN"), 0);
+    o.int(&enc("MQ"), 30);
+
+    let mut externals: Vec<(i32, Vec<u8>)> = o.ext.iter().map(|(k, v)| (*k, v.clone())).collect();
+    externals.push((1, b"dup".to_vec())); // duplicate content_id 1
+    let mut h = Vec::new();
+    h.extend(itf8(0));
+    h.extend(itf8(101));
+    h.extend(itf8(4));
+    h.extend(itf8(1));
+    h.extend(ltf8(0));
+    h.extend(itf8(externals.len() as i32 + 1));
+    h.extend(itf8(externals.len() as i32 + 1));
+    h.extend(itf8(0));
+    for (id, _) in &externals {
+        h.extend(itf8(*id));
+    }
+    h.extend(itf8(-1));
+    h.extend([0u8; 16]);
+    let mut s = block(2, 0, &h);
+    s.extend(block(5, 0, &o.core()));
+    for (id, data) in &externals {
+        s.extend(block(4, *id, data));
+    }
+    let data = file(HEADER, &[data_container(0, 101, 4, 1, false, s)]);
+    let mut reader = Reader::new(Cursor::new(data));
+    reader.read_header().unwrap();
+    assert_eq!(
+        reader.records().next().unwrap().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn alignment_start_overflow_past_u32_max_is_rejected() {
+    // Compression header with AP deltas enabled and external AP block so we can add two
+    // i32::MAX deltas starting from slice alignment_start = 10 -> > u32::MAX.
+    let mut pm = Vec::new();
+    let td = b"\0";
+    for (key, value) in [(b"RN", 0u8), (b"AP", 1), (b"RR", 0)] {
+        pm.extend_from_slice(key);
+        pm.push(value);
+    }
+    pm.extend_from_slice(b"SM");
+    pm.extend([0x1b; 5]);
+    pm.extend_from_slice(b"TD");
+    pm.extend(itf8(td.len() as i32));
+    pm.extend_from_slice(td);
+    let pm = [itf8(5), pm].concat();
+
+    let series_list = [
+        ("BF", Enc::Huff(vec![(0, 0)])),
+        ("CF", Enc::Huff(vec![(0x8, 0)])),
+        ("RL", Enc::Huff(vec![(4, 0)])),
+        ("AP", Enc::Ext(1)),
+        ("RG", Enc::Huff(vec![(-1, 0)])),
+        ("TL", Enc::Huff(vec![(0, 0)])),
+        ("FN", Enc::Huff(vec![(0, 0)])),
+        ("MQ", Enc::Huff(vec![(30, 0)])),
+    ];
+    let mut ds = Vec::new();
+    for (k, e) in &series_list {
+        ds.extend_from_slice(k.as_bytes());
+        ds.extend(e.descriptor());
+    }
+    let ds = [itf8(series_list.len() as i32), ds].concat();
+    let tags = itf8(0);
+    let ch_raw = [
+        itf8(pm.len() as i32),
+        pm,
+        itf8(ds.len() as i32),
+        ds,
+        itf8(tags.len() as i32),
+        tags,
+    ]
+    .concat();
+    let ch = block(1, 0, &ch_raw);
+
+    let mut o = Out::default();
+    o.int(&Enc::Ext(1), i32::MAX);
+    o.int(&Enc::Ext(1), i32::MAX);
+    o.int(&Enc::Ext(1), 10);
+    let s = slice(0, 10, 4, 3, &o, None, [0; 16]);
+    let landmark = ch.len() as i32;
+    let c = container(0, 10, 4, 3, &[ch, s], &[landmark]);
+    let data = file(HEADER, &[c]);
+    let mut reader = Reader::new(Cursor::new(data));
+    reader.read_header().unwrap();
+    assert_eq!(
+        reader.records().next().unwrap().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn zero_length_mapped_read_with_quality_flag_skips_missing_qs() {
+    let mut pm = Vec::new();
+    let td = b"\0";
+    for (key, value) in [(b"RN", 0u8), (b"AP", 0), (b"RR", 0)] {
+        pm.extend_from_slice(key);
+        pm.push(value);
+    }
+    pm.extend_from_slice(b"SM");
+    pm.extend([0x1b; 5]);
+    pm.extend_from_slice(b"TD");
+    pm.extend(itf8(td.len() as i32));
+    pm.extend_from_slice(td);
+    let pm = [itf8(5), pm].concat();
+
+    // CF = 0x1 (CF_QUALITY_AS_ARRAY), RL = 0, and QS encoding intentionally omitted.
+    let series_list = [
+        ("BF", Enc::Huff(vec![(0, 0)])),
+        ("CF", Enc::Huff(vec![(0x1, 0)])),
+        ("RL", Enc::Huff(vec![(0, 0)])),
+        ("AP", Enc::Huff(vec![(10, 0)])),
+        ("RG", Enc::Huff(vec![(-1, 0)])),
+        ("TL", Enc::Huff(vec![(0, 0)])),
+        ("FN", Enc::Huff(vec![(0, 0)])),
+        ("MQ", Enc::Huff(vec![(30, 0)])),
+    ];
+    let mut ds = Vec::new();
+    for (k, e) in &series_list {
+        ds.extend_from_slice(k.as_bytes());
+        ds.extend(e.descriptor());
+    }
+    let ds = [itf8(series_list.len() as i32), ds].concat();
+    let tags = itf8(0);
+    let ch_raw = [
+        itf8(pm.len() as i32),
+        pm,
+        itf8(ds.len() as i32),
+        ds,
+        itf8(tags.len() as i32),
+        tags,
+    ]
+    .concat();
+    let ch = block(1, 0, &ch_raw);
+
+    let o = Out::default();
+    let s = slice(0, 10, 1, 1, &o, None, [0; 16]);
+    let landmark = ch.len() as i32;
+    let c = container(0, 10, 1, 1, &[ch, s], &[landmark]);
+    let records = read_all(file(HEADER, &[c]));
+    assert_eq!(records.len(), 1);
+    assert!(records[0].sequence.is_empty());
+    assert!(records[0].quality_scores.is_empty());
+}
+
+#[test]
+fn zero_bit_constant_huffman_bombs_do_not_allocate() {
+    let build = |record_count: i32, series_list: &[(&str, Enc)]| -> Vec<u8> {
+        let mut pm = Vec::new();
+        let td = b"\0";
+        for (key, value) in [(b"RN", 1u8), (b"AP", 0), (b"RR", 0)] {
+            pm.extend_from_slice(key);
+            pm.push(value);
+        }
+        pm.extend_from_slice(b"SM");
+        pm.extend([0x1b; 5]);
+        pm.extend_from_slice(b"TD");
+        pm.extend(itf8(td.len() as i32));
+        pm.extend_from_slice(td);
+        let pm = [itf8(5), pm].concat();
+
+        let mut ds = Vec::new();
+        for (k, e) in series_list {
+            ds.extend_from_slice(k.as_bytes());
+            ds.extend(e.descriptor());
+        }
+        let ds = [itf8(series_list.len() as i32), ds].concat();
+        let tags = itf8(0);
+        let ch_raw = [
+            itf8(pm.len() as i32),
+            pm,
+            itf8(ds.len() as i32),
+            ds,
+            itf8(tags.len() as i32),
+            tags,
+        ]
+        .concat();
+        let ch = block(1, 0, &ch_raw);
+        let s = slice(0, 10, 1, record_count, &Out::default(), None, [0; 16]);
+        let landmark = ch.len() as i32;
+        let c = container(0, 10, 1, record_count, &[ch, s], &[landmark]);
+        file(HEADER, &[c])
+    };
+
+    // Case 1: 0-bit constant ByteArrayLen on RN declaring 1 GiB of constant 'A'.
+    let data = build(
+        1,
+        &[
+            ("BF", Enc::Huff(vec![(0, 0)])),
+            ("CF", Enc::Huff(vec![(0x8, 0)])),
+            ("RL", Enc::Huff(vec![(4, 0)])),
+            ("AP", Enc::Huff(vec![(10, 0)])),
+            ("RG", Enc::Huff(vec![(-1, 0)])),
+            (
+                "RN",
+                Enc::Len(
+                    Box::new(Enc::Huff(vec![(1 << 30, 0)])),
+                    Box::new(Enc::Huff(vec![(i32::from(b'A'), 0)])),
+                ),
+            ),
+            ("TL", Enc::Huff(vec![(0, 0)])),
+            ("FN", Enc::Huff(vec![(0, 0)])),
+            ("MQ", Enc::Huff(vec![(30, 0)])),
+        ],
+    );
+    let mut reader = Reader::new(Cursor::new(data));
+    reader.read_header().unwrap();
+    assert_eq!(
+        reader.records().next().unwrap().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // Case 2: 0-bit constant FN = 100_000_000 with 0-bit constant HC features.
+    let data = build(
+        1,
+        &[
+            ("BF", Enc::Huff(vec![(0, 0)])),
+            ("CF", Enc::Huff(vec![(0x8, 0)])),
+            ("RL", Enc::Huff(vec![(4, 0)])),
+            ("AP", Enc::Huff(vec![(10, 0)])),
+            ("RG", Enc::Huff(vec![(-1, 0)])),
+            (
+                "RN",
+                Enc::Len(
+                    Box::new(Enc::Huff(vec![(1, 0)])),
+                    Box::new(Enc::Huff(vec![(i32::from(b'r'), 0)])),
+                ),
+            ),
+            ("TL", Enc::Huff(vec![(0, 0)])),
+            ("FN", Enc::Huff(vec![(100_000_000, 0)])),
+            ("FC", Enc::Huff(vec![(i32::from(b'H'), 0)])),
+            ("FP", Enc::Huff(vec![(0, 0)])),
+            ("HC", Enc::Huff(vec![(1, 0)])),
+            ("MQ", Enc::Huff(vec![(30, 0)])),
+        ],
+    );
+    let mut reader = Reader::new(Cursor::new(data));
+    reader.read_header().unwrap();
+    assert_eq!(
+        reader.records().next().unwrap().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // Case 3: huge record_count with all 0-bit constant series.
+    let data = build(
+        10_000_000,
+        &[
+            ("BF", Enc::Huff(vec![(0, 0)])),
+            ("CF", Enc::Huff(vec![(0x8, 0)])),
+            ("RL", Enc::Huff(vec![(4, 0)])),
+            ("AP", Enc::Huff(vec![(10, 0)])),
+            ("RG", Enc::Huff(vec![(-1, 0)])),
+            (
+                "RN",
+                Enc::Len(
+                    Box::new(Enc::Huff(vec![(1, 0)])),
+                    Box::new(Enc::Huff(vec![(i32::from(b'r'), 0)])),
+                ),
+            ),
+            ("TL", Enc::Huff(vec![(0, 0)])),
+            ("FN", Enc::Huff(vec![(0, 0)])),
+            ("MQ", Enc::Huff(vec![(30, 0)])),
+        ],
+    );
+    let mut reader = Reader::new(Cursor::new(data));
+    reader.read_header().unwrap();
+    assert_eq!(
+        reader.records().next().unwrap().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
 }

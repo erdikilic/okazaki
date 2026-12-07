@@ -58,6 +58,9 @@ pub(crate) fn decode(mut src: &[u8]) -> io::Result<Vec<u8>> {
 /// Reads one frequency table whose symbols are run-length encoded: after a symbol `s`, a next
 /// symbol of `s + 1` is followed by a count of further consecutive symbols that are implied.
 /// Each symbol may be listed once.
+///
+/// Frequencies sum to 4096, or to 4095 as older htscodecs encoders wrote them; as in htscodecs,
+/// the last slot of a 4095 table then repeats the symbol before it.
 fn read_table(src: &mut &[u8], table: &mut Table) -> io::Result<()> {
     let mut rle = 0u8;
     let mut sym = read_u8(src)?;
@@ -99,8 +102,17 @@ fn read_table(src: &mut &[u8], table: &mut Table) -> io::Result<()> {
             break;
         }
     }
-    if x == 0 {
-        return Err(invalid_data("empty rANS 4x8 frequency table"));
+    match x {
+        TOTFREQ => {},
+        x if x == TOTFREQ - 1 => {
+            let last = table.lookup[x as usize - 1];
+            table.lookup[x as usize] = last;
+        },
+        _ => {
+            return Err(invalid_data(format!(
+                "rANS 4x8 frequency table sums to {x}, expected 4095 or {TOTFREQ}"
+            )));
+        },
     }
     Ok(())
 }
@@ -404,6 +416,18 @@ mod tests {
     #[test]
     fn repeated_symbol_is_an_error() {
         let body = [&[65, 100, 67, 100, 65, 100, 0][..], &[0; 16]].concat();
+        let mut src = vec![0];
+        src.extend((body.len() as u32).to_le_bytes());
+        src.extend(4u32.to_le_bytes());
+        src.extend(body);
+        let err = decode(&src).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn incomplete_frequency_table_is_an_error() {
+        // Single symbol 65 with frequency 100 (sum != 4096).
+        let body = [&[65, 100, 0][..], &[0; 16]].concat();
         let mut src = vec![0];
         src.extend((body.len() as u32).to_le_bytes());
         src.extend(4u32.to_le_bytes());

@@ -76,9 +76,13 @@ impl Streams {
         dst.push(0);
     }
 
-    fn prefixed(&mut self, s: DataSeries, len_id: i32, b: &[u8]) {
-        write_itf8(&mut self.series[len_id as usize], b.len() as i32);
+    fn prefixed(&mut self, s: DataSeries, len_id: i32, b: &[u8]) -> io::Result<()> {
+        write_itf8(
+            &mut self.series[len_id as usize],
+            checked_i32(b.len(), "byte array length")?,
+        );
         self.bytes(s, b);
+        Ok(())
     }
 }
 
@@ -190,6 +194,12 @@ fn invalid_input(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
+fn checked_i32<T: TryInto<i32>>(value: T, what: &str) -> io::Result<i32> {
+    value
+        .try_into()
+        .map_err(|_| invalid_input(format!("{what} exceeds CRAM 32-bit signed range")))
+}
+
 /// Query length and reference length of a CIGAR.
 fn cigar_lengths(record: &Record) -> (usize, i64) {
     let (mut query, mut reference) = (0usize, 0i64);
@@ -250,6 +260,17 @@ impl ContainerEncoder {
         tags: &mut TagDictionary,
         buf: &mut Vec<u8>,
     ) -> io::Result<Prepared> {
+        if record.name.contains(&0) {
+            return Err(invalid_input(
+                "record name contains an embedded NUL byte".to_owned(),
+            ));
+        }
+        if record.sequence.contains(&0) {
+            return Err(invalid_input(format!(
+                "record {}: sequence contains an embedded NUL byte",
+                String::from_utf8_lossy(&record.name)
+            )));
+        }
         let (query, reference) = cigar_lengths(record);
         let seq = record.sequence.len();
         let mapped = is_mapped(record);
@@ -430,10 +451,10 @@ impl ContainerEncoder {
                 blocks.push(reference);
             }
             slice.blocks = blocks;
-            finish_slice_header(slice);
+            finish_slice_header(slice)?;
         }
 
-        let compression_header = self.compression_header(&series, &tags, &tag_ids, deltas);
+        let compression_header = self.compression_header(&series, &tags, &tag_ids, deltas)?;
         Ok(EncodedContainer {
             compression_header,
             slices: encoded,

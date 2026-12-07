@@ -18,7 +18,9 @@
 mod decode;
 mod encode;
 
+#[cfg(test)]
 pub(crate) use decode::decode;
+pub(crate) use decode::decode_limited;
 pub(super) use decode::{Pack, decode_stripes};
 pub(crate) use encode::encode;
 

@@ -33,7 +33,7 @@
 
 use std::io::{self, Read, Write};
 
-use crate::num::invalid_data;
+use crate::num::{MAX_PREALLOC_BYTES, invalid_data, stream_size};
 
 mod arith;
 mod fqzcomp;
@@ -119,8 +119,26 @@ pub(crate) fn decompress(
     src: &[u8],
     raw_size: usize,
 ) -> io::Result<Vec<u8>> {
+    // fqzcomp and name tokeniser streams record their own decoded size, and some writers store
+    // the compressed size in the block header instead, so only the other methods are checked
+    // against `raw_size`.
+    let self_sized = matches!(
+        method,
+        CompressionMethod::Fqzcomp | CompressionMethod::NameTokenizer
+    );
+    if !self_sized {
+        stream_size(raw_size)?;
+    }
     let data = match method {
-        CompressionMethod::Raw => src.to_vec(),
+        CompressionMethod::Raw => {
+            if src.len() != raw_size {
+                return Err(invalid_data(format!(
+                    "Raw block decoded to {} bytes, expected {raw_size}",
+                    src.len()
+                )));
+            }
+            src.to_vec()
+        },
         CompressionMethod::Gzip => {
             read_all(flate2::read::MultiGzDecoder::new(src), raw_size, "gzip")?
         },
@@ -129,8 +147,8 @@ pub(crate) fn decompress(
         },
         CompressionMethod::Lzma => read_all(lzma_rust2::XzReader::new(src, true), raw_size, "xz")?,
         CompressionMethod::Rans4x8 => rans4x8::decode(src)?,
-        CompressionMethod::RansNx16 => rans_nx16::decode(src, raw_size)?,
-        CompressionMethod::Arith => arith::decode(src, raw_size)?,
+        CompressionMethod::RansNx16 => rans_nx16::decode_limited(src, raw_size, raw_size)?,
+        CompressionMethod::Arith => arith::decode_limited(src, raw_size, raw_size)?,
         CompressionMethod::Fqzcomp => fqzcomp::decode(src)?,
         CompressionMethod::NameTokenizer => tok3::decode(src)?,
         CompressionMethod::Other(n) => {
@@ -140,12 +158,6 @@ pub(crate) fn decompress(
             ));
         },
     };
-    // fqzcomp and name tokeniser streams record their own decoded size, and some writers store
-    // the compressed size in the block header instead, so only the other methods are checked.
-    let self_sized = matches!(
-        method,
-        CompressionMethod::Fqzcomp | CompressionMethod::NameTokenizer
-    );
     if data.len() != raw_size && !self_sized {
         return Err(invalid_data(format!(
             "{method:?} block decoded to {} bytes, expected {raw_size}",
@@ -248,9 +260,11 @@ pub(crate) fn compress(encoder: Encoder, src: &[u8]) -> io::Result<Vec<u8>> {
     }
 }
 
-fn read_all(mut reader: impl Read, size_hint: usize, name: &str) -> io::Result<Vec<u8>> {
-    let mut dst = Vec::with_capacity(size_hint);
+fn read_all(reader: impl Read, raw_size: usize, name: &str) -> io::Result<Vec<u8>> {
+    let mut dst = Vec::with_capacity(raw_size.min(MAX_PREALLOC_BYTES));
+    let limit = (raw_size as u64).saturating_add(1);
     reader
+        .take(limit)
         .read_to_end(&mut dst)
         .map_err(|e| invalid_data(format!("invalid {name} block: {e}")))?;
     Ok(dst)
@@ -395,5 +409,26 @@ mod tests {
             assert!(f.iter().all(|&x| x >= 1));
         }
         assert_eq!(normalize_frequencies(&[0; 256], 4096), [0; 256]);
+    }
+
+    #[test]
+    fn decompress_rejects_oversized_raw_size_and_bombs() {
+        let zeros = vec![0u8; 1 << 20];
+        for encoder in [Encoder::Gzip(6), Encoder::Bzip2(9), Encoder::Lzma(1)] {
+            let packed = compress(encoder, &zeros).unwrap();
+            let err = decompress(encoder.method(), &packed, 16).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{encoder:?}");
+
+            let err =
+                decompress(encoder.method(), &packed, crate::num::MAX_STREAM_SIZE + 1).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{encoder:?}");
+        }
+        let err = decompress(
+            CompressionMethod::Raw,
+            b"abc",
+            crate::num::MAX_STREAM_SIZE + 1,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

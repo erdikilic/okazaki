@@ -218,7 +218,7 @@ impl Index {
         self.records.iter().filter(move |r| {
             usize::try_from(r.reference_id).ok() == Some(reference_id)
                 && r.alignment_start <= end
-                && r.alignment_start + r.alignment_span.max(1) > start
+                && r.alignment_start.saturating_add(r.alignment_span.max(1)) > start
         })
     }
 
@@ -294,5 +294,18 @@ mod tests {
         let unmapped: Vec<u64> = index.query_unmapped().map(|r| r.container_offset).collect();
         assert_eq!(unmapped, [2600]);
         assert!(Index::read(&b"0\t1\t2\n"[..]).is_err());
+    }
+
+    #[test]
+    fn query_saturates_extreme_alignment_span() {
+        let index = Index::from_records(vec![Record {
+            reference_id: 0,
+            alignment_start: i64::MAX - 5,
+            alignment_span: 100,
+            container_offset: 0,
+            slice_offset: 0,
+            slice_size: 10,
+        }]);
+        assert_eq!(index.query(0, 1, 100).count(), 0);
     }
 }

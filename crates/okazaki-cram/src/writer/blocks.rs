@@ -61,22 +61,39 @@ pub(super) const EOF_CONTAINER: [u8; 38] = [
     0x01, 0x00, 0xee, 0x63, 0x01, 0x4b,
 ];
 
+fn checked_i32<T: TryInto<i32>>(value: T, what: &str) -> io::Result<i32> {
+    value.try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{what} exceeds CRAM 32-bit signed range"),
+        )
+    })
+}
+
 /// Reference id, start and span of a container from those of its slices.
-pub(super) fn container_span(slices: &[EncodedSlice]) -> (i32, i32, i32) {
+pub(super) fn container_span(slices: &[EncodedSlice]) -> io::Result<(i32, i32, i32)> {
     let first = slices[0].reference_id;
     if slices.iter().any(|s| s.reference_id != first) {
-        return (-2, 0, 0);
+        return Ok((-2, 0, 0));
     }
     if first < 0 {
-        return (first, 0, 0);
+        return Ok((first, 0, 0));
     }
-    let start = slices.iter().map(|s| s.alignment_start).min().unwrap_or(0);
-    let end = slices
-        .iter()
-        .map(|s| s.alignment_start + s.alignment_span)
-        .max()
-        .unwrap_or(0);
-    (first, start, end - start)
+    let mut positioned = slices.iter().filter(|s| s.alignment_start > 0);
+    let Some(head) = positioned.next() else {
+        return Ok((first, 0, 0));
+    };
+    let mut min_start = i64::from(head.alignment_start);
+    let mut max_end = min_start + i64::from(head.alignment_span);
+    for s in positioned {
+        let start = i64::from(s.alignment_start);
+        let end = start + i64::from(s.alignment_span);
+        min_start = min_start.min(start);
+        max_end = max_end.max(end);
+    }
+    let start = checked_i32(min_start, "container alignment start")?;
+    let span = checked_i32(max_end - min_start, "container alignment span")?;
+    Ok((first, start, span))
 }
 
 /// Fields of a container header.
@@ -93,23 +110,33 @@ pub(super) struct ContainerHeaderFields {
 
 impl ContainerHeaderFields {
     /// Appends the header of a container whose payload is `length` bytes, with its CRC32.
-    pub(super) fn write(&self, dst: &mut Vec<u8>, length: usize) {
+    pub(super) fn write(&self, dst: &mut Vec<u8>, length: usize) -> io::Result<()> {
+        let length = checked_i32(length, "container payload length")?;
+        let record_count = checked_i32(self.record_count, "container record count")?;
+        let block_count = checked_i32(self.block_count, "container block count")?;
+        let landmark_count = checked_i32(self.landmarks.len(), "container landmark count")?;
+        let landmarks: Vec<i32> = self
+            .landmarks
+            .iter()
+            .map(|&l| checked_i32(l, "container landmark"))
+            .collect::<io::Result<_>>()?;
         let start = dst.len();
-        dst.extend_from_slice(&(length as i32).to_le_bytes());
+        dst.extend_from_slice(&length.to_le_bytes());
         write_itf8(dst, self.reference_id);
         write_itf8(dst, self.alignment_start);
         write_itf8(dst, self.alignment_span);
-        write_itf8(dst, self.record_count as i32);
+        write_itf8(dst, record_count);
         write_ltf8(dst, self.record_counter);
         write_ltf8(dst, self.base_count);
-        write_itf8(dst, self.block_count as i32);
-        write_itf8(dst, self.landmarks.len() as i32);
-        for &l in &self.landmarks {
-            write_itf8(dst, l as i32);
+        write_itf8(dst, block_count);
+        write_itf8(dst, landmark_count);
+        for l in landmarks {
+            write_itf8(dst, l);
         }
         let mut crc = flate2::Crc::new();
         crc.update(&dst[start..]);
         dst.extend_from_slice(&crc.sum().to_le_bytes());
+        Ok(())
     }
 }
 
@@ -121,21 +148,24 @@ pub(super) fn write_block(
     content_id: i32,
     raw_size: usize,
     data: &[u8],
-) {
+) -> io::Result<()> {
+    let data_len = checked_i32(data.len(), "block compressed size")?;
+    let raw_size = checked_i32(raw_size, "block raw size")?;
     let start = dst.len();
     dst.push(u8::from(encoder.method()));
     dst.push(u8::from(content_type));
     write_itf8(dst, content_id);
-    write_itf8(dst, data.len() as i32);
-    write_itf8(dst, raw_size as i32);
+    write_itf8(dst, data_len);
+    write_itf8(dst, raw_size);
     dst.extend_from_slice(data);
     let mut crc = flate2::Crc::new();
     crc.update(&dst[start..]);
     dst.extend_from_slice(&crc.sum().to_le_bytes());
+    Ok(())
 }
 
 /// Appends the slice header block and the data blocks of a slice, returning the block count.
-pub(super) fn write_slice(dst: &mut Vec<u8>, slice: &EncodedSlice) -> usize {
+pub(super) fn write_slice(dst: &mut Vec<u8>, slice: &EncodedSlice) -> io::Result<usize> {
     write_block(
         dst,
         Encoder::Raw,
@@ -143,7 +173,7 @@ pub(super) fn write_slice(dst: &mut Vec<u8>, slice: &EncodedSlice) -> usize {
         0,
         slice.header.len(),
         &slice.header,
-    );
+    )?;
     for block in &slice.blocks {
         write_block(
             dst,
@@ -152,7 +182,38 @@ pub(super) fn write_slice(dst: &mut Vec<u8>, slice: &EncodedSlice) -> usize {
             block.content_id,
             block.raw_size,
             &block.data,
-        );
+        )?;
     }
-    1 + slice.blocks.len()
+    Ok(1 + slice.blocks.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_slice(reference_id: i32, alignment_start: i32, alignment_span: i32) -> EncodedSlice {
+        EncodedSlice {
+            reference_id,
+            alignment_start,
+            alignment_span,
+            record_count: 1,
+            base_count: 1,
+            header: Vec::new(),
+            blocks: Vec::new(),
+            index_spans: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn container_span_skips_unpositioned_slices_and_checks_overflow() {
+        let slices = [dummy_slice(0, 0, 0), dummy_slice(0, 1000, 100)];
+        assert_eq!(container_span(&slices).unwrap(), (0, 1000, 100));
+
+        let unpositioned = [dummy_slice(0, 0, 0), dummy_slice(0, 0, 0)];
+        assert_eq!(container_span(&unpositioned).unwrap(), (0, 0, 0));
+
+        let huge = [dummy_slice(0, 1, i32::MAX), dummy_slice(0, 10, i32::MAX)];
+        let err = container_span(&huge).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 }
