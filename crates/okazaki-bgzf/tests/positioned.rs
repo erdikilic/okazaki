@@ -213,17 +213,22 @@ fn engines(blocks_per_batch: usize, require_eof: bool, range: Option<u64>) -> Ve
     if let Some(r) = range {
         base = base.set_range_bytes(r);
     }
-    #[allow(unused_mut)]
-    let mut out = vec![base.clone()];
-    #[cfg(feature = "rayon")]
-    for threads in [1, 2] {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .unwrap();
-        out.push(base.clone().set_rayon_pool(Arc::new(pool)));
+    #[cfg(not(feature = "rayon"))]
+    {
+        vec![base]
     }
-    out
+    #[cfg(feature = "rayon")]
+    {
+        let mut out = vec![base.clone()];
+        for threads in [1, 2] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            out.push(base.clone().set_rayon_pool(Arc::new(pool)));
+        }
+        out
+    }
 }
 
 /// Asserts positioned reads of `bytes` (from `offset`) match streaming reads, for every range
@@ -595,5 +600,48 @@ fn consumer_on_pool_threads() {
             assert_eq!(got, expected);
         }
     }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn holding_owned_batches_on_highly_compressible_file_makes_progress() {
+    let raw = vec![0u8; 80 * FULL];
+    let mut bytes = Vec::new();
+    encode_blocks(CompressionLevel::DEFAULT, &raw, &mut bytes).unwrap();
+    bytes.extend_from_slice(&EOF_BLOCK);
+    assert!(raw.len() / bytes.len() > 10, "expected >10:1 compression");
+    let path = temp_file(&bytes);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path_clone = path.clone();
+    std::thread::spawn(move || {
+        for blocks_per_batch in [1usize, 8] {
+            for workers in [1usize, 2] {
+                let mut r = ReaderBuilder::new()
+                    .set_worker_count(NonZeroUsize::new(workers).unwrap())
+                    .set_blocks_per_batch(blocks_per_batch)
+                    .build_batch_reader(File::open(&path_clone).unwrap());
+                assert!(r.uses_positioned_reads());
+                let mut held = std::collections::VecDeque::new();
+                let mut total = 0usize;
+                while let Some(batch) = r.next_owned_batch().unwrap() {
+                    held.push_back(batch);
+                    if held.len() == 4 {
+                        let oldest = held.pop_front().unwrap();
+                        assert!(oldest.data().iter().all(|&b| b == 0));
+                        total += oldest.data().len();
+                    }
+                }
+                for batch in held {
+                    assert!(batch.data().iter().all(|&b| b == 0));
+                    total += batch.data().len();
+                }
+                assert_eq!(total, raw.len());
+            }
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .expect("positioned reader stalled while holding 4 OwnedBatches");
     std::fs::remove_file(path).unwrap();
 }

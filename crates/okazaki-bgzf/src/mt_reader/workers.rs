@@ -2,14 +2,15 @@
 //! jobs, run on dedicated worker threads or on a Rayon pool.
 
 #[cfg(feature = "rayon")]
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::batch::{BatchSlot, BlockMeta};
-use super::batch_reader::{BatchReader, Engine, Streaming};
+use super::batch_reader::{BatchReader, Engine, StreamMsg, Streaming};
 use super::framer::DirectFramer;
 use crate::codec::Decoder;
 use crate::format::{BGZF_TRAILER_SIZE, parse_trailer};
@@ -17,16 +18,23 @@ use crate::spawn_named;
 
 #[cfg(feature = "rayon")]
 thread_local! {
-    static THREAD_DECODER: RefCell<Option<Decoder>> = const { RefCell::new(None) };
+    static THREAD_DECODER: Cell<Option<Decoder>> = const { Cell::new(None) };
 }
 
+/// Runs `f` with this thread's decoder, taking it out of thread-local storage for the duration of
+/// `f` so nested Rayon tasks executed on the same thread use their own decoder.
 #[cfg(feature = "rayon")]
 fn with_thread_decoder<T>(f: impl FnOnce(&mut Decoder) -> T) -> T {
-    THREAD_DECODER.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let dec = slot.get_or_insert_with(Decoder::new);
-        f(dec)
-    })
+    let mut dec = THREAD_DECODER.take().unwrap_or_else(Decoder::new);
+    let out = f(&mut dec);
+    THREAD_DECODER.set(Some(dec));
+    out
+}
+
+enum WorkItem {
+    Slot(BatchSlot),
+    Eof(u64),
+    Error(u64, io::Error),
 }
 
 impl<R: Read + Send + 'static> BatchReader<R> {
@@ -44,8 +52,7 @@ impl<R: Read + Send + 'static> BatchReader<R> {
         // inflate.
         let inflight = (concurrency * 3 + 2).max(6);
         let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<BatchSlot>(inflight + 1);
-        let (done_tx, done_rx) =
-            crossbeam_channel::bounded::<(u64, io::Result<BatchSlot>)>(inflight + 1);
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<StreamMsg>(inflight + 1);
         let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(0);
 
         for _ in 0..=inflight {
@@ -69,8 +76,8 @@ impl<R: Read + Send + 'static> BatchReader<R> {
                     }
                 };
                 slot.seq = seq;
-                match framer.fill_slot(&mut slot) {
-                    Ok(true) => {
+                match catch_unwind(AssertUnwindSafe(|| framer.fill_slot(&mut slot))) {
+                    Ok(Ok(true)) => {
                         seq += 1;
                         let tx = done_tx.clone();
                         let ab = Arc::clone(&reader_aborted);
@@ -79,14 +86,27 @@ impl<R: Read + Send + 'static> BatchReader<R> {
                                 return;
                             }
                             let s = slot.seq;
-                            let res =
-                                with_thread_decoder(|dec| inflate_slot(dec, &mut slot, verify_crc));
-                            let _ = tx.send((s, res.map(|()| slot)));
+                            let res = catch_unwind(AssertUnwindSafe(|| {
+                                with_thread_decoder(|dec| inflate_slot(dec, &mut slot, verify_crc))
+                            }))
+                            .unwrap_or_else(|_| Err(io::Error::other("BGZF inflate job panicked")))
+                            .and_then(|()| slot.run_scanner());
+                            let _ = tx.send(StreamMsg::Batch(s, res.map(|()| slot)));
                         });
                     },
-                    Ok(false) => break,
-                    Err(e) => {
-                        let _ = done_tx.send((u64::MAX, Err(e)));
+                    Ok(Ok(false)) => {
+                        let _ = done_tx.send(StreamMsg::Eof(seq));
+                        break;
+                    },
+                    Ok(Err(e)) => {
+                        let _ = done_tx.send(StreamMsg::IoError(seq, e));
+                        break;
+                    },
+                    Err(_) => {
+                        let _ = done_tx.send(StreamMsg::IoError(
+                            seq,
+                            io::Error::other("BGZF reader thread panicked"),
+                        ));
                         break;
                     },
                 }
@@ -101,6 +121,8 @@ impl<R: Read + Send + 'static> BatchReader<R> {
                 stop_tx: Some(stop_tx),
                 pending: BTreeMap::new(),
                 next_seq: 0,
+                eof_seq: None,
+                io_err: None,
                 aborted,
                 reader_handle: Some(reader_handle),
                 worker_handles: Vec::new(),
@@ -124,10 +146,9 @@ impl<R: Read + Send + 'static> BatchReader<R> {
         scanner: super::batch::ScannerCell,
     ) -> Self {
         let inflight = (worker_count * 2 + 2).max(4);
-        let (work_tx, work_rx) = crossbeam_channel::bounded::<io::Result<BatchSlot>>(inflight + 1);
+        let (work_tx, work_rx) = crossbeam_channel::bounded::<WorkItem>(inflight + 1);
         let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<BatchSlot>(inflight + 1);
-        let (done_tx, done_rx) =
-            crossbeam_channel::bounded::<(u64, io::Result<BatchSlot>)>(inflight + 1);
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<StreamMsg>(inflight + 1);
         let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(0);
 
         for _ in 0..=inflight {
@@ -149,16 +170,26 @@ impl<R: Read + Send + 'static> BatchReader<R> {
                     }
                 };
                 slot.seq = seq;
-                match framer.fill_slot(&mut slot) {
-                    Ok(true) => {
+                match catch_unwind(AssertUnwindSafe(|| framer.fill_slot(&mut slot))) {
+                    Ok(Ok(true)) => {
                         seq += 1;
-                        if work_tx.send(Ok(slot)).is_err() {
+                        if work_tx.send(WorkItem::Slot(slot)).is_err() {
                             break;
                         }
                     },
-                    Ok(false) => break,
-                    Err(e) => {
-                        let _ = work_tx.send(Err(e));
+                    Ok(Ok(false)) => {
+                        let _ = work_tx.send(WorkItem::Eof(seq));
+                        break;
+                    },
+                    Ok(Err(e)) => {
+                        let _ = work_tx.send(WorkItem::Error(seq, e));
+                        break;
+                    },
+                    Err(_) => {
+                        let _ = work_tx.send(WorkItem::Error(
+                            seq,
+                            io::Error::other("BGZF reader thread panicked"),
+                        ));
                         break;
                     },
                 }
@@ -179,16 +210,24 @@ impl<R: Read + Send + 'static> BatchReader<R> {
                         break;
                     }
                     match item {
-                        Ok(mut slot) => {
+                        WorkItem::Slot(mut slot) => {
                             let seq = slot.seq;
-                            let res = inflate_slot(&mut decoder, &mut slot, verify_crc);
-                            let msg = res.map(|()| slot);
-                            if done_tx.send((seq, msg)).is_err() {
+                            let res = catch_unwind(AssertUnwindSafe(|| {
+                                inflate_slot(&mut decoder, &mut slot, verify_crc)
+                            }))
+                            .unwrap_or_else(|_| Err(io::Error::other("BGZF inflate job panicked")))
+                            .and_then(|()| slot.run_scanner());
+                            let msg = StreamMsg::Batch(seq, res.map(|()| slot));
+                            if done_tx.send(msg).is_err() {
                                 break;
                             }
                         },
-                        Err(e) => {
-                            let _ = done_tx.send((u64::MAX, Err(e)));
+                        WorkItem::Eof(seq) => {
+                            let _ = done_tx.send(StreamMsg::Eof(seq));
+                            break;
+                        },
+                        WorkItem::Error(seq, e) => {
+                            let _ = done_tx.send(StreamMsg::IoError(seq, e));
                             break;
                         },
                     }
@@ -203,6 +242,8 @@ impl<R: Read + Send + 'static> BatchReader<R> {
                 stop_tx: Some(stop_tx),
                 pending: BTreeMap::new(),
                 next_seq: 0,
+                eof_seq: None,
+                io_err: None,
                 aborted,
                 reader_handle: Some(reader_handle),
                 worker_handles,
@@ -248,5 +289,5 @@ fn inflate_slot(decoder: &mut Decoder, slot: &mut BatchSlot, verify_crc: bool) -
     }
 
     slot.inflated.data_len = dst_pos;
-    slot.run_scanner()
+    Ok(())
 }

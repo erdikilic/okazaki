@@ -22,6 +22,7 @@ use crate::spawn_named;
 use crate::writer::encode_block_with;
 
 const DEFAULT_BLOCKS_PER_BATCH: usize = 16;
+const MAX_BLOCKS_PER_BATCH: usize = 4096;
 
 /// Builder for [`MultithreadedWriter`].
 ///
@@ -82,15 +83,20 @@ impl WriterBuilder {
         self
     }
 
-    /// Sets how many 65,280-byte BGZF blocks are grouped per worker job (clamped to at least 1,
-    /// default 16).
+    /// Sets how many 65,280-byte BGZF blocks are grouped per worker job (clamped to `1..=4096`,
+    /// default 16). Each batch in flight buffers up to about `blocks * 128 KiB` of plain and
+    /// compressed data; buffers are allocated as batches fill.
     #[must_use]
     pub fn set_blocks_per_batch(mut self, blocks: usize) -> Self {
-        self.blocks_per_batch = blocks.max(1);
+        self.blocks_per_batch = blocks.clamp(1, MAX_BLOCKS_PER_BATCH);
         self
     }
 
     /// Spawns the worker threads and returns a [`MultithreadedWriter`] over `writer`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn the background threads.
     #[must_use]
     pub fn build_from_writer<W: Write + Send + 'static>(self, writer: W) -> MultithreadedWriter<W> {
         MultithreadedWriter::start(
@@ -109,6 +115,10 @@ impl WriterBuilder {
     /// # Errors
     ///
     /// Returns any error from creating the file.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn the background threads.
     pub fn build_from_path(self, path: impl AsRef<Path>) -> io::Result<MultithreadedWriter<File>> {
         File::create(path).map(|file| self.build_from_writer(file))
     }
@@ -128,14 +138,16 @@ struct WriteSlot {
 }
 
 impl WriteSlot {
-    fn with_capacity(batch_capacity: usize, blocks_per_batch: usize) -> Self {
+    /// An empty slot. Its buffers grow on first use and keep their capacity when recycled, so
+    /// slots that are never filled cost no batch-sized allocation.
+    fn new() -> Self {
         Self {
             seq: 0,
             flush: false,
             precompressed: false,
             err: None,
-            plain: Vec::with_capacity(batch_capacity),
-            compressed: Vec::with_capacity(batch_capacity + blocks_per_batch * 64),
+            plain: Vec::new(),
+            compressed: Vec::new(),
         }
     }
 }
@@ -232,6 +244,9 @@ impl<W> MultithreadedWriter<W> {
     /// blocks (nothing is written then), and an error if an earlier compression or write failed.
     pub fn write_compressed_blocks(&mut self, blocks: &[u8]) -> io::Result<()> {
         check_block_framing(blocks)?;
+        if self.aborted.load(Ordering::Relaxed) {
+            return Err(io::Error::other("BGZF writer failed"));
+        }
         if blocks.is_empty() {
             return Ok(());
         }
@@ -257,8 +272,14 @@ impl<W> MultithreadedWriter<W> {
     pub fn finish(mut self) -> io::Result<W> {
         let dispatch_res = self.dispatch_staged();
         self.work_tx.take();
+        let mut worker_panicked = false;
         for h in self.worker_handles.drain(..) {
-            let _ = h.join();
+            if h.join().is_err() {
+                worker_panicked = true;
+            }
+        }
+        if worker_panicked {
+            self.aborted.store(true, Ordering::Relaxed);
         }
         self.finished = true;
         let writer_res = self
@@ -267,10 +288,11 @@ impl<W> MultithreadedWriter<W> {
             .expect("writer handle present")
             .join()
             .expect("BGZF writer thread panicked");
-        match (writer_res, dispatch_res) {
-            (Ok(w), Ok(())) => Ok(w),
-            (Err(e), _) => Err(e),
-            (Ok(_), Err(e)) => Err(e),
+        match (writer_res, dispatch_res, worker_panicked) {
+            (Err(e), _, _) => Err(e),
+            (_, Err(e), _) => Err(e),
+            (_, _, true) => Err(io::Error::other("BGZF deflate worker panicked")),
+            (Ok(w), Ok(()), false) => Ok(w),
         }
     }
 }
@@ -284,12 +306,20 @@ fn default_worker_count() -> NonZeroUsize {
 impl<W: Write + Send + 'static> MultithreadedWriter<W> {
     /// Creates a multithreaded BGZF writer at the default compression level (6) with one
     /// worker thread per available CPU.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn the background threads.
     pub fn new(inner: W) -> Self {
         WriterBuilder::new().build_from_writer(inner)
     }
 
     /// Creates a multithreaded BGZF writer at the default compression level (6) with
     /// `worker_count` worker threads.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn the background threads.
     pub fn with_worker_count(worker_count: NonZeroUsize, inner: W) -> Self {
         WriterBuilder::new()
             .set_worker_count(worker_count)
@@ -310,7 +340,7 @@ impl<W: Write + Send + 'static> MultithreadedWriter<W> {
         let (done_tx, done_rx) = crossbeam_channel::bounded::<WriteSlot>(inflight);
 
         for _ in 0..inflight {
-            let _ = recycle_tx.send(WriteSlot::with_capacity(batch_capacity, blocks_per_batch));
+            let _ = recycle_tx.send(WriteSlot::new());
         }
 
         let (flush_ack_tx, flush_ack_rx) = crossbeam_channel::bounded::<io::Result<()>>(1);
@@ -338,13 +368,18 @@ impl<W: Write + Send + 'static> MultithreadedWriter<W> {
                     // After a failure batches are passed through uncompressed so that every
                     // sequence number (and flush barrier) still reaches the writer thread.
                     if !worker_aborted.load(Ordering::Relaxed) {
-                        for chunk in slot.plain.chunks(MAX_BLOCK_PAYLOAD) {
-                            if let Err(e) =
-                                encode_block_with(&mut encoder, chunk, &mut slot.compressed)
-                            {
-                                err = Some(e);
-                                break;
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            for chunk in slot.plain.chunks(MAX_BLOCK_PAYLOAD) {
+                                encode_block_with(&mut encoder, chunk, &mut slot.compressed)?;
                             }
+                            Ok::<(), io::Error>(())
+                        })) {
+                            Ok(Ok(())) => {},
+                            Ok(Err(e)) => err = Some(e),
+                            Err(_) => {
+                                worker_aborted.store(true, Ordering::Relaxed);
+                                err = Some(io::Error::other("BGZF deflate worker panicked"));
+                            },
                         }
                     }
                     slot.plain.clear();
@@ -376,7 +411,15 @@ impl<W: Write + Send + 'static> MultithreadedWriter<W> {
                 if slot.flush {
                     let res = match first_err {
                         Some(e) => Err(io::Error::new(e.kind(), e.to_string())),
-                        None => inner.flush(),
+                        None => match inner.flush() {
+                            Ok(()) => Ok(()),
+                            Err(e) => {
+                                writer_aborted.store(true, Ordering::Relaxed);
+                                let copy = io::Error::new(e.kind(), e.to_string());
+                                *first_err = Some(e);
+                                Err(copy)
+                            },
+                        },
                     };
                     let _ = flush_ack_tx.send(res);
                     slot.flush = false;
@@ -409,6 +452,9 @@ impl<W: Write + Send + 'static> MultithreadedWriter<W> {
             if writer_aborted.load(Ordering::Relaxed) {
                 return Err(io::Error::other("BGZF writer abandoned"));
             }
+            if !pending.is_empty() {
+                return Err(io::Error::other("BGZF deflate worker stopped unexpectedly"));
+            }
             inner.write_all(&EOF_BLOCK)?;
             inner.flush()?;
             Ok(inner)
@@ -417,7 +463,7 @@ impl<W: Write + Send + 'static> MultithreadedWriter<W> {
         Self {
             work_tx: Some(work_tx),
             recycle_rx,
-            staged: WriteSlot::with_capacity(batch_capacity, blocks_per_batch),
+            staged: WriteSlot::new(),
             batch_capacity,
             next_seq: 0,
             aborted,
@@ -431,6 +477,9 @@ impl<W: Write + Send + 'static> MultithreadedWriter<W> {
 
 impl<W> Write for MultithreadedWriter<W> {
     fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+        if self.aborted.load(Ordering::Relaxed) {
+            return Err(io::Error::other("BGZF writer failed"));
+        }
         let total = buf.len();
         while !buf.is_empty() {
             let room = self.batch_capacity - self.staged.plain.len();
@@ -473,5 +522,26 @@ impl<W> Drop for MultithreadedWriter<W> {
                 let _ = h.join();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_per_batch_is_clamped() {
+        assert_eq!(
+            WriterBuilder::new()
+                .set_blocks_per_batch(0)
+                .blocks_per_batch,
+            1
+        );
+        assert_eq!(
+            WriterBuilder::new()
+                .set_blocks_per_batch(usize::MAX)
+                .blocks_per_batch,
+            MAX_BLOCKS_PER_BATCH
+        );
     }
 }

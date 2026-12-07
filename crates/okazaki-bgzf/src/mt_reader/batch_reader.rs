@@ -55,13 +55,22 @@ pub(super) enum Engine<R> {
     Positioned(Box<super::positioned::Positioned<R>>),
 }
 
+/// Message delivered from background framing and inflate tasks to the consumer thread.
+pub(super) enum StreamMsg {
+    Batch(u64, io::Result<BatchSlot>),
+    Eof(u64),
+    IoError(u64, io::Error),
+}
+
 /// Streaming engine: an I/O thread frames the input and inflate jobs return batches tagged with
 /// their sequence number.
 pub(super) struct Streaming<R> {
-    pub(super) done_rx: Receiver<(u64, io::Result<BatchSlot>)>,
+    pub(super) done_rx: Receiver<StreamMsg>,
     pub(super) stop_tx: Option<Sender<()>>,
     pub(super) pending: BTreeMap<u64, io::Result<BatchSlot>>,
     pub(super) next_seq: u64,
+    pub(super) eof_seq: Option<u64>,
+    pub(super) io_err: Option<(u64, io::Error)>,
     pub(super) aborted: Arc<AtomicBool>,
     pub(super) reader_handle: Option<JoinHandle<R>>,
     pub(super) worker_handles: Vec<JoinHandle<()>>,
@@ -105,12 +114,20 @@ pub(super) fn recv_while_helping<T>(rx: &Receiver<T>) -> Result<T, crossbeam_cha
 impl<R: Read + Send + 'static> BatchReader<R> {
     /// Creates a batch reader with one dedicated inflate thread per available CPU and otherwise
     /// default [`ReaderBuilder`] settings.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn the background threads.
     pub fn new(inner: R) -> Self {
         ReaderBuilder::new().build_batch_reader(inner)
     }
 
     /// Creates a batch reader with `worker_count` dedicated inflate threads and otherwise default
     /// [`ReaderBuilder`] settings.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn the background threads.
     pub fn with_worker_count(worker_count: NonZeroUsize, inner: R) -> Self {
         ReaderBuilder::new()
             .set_worker_count(worker_count)
@@ -287,7 +304,7 @@ impl<R> BatchReader<R> {
 
 impl<R> Streaming<R> {
     #[inline]
-    fn recv_done(&self) -> Result<(u64, io::Result<BatchSlot>), crossbeam_channel::RecvError> {
+    fn recv_done(&self) -> Result<StreamMsg, crossbeam_channel::RecvError> {
         #[cfg(feature = "rayon")]
         if let Some(pool) = &self.help_pool
             && pool.current_thread_index().is_some()
@@ -305,19 +322,48 @@ impl<R> Streaming<R> {
                 self.next_seq += 1;
                 return res.map(Some);
             }
+            if self.eof_seq == Some(self.next_seq) {
+                if self.pending.is_empty() {
+                    return Ok(None);
+                }
+                return Err(io::Error::other(
+                    "BGZF background reader produced unexpected batches after EOF",
+                ));
+            }
+            if self
+                .io_err
+                .as_ref()
+                .is_some_and(|(seq, _)| *seq == self.next_seq)
+            {
+                let (_, e) = self.io_err.take().expect("io_err present");
+                return Err(e);
+            }
             match self.recv_done() {
-                Ok((seq, res)) if seq == self.next_seq => {
+                Ok(StreamMsg::Batch(seq, res)) if seq == self.next_seq => {
                     self.next_seq += 1;
                     return res.map(Some);
                 },
-                Ok((seq, res)) => {
+                Ok(StreamMsg::Batch(seq, res)) => {
                     self.pending.insert(seq, res);
                 },
-                Err(_) => {
-                    if let Some(err_res) = self.pending.remove(&u64::MAX) {
-                        return Err(err_res.err().expect("u64::MAX slot holds Err"));
+                Ok(StreamMsg::Eof(seq)) => {
+                    self.eof_seq = Some(seq);
+                },
+                Ok(StreamMsg::IoError(seq, e)) => {
+                    if self.io_err.is_none() {
+                        self.io_err = Some((seq, e));
                     }
-                    return Ok(None);
+                },
+                Err(_) => {
+                    if let Some((_, e)) = self.io_err.take() {
+                        return Err(e);
+                    }
+                    if self.eof_seq == Some(self.next_seq) && self.pending.is_empty() {
+                        return Ok(None);
+                    }
+                    return Err(io::Error::other(
+                        "BGZF background reader stopped unexpectedly",
+                    ));
                 },
             }
         }

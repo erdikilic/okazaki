@@ -196,3 +196,60 @@ async fn errors_are_sticky() {
         assert_eq!(reader.virtual_position(), at_error);
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn rejects_unsupported_flags_and_trailing_xlen_bytes() {
+    let mut block = Vec::new();
+    encode_block(CompressionLevel::FAST, b"hello", &mut block).unwrap();
+
+    for bad_flg in [0x06u8, 0x0c, 0x14, 0x24, 0x84] {
+        let mut bad = block.clone();
+        bad[3] = bad_flg;
+        bad.extend_from_slice(&EOF_BLOCK);
+        let err = read_all(bad.as_slice()).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    for stray in 1usize..=3 {
+        let mut bad = block[..10].to_vec();
+        bad.extend_from_slice(&((6 + stray) as u16).to_le_bytes());
+        bad.extend_from_slice(b"BC\x02\x00");
+        bad.extend_from_slice(&((block.len() + stray - 1) as u16).to_le_bytes());
+        bad.extend(std::iter::repeat_n(0u8, stray));
+        bad.extend_from_slice(&block[18..]);
+        bad.extend_from_slice(&EOF_BLOCK);
+        let err = read_all(bad.as_slice()).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn seek_out_of_bounds_latches_error_and_preserves_position() {
+    let mut stream = Vec::new();
+    okazaki_bgzf::encode_blocks(CompressionLevel::FAST, b"first", &mut stream).unwrap();
+    okazaki_bgzf::encode_blocks(CompressionLevel::FAST, b"second", &mut stream).unwrap();
+    stream.extend_from_slice(&EOF_BLOCK);
+
+    let mut reader = AsyncReader::new(io::Cursor::new(stream));
+    let err = reader
+        .seek_to_virtual_position(okazaki_bgzf::VirtualPosition::new(0, 100).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        reader.virtual_position(),
+        okazaki_bgzf::VirtualPosition::new(0, 0).unwrap()
+    );
+
+    let mut buf = [0u8; 16];
+    let err = reader.read(&mut buf).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    reader
+        .seek_to_virtual_position(okazaki_bgzf::VirtualPosition::new(0, 0).unwrap())
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    reader.read_to_end(&mut out).await.unwrap();
+    assert_eq!(out, b"firstsecond");
+}

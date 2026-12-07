@@ -114,6 +114,33 @@ impl<'f> ChunkInput<'f> {
     fn from(&self, at: u64) -> &[u8] {
         &self.buf[(at - self.base) as usize..]
     }
+
+    /// Discards buffered compressed bytes strictly before `abs_byte`, keeping bytes from
+    /// `abs_byte` onwards so the input buffer stays bounded.
+    fn discard_before(&mut self, abs_byte: u64) {
+        if abs_byte <= self.base {
+            return;
+        }
+        let drop_len = usize::try_from(abs_byte - self.base)
+            .unwrap_or(self.buf.len())
+            .min(self.buf.len());
+        if drop_len == 0 {
+            return;
+        }
+        if drop_len == self.buf.len() {
+            self.buf.clear();
+            self.base = abs_byte;
+        } else {
+            self.buf.copy_within(drop_len.., 0);
+            self.buf.truncate(self.buf.len() - drop_len);
+            self.base += drop_len as u64;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
 }
 
 /// A position in the DEFLATE stream at which decoding can start or resume.
@@ -487,13 +514,17 @@ fn decode_into<T: Symbol>(
             return Err(io::Error::other("parallel gzip decode aborted"));
         }
         let bit = cur.bit();
+        if (bit >> 3).saturating_sub(input.base) >= 2 * BLOCK_MARGIN {
+            input.discard_before(bit >> 3);
+        }
         // First bit at which a stop applies, and whether it applies already.
         let stop_bit = match stop {
             Stop::AtOrAfter(t) | Stop::Exact(t) => t,
             Stop::At(p) => p.bit(),
-            Stop::Successor { from, sync } if bit >= from => {
-                sync.get(file, file_len).map_or(from, Pos::bit).max(from)
-            },
+            Stop::Successor { from, sync } if bit >= from => sync
+                .get(file, file_len, abort)
+                .map_or(from, Pos::bit)
+                .max(from),
             Stop::Successor { from, .. } => from,
         };
         if bit >= stop_bit || (progressed && out.total() >= cap) {
@@ -555,9 +586,11 @@ fn decode_into<T: Symbol>(
                 let limit = if input.at_eof() {
                     usize::MAX
                 } else {
-                    (input.buf.len() << 3) - 128
+                    (input.buf.len() << 3).saturating_sub(128)
                 };
-                let local_stop = (stop_bit.saturating_sub(input.base << 3) as usize).min(limit);
+                let local_stop = usize::try_from(stop_bit.saturating_sub(input.base << 3))
+                    .unwrap_or(usize::MAX)
+                    .min(limit);
                 let res = if let Pos::InDynamic { header, .. } = cur {
                     if tables.as_ref().is_none_or(|t| t.0 != header) {
                         let (last, t) = read_dynamic_header(input.file, input.file_len, header)?;
@@ -834,7 +867,7 @@ pub(super) fn speculate(
 ) -> Speculation {
     let Some(start) = known_start
         .map(Pos::Block)
-        .or_else(|| own.get(file, file_len))
+        .or_else(|| own.get(file, file_len, abort))
     else {
         return Speculation::NoStart;
     };

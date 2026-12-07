@@ -43,6 +43,10 @@ pub struct Reader<R> {
     member: Option<GzDecoder<R>>,
     /// The input at a member boundary; `None` while a member is decoded.
     inner: Option<R>,
+    /// Whether at least one gzip member has been decoded.
+    saw_member: bool,
+    /// Whether trailing zero padding has started after the last member.
+    padded: bool,
     /// Whether the input has ended after the last member.
     done: bool,
     failed: Option<(io::ErrorKind, String)>,
@@ -64,6 +68,8 @@ impl<R: BufRead> Reader<R> {
         Self {
             member: None,
             inner: Some(inner),
+            saw_member: false,
+            padded: false,
             done: false,
             failed: None,
         }
@@ -103,11 +109,18 @@ impl<R: BufRead> Reader<R> {
                 return Ok(0);
             }
             if let Some(member) = self.member.as_mut() {
-                let n = member.read(buf)?;
+                let n = loop {
+                    match member.read(buf) {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+                        Err(e) => return Err(e),
+                    }
+                };
                 if n > 0 {
                     return Ok(n);
                 }
                 // The member's trailer has been verified.
+                self.saw_member = true;
                 self.inner = self.member.take().map(GzDecoder::into_inner);
                 continue;
             }
@@ -115,17 +128,33 @@ impl<R: BufRead> Reader<R> {
                 .inner
                 .as_mut()
                 .expect("a gzip reader at a member boundary holds its input");
-            // Once a zero byte has been seen, only zeros may follow, however the input is split
-            // into reads.
-            let mut padded = false;
+            // Once a zero byte has been seen after a member, only zeros may follow, however the
+            // input is split into reads.
             loop {
-                let avail = inner.fill_buf()?;
-                if avail.is_empty() {
+                let (len, first_zero, zeros) = loop {
+                    match inner.fill_buf() {
+                        Ok(avail) => {
+                            let zeros = avail.iter().take_while(|&&b| b == 0).count();
+                            break (avail.len(), avail.first() == Some(&0), zeros);
+                        },
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+                        Err(e) => return Err(e),
+                    }
+                };
+                if len == 0 {
                     self.done = true;
                     return Ok(0);
                 }
-                let zeros = avail.iter().take_while(|&&b| b == 0).count();
-                if zeros < avail.len() && (padded || zeros > 0) {
+                if !self.saw_member {
+                    if first_zero {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid gzip header",
+                        ));
+                    }
+                    break;
+                }
+                if zeros < len && (self.padded || zeros > 0) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "trailing bytes after the last gzip member",
@@ -134,7 +163,7 @@ impl<R: BufRead> Reader<R> {
                 if zeros == 0 {
                     break;
                 }
-                padded = true;
+                self.padded = true;
                 inner.consume(zeros);
             }
             self.member = self.inner.take().map(GzDecoder::new);
@@ -151,7 +180,9 @@ impl<R: BufRead> Read for Reader<R> {
             return Ok(0);
         }
         self.read_members(buf).inspect_err(|e| {
-            self.failed = Some((e.kind(), e.to_string()));
+            if e.kind() != io::ErrorKind::Interrupted {
+                self.failed = Some((e.kind(), e.to_string()));
+            }
         })
     }
 }
@@ -388,5 +419,98 @@ mod tests {
         let kind = reader.read_to_end(&mut out).unwrap_err().kind();
         assert_eq!(kind, io::ErrorKind::UnexpectedEof);
         assert_eq!(reader.read(&mut [0; 4]).unwrap_err().kind(), kind);
+    }
+
+    /// Alternates `ErrorKind::Interrupted` with single-byte reads.
+    struct InterruptingReader {
+        data: Vec<u8>,
+        pos: usize,
+        interrupt_next: bool,
+    }
+
+    impl InterruptingReader {
+        fn new(data: Vec<u8>) -> Self {
+            Self {
+                data,
+                pos: 0,
+                interrupt_next: true,
+            }
+        }
+    }
+
+    impl Read for InterruptingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let src = self.fill_buf()?;
+            let n = src.len().min(buf.len());
+            buf[..n].copy_from_slice(&src[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    impl BufRead for InterruptingReader {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.interrupt_next {
+                self.interrupt_next = false;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            self.interrupt_next = true;
+            let end = (self.pos + 1).min(self.data.len());
+            Ok(&self.data[self.pos..end])
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.pos += amt;
+        }
+    }
+
+    #[test]
+    fn interrupted_reads_succeed_in_reader_and_threaded_reader() {
+        let mut data = gzip(b"ACGT");
+        data.extend_from_slice(&gzip(b"TGCA"));
+        data.extend_from_slice(&[0; 8]);
+
+        let mut out = Vec::new();
+        Reader::new(InterruptingReader::new(data.clone()))
+            .read_to_end(&mut out)
+            .unwrap();
+        assert_eq!(out, b"ACGTTGCA");
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut out = Vec::new();
+            let res = ThreadedReader::new(InterruptingReader::new(data))
+                .and_then(|mut r| r.read_to_end(&mut out).map(|_| out));
+            let _ = tx.send(res);
+        });
+        let threaded_out = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("ThreadedReader stalled on Interrupted")
+            .unwrap();
+        assert_eq!(threaded_out, b"ACGTTGCA");
+    }
+
+    #[test]
+    fn all_zero_input_is_rejected_as_invalid_data() {
+        for len in [1usize, 8, 64] {
+            let zeros = vec![0u8; len];
+            assert_eq!(
+                decode(&zeros).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "slice of {len} zeros"
+            );
+            let mut out = Vec::new();
+            let err = Reader::new(Trickle(&zeros))
+                .read_to_end(&mut out)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+            let mut out = Vec::new();
+            let err = ThreadedReader::new(io::Cursor::new(zeros))
+                .unwrap()
+                .read_to_end(&mut out)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
     }
 }

@@ -65,7 +65,9 @@ fn table_marker_decoder_matches_reference_from_split_points() {
         let data = enc.finish().unwrap();
         let end_bit = data.len() << 3;
         for frac in [3usize, 5, 7] {
-            let Some(start) = find_deflate_block_start(&data, end_bit * frac / 10, end_bit) else {
+            let abort = std::sync::atomic::AtomicBool::new(false);
+            let Some(start) = find_deflate_block_start(&data, end_bit * frac / 10, end_bit, &abort)
+            else {
                 continue;
             };
             // Pre-existing literals exercise copies of symbols decoded by earlier blocks.
@@ -154,8 +156,9 @@ fn sync_finder_and_parallel_decode_match_input() {
     for level in [6, 2] {
         let gz = gzip(&raw, level);
         let mid_bit = (gz.len() / 2) << 3;
+        let abort = std::sync::atomic::AtomicBool::new(false);
         assert!(
-            find_deflate_block_start(&gz, mid_bit, (gz.len() - 8) << 3).is_some(),
+            find_deflate_block_start(&gz, mid_bit, (gz.len() - 8) << 3, &abort).is_some(),
             "L{level}: no sync point near the middle"
         );
         let path = tmp_file(&format!("sync_l{level}.gz"), &gz);
@@ -313,12 +316,16 @@ fn sync_candidates_vouch_for_the_next_dynamic_block() {
     let mut data = deflated.clone();
     data.extend_from_slice(&[0u8; 8]);
     let end = data.len() << 3;
+    let abort = std::sync::atomic::AtomicBool::new(false);
     // A genuine block start vouches for the start of the block after it.
     assert_eq!(
-        verify_sync_candidate(&data, starts[1], end),
+        verify_sync_candidate(&data, starts[1], end, &abort),
         Some(starts[2])
     );
-    assert_eq!(verify_sync_candidate(&data, starts[1] + 1, end), None);
+    assert_eq!(
+        verify_sync_candidate(&data, starts[1] + 1, end, &abort),
+        None
+    );
 
     // An empty dynamic block in front of genuine blocks is no candidate, while the genuine
     // block right after it still is.
@@ -334,9 +341,9 @@ fn sync_candidates_vouch_for_the_next_dynamic_block() {
     assert!(out.is_empty());
     assert_eq!(br.bit_pos(), shift);
     assert!(quick_dynamic_header_check(&data, 0));
-    assert_eq!(verify_sync_candidate(&data, 0, end), None);
+    assert_eq!(verify_sync_candidate(&data, 0, end, &abort), None);
     assert_eq!(
-        verify_sync_candidate(&data, shift, end),
+        verify_sync_candidate(&data, shift, end, &abort),
         Some(shift + starts[1])
     );
 }
@@ -1196,4 +1203,246 @@ fn reinflation_mismatch_is_an_error() {
         d.dropped = d.dropped.wrapping_add_signed(-delta);
     }
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn extreme_config_values_saturate_without_overflow() {
+    let raw = random_fastq(256 << 10, 0x999);
+    let path = tmp_file("extreme_cfg.gz", &gzip(&raw, 6));
+    let cfg = ParallelGzConfig::default()
+        .set_min_parallel_bytes(0)
+        .set_chunks_in_flight(usize::MAX)
+        .set_chunk_compressed_bytes(usize::MAX)
+        .set_min_chunk_bytes(usize::MAX)
+        .set_max_marker_symbols(usize::MAX)
+        .set_ratio_sample_bytes(u64::MAX)
+        .set_tail_chunks_per_thread(u64::MAX);
+    let (r, pieces) = decode_pieces(&path, &cfg, 3);
+    let _ = std::fs::remove_file(&path);
+    match r {
+        Ok(true) => assert!(pieces.concat() == raw),
+        Ok(false) => assert!(pieces.is_empty()),
+        Err(e) => panic!("unexpected error with extreme config: {e}"),
+    }
+}
+
+#[test]
+fn small_max_marker_symbols_bounds_tail_and_gap_fill_preserves_speculation() {
+    use std::sync::atomic::Ordering;
+
+    let raw = random_fastq(2 << 20, 0xa11);
+    let gz = gzip(&raw, 6);
+    let starts = block_starts(&gz[10..gz.len() - 8]);
+    assert!(starts.len() > 10, "need several dynamic blocks");
+    // Place a forced split point far into the file with a small symbol cap so gap-fill hits `cap`
+    // multiple times before reaching the worker's split point.
+    let split = 80 + starts[starts.len() * 2 / 3] as u64;
+    let stats = Arc::new(super::ParallelGzStats::default());
+    let cfg = ParallelGzConfig {
+        chunk_compressed_bytes: 1 << 30,
+        max_marker_symbols: 64 << 10,
+        stats: Some(Arc::clone(&stats)),
+        split_points: Some(vec![split]),
+        ..small_config()
+    };
+    let path = tmp_file("small_cap_gap_fill.gz", &gz);
+    let (r, pieces) = decode_pieces(&path, &cfg, 3);
+    let _ = std::fs::remove_file(&path);
+    assert!(r.unwrap(), "parallel decode should succeed");
+    assert!(pieces.concat() == raw);
+    assert!(
+        stats.redecode_runs.load(Ordering::Relaxed) >= 2,
+        "expected multi-step gap-fill"
+    );
+    // The exact count depends on the deflate block layout; what matters is that the worker's
+    // speculative chunk past the gap-fill is confirmed rather than discarded.
+    assert!(
+        stats.chunks_confirmed.load(Ordering::Relaxed) >= 1,
+        "worker speculation after multi-step gap-fill must still be confirmed"
+    );
+    assert!(
+        stats.max_chunk_symbols.load(Ordering::Relaxed) <= (64 << 10) + (80 << 10),
+        "tail_cap and chunk cap must stay bounded by max_marker_symbols"
+    );
+}
+
+#[test]
+fn verify_sync_candidate_respects_abort_and_symbol_budget() {
+    use std::sync::atomic::AtomicBool;
+
+    // 1. Pre-set abort flag immediately aborts verification.
+    let raw = random_fastq(256 << 10, 0xabc);
+    let deflated = deflate_raw(&raw, 6, zlib_rs::Strategy::Default);
+    let starts = block_starts(&deflated);
+    let mut data = deflated;
+    data.extend_from_slice(&[0u8; 8]);
+    let end = data.len() << 3;
+    let aborted = AtomicBool::new(true);
+    assert_eq!(verify_sync_candidate(&data, starts[1], end, &aborted), None);
+
+    // 2. A run-bomb block exceeding the step budget without a second dynamic block returns None. In
+    //    `run_bomb_block`, every `00` bit pair is a 258-byte match, so appending 150 KiB of zeros
+    //    produces 600,000+ tokens without allocating the expanded output.
+    let (mut bomb, _) = run_bomb_block(64);
+    bomb.truncate(bomb.len() - 1);
+    bomb.resize(bomb.len() + 150_000, 0);
+    let no_abort = AtomicBool::new(false);
+    assert_eq!(
+        verify_sync_candidate(&bomb, 0, bomb.len() << 3, &no_abort),
+        None
+    );
+}
+
+#[test]
+fn multi_member_header_heavy_stream_bounds_chunk_input() {
+    // Many members with large FEXTRA headers totaling > 2.5 MiB compressed bytes with tiny output,
+    // exercising `ChunkInput::discard_before`.
+    let member_payload = b"ACGT";
+    let base = gzip(member_payload, 6);
+    let header_body = vec![b'x'; 32 << 10];
+    let mut member = vec![0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff];
+    member.extend_from_slice(&(header_body.len() as u16).to_le_bytes());
+    member.extend_from_slice(&header_body);
+    member.extend_from_slice(&base[10..]);
+
+    let count = 90usize; // ~2.9 MiB compressed, 360 bytes uncompressed
+    let mut gz = Vec::with_capacity(member.len() * count);
+    let mut expected = Vec::with_capacity(member_payload.len() * count);
+    for _ in 0..count {
+        gz.extend_from_slice(&member);
+        expected.extend_from_slice(member_payload);
+    }
+    let path = tmp_file("header_heavy_members.gz", &gz);
+    let file = std::fs::File::open(&path).unwrap();
+    let len = file.metadata().unwrap().len();
+    let (abort, bufs) = (
+        std::sync::atomic::AtomicBool::new(false),
+        super::chunk::BufPool::default(),
+    );
+    let first_hdr = super::parse_gzip_header(&gz).unwrap() as u64;
+    let mut input = super::chunk::ChunkInput::new(&file, len, first_hdr);
+    let d = super::chunk::decode_range(
+        &mut input,
+        super::chunk::Pos::Block(first_hdr << 3),
+        None,
+        true,
+        super::chunk::Stop::AtOrAfter(u64::MAX),
+        usize::MAX,
+        0,
+        false,
+        &abort,
+        &bufs,
+        &mut None,
+        None,
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        input.buffered_len() < (2 << 20),
+        "input buffer grew to {} bytes",
+        input.buffered_len()
+    );
+    assert_eq!(d.len(), expected.len());
+    let decoded_bytes: Vec<u8> = d.syms.iter().map(|&s| s as u8).collect();
+    assert_eq!(decoded_bytes, expected);
+}
+
+/// Decodes `path` with a sink that counts the bytes handed to `on_slab` but not yet to
+/// `on_seams`, which is what the collecting sink of `decompress_file_parallel` buffers. Returns
+/// the result, the output and the peak of that count.
+fn decode_counting_undelivered(
+    path: &Path,
+    cfg: &ParallelGzConfig,
+    threads: usize,
+) -> (io::Result<bool>, Vec<u8>, usize) {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    struct Live {
+        live: AtomicUsize,
+        peak: AtomicUsize,
+    }
+    impl ParallelGzSink<Vec<u8>> for Live {
+        fn init_chunk(&self, _idx: usize, _origin: bool) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn on_slab(&self, st: &mut Vec<u8>, b: &[u8]) -> io::Result<()> {
+            st.extend_from_slice(b);
+            let now = self.live.fetch_add(b.len(), SeqCst) + b.len();
+            self.peak.fetch_max(now, SeqCst);
+            Ok(())
+        }
+    }
+    let sink = Live {
+        live: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+    };
+    let mut out = Vec::new();
+    let r = decompress_file_parallel_streaming_with_config(
+        path,
+        &pool(threads),
+        cfg,
+        &sink,
+        |states, _| {
+            for s in states {
+                sink.live.fetch_sub(s.len(), SeqCst);
+                out.extend_from_slice(&s);
+            }
+            Ok(())
+        },
+    );
+    (r, out, sink.peak.load(SeqCst))
+}
+
+/// On run-heavy input (500:1 to 1000:1) every chunk reaches the symbol cap and the rest of its
+/// range is decoded sequentially in capped pieces. Those pieces wait for room among the deliveries
+/// in flight, so the output buffered by the sink stays within a few pieces per chunk in flight.
+#[test]
+fn highly_compressible_input_bounds_undelivered_output() {
+    let n = 64 << 20;
+    let mut rnd = xorshift(0x5eed_f00d_d15c);
+    let disk_image: Vec<u8> = (0..(64 << 10))
+        .map(|_| rnd() as u8)
+        .chain(std::iter::repeat_n(0, n))
+        .collect();
+    let inputs: [(&str, Vec<u8>, i32); 4] = [
+        ("zeros", vec![0u8; n], 6),
+        ("n_run", vec![b'N'; n], 6),
+        ("acgt_repeat", b"ACGT".repeat(n / 4), 9),
+        ("random_then_zeros", disk_image, 6),
+    ];
+    let (in_flight, cap) = (4usize, 64usize << 10);
+    // A piece holds at most the symbol cap plus one block's overshoot (see
+    // `max_marker_symbols`); deliveries in flight are bounded by the chunks in flight, with gap
+    // pieces counted against the same bound.
+    let piece = cap + (64 << 10);
+    let bound = (2 * in_flight + 2) * piece;
+    for (name, raw, level) in &inputs {
+        let gz = gzip(raw, *level);
+        assert!(
+            raw.len() / gz.len() > 400,
+            "{name}: ratio {} too low",
+            raw.len() / gz.len()
+        );
+        let path = tmp_file(&format!("compressible_{name}.gz"), &gz);
+        for mode in MODES {
+            let cfg = ParallelGzConfig {
+                min_parallel_bytes: 0,
+                min_chunk_bytes: 4 << 10,
+                max_marker_symbols: cap,
+                chunks_in_flight: in_flight,
+                delivery_mode: mode,
+                ..ParallelGzConfig::default()
+            };
+            let (r, out, peak) = decode_counting_undelivered(&path, &cfg, 4);
+            assert!(matches!(r, Ok(true)), "{name}, {mode:?}: {r:?}");
+            assert!(out == *raw, "{name}, {mode:?}: output differs");
+            assert!(
+                peak <= bound,
+                "{name}, {mode:?}: {peak} undelivered bytes, bound {bound}"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }

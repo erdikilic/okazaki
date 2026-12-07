@@ -86,9 +86,22 @@ pub(crate) fn parse_header_bsize(src: &[u8]) -> io::Result<HeaderInfo> {
     parse_header_slow(src)
 }
 
+/// Returns `true` if `hdr` starts with valid BGZF magic (`0x1f, 0x8b`), DEFLATE method (`0x08`),
+/// `FEXTRA` (`0x04`) set, and no unsupported or reserved flag bits (`FHCRC`, `FNAME`, `FCOMMENT`,
+/// `0xe0`).
+#[inline]
+pub(crate) fn is_valid_header_prefix(hdr: &[u8]) -> bool {
+    hdr.len() >= 4
+        && hdr[0] == 0x1f
+        && hdr[1] == 0x8b
+        && hdr[2] == 0x08
+        && (hdr[3] & 0x04) != 0
+        && (hdr[3] & !0x05) == 0
+}
+
 #[cold]
 fn parse_header_slow(src: &[u8]) -> io::Result<HeaderInfo> {
-    if src[0] != 0x1f || src[1] != 0x8b || src[2] != 0x08 || (src[3] & 0x04) == 0 {
+    if !is_valid_header_prefix(src) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid BGZF header magic or flags",
@@ -120,6 +133,12 @@ fn parse_header_slow(src: &[u8]) -> io::Result<HeaderInfo> {
             bsize = Some(u16::from_le_bytes([src[pos], src[pos + 1]]));
         }
         pos += slen;
+    }
+    if pos != extra_end {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated BGZF extra subfield",
+        ));
     }
 
     let bsize = bsize.ok_or_else(|| {

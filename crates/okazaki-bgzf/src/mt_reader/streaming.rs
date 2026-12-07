@@ -29,12 +29,20 @@ impl<R> fmt::Debug for MultithreadedReader<R> {
 impl<R: Read + Send + 'static> MultithreadedReader<R> {
     /// Creates a reader with one dedicated inflate thread per available CPU and otherwise
     /// default [`ReaderBuilder`](crate::ReaderBuilder) settings.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn the background threads.
     pub fn new(inner: R) -> Self {
         Self::from_batch_reader(BatchReader::new(inner))
     }
 
     /// Creates a reader with `worker_count` dedicated inflate threads and otherwise default
     /// [`ReaderBuilder`](crate::ReaderBuilder) settings.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn the background threads.
     pub fn with_worker_count(worker_count: NonZeroUsize, inner: R) -> Self {
         Self::from_batch_reader(BatchReader::with_worker_count(worker_count, inner))
     }

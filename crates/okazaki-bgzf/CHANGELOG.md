@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.1 - 2026-12-07
+
+### Changed
+
+  * Stricter BGZF header checks (gzip flags, `BC` subfield, `BSIZE`/`ISIZE`).
+  * `set_blocks_per_batch` clamps to `1..=4096`.
+
+### Fixed
+
+  * Positioned reader deadlock on early stop or error, and `EINTR` livelock.
+  * `MultithreadedWriter` reports errors on flush and drop, and allocates batches as they fill.
+  * `parallel_gz`: memory stays bounded on highly compressible input; concurrency fixes.
+
 ## 0.1.0 - 2026-12-02
 
 Initial release.

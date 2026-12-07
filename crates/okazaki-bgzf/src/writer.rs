@@ -162,7 +162,16 @@ impl<W: Write> Writer<W> {
         self.inner.as_mut().expect("BGZF writer used after finish")
     }
 
+    #[inline]
+    fn check_failed(&self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("BGZF writer failed"));
+        }
+        Ok(())
+    }
+
     fn flush_block(&mut self) -> io::Result<()> {
+        self.check_failed()?;
         if self.staged.is_empty() {
             return Ok(());
         }
@@ -175,6 +184,7 @@ impl<W: Write> Writer<W> {
         );
         if res.is_err() {
             self.failed = true;
+            self.staged.clear();
         }
         res?;
         self.position += self.block_buf.len() as u64;
@@ -230,6 +240,7 @@ impl<W: Write> Writer<W> {
     ///
     /// [`finish`]: Self::finish
     pub fn write_compressed_blocks(&mut self, blocks: &[u8]) -> io::Result<()> {
+        self.check_failed()?;
         check_block_framing(blocks)?;
         self.flush_block()?;
         let res = self.inner_mut().write_all(blocks);
@@ -255,6 +266,7 @@ impl<W: Write> Writer<W> {
     }
 
     fn finish_in_place(&mut self) -> io::Result<()> {
+        self.check_failed()?;
         self.flush_block()?;
         let inner = self.inner_mut();
         let res = inner.write_all(&EOF_BLOCK).and_then(|()| inner.flush());
@@ -303,14 +315,17 @@ impl<W: Write> Drop for Writer<W> {
 
 impl<W: Write> Write for Writer<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.check_failed()?;
         if let Err(e) = self.stage(buf) {
             self.failed = true;
+            self.staged.clear();
             return Err(e);
         }
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.check_failed()?;
         self.flush_block()?;
         let res = self.inner_mut().flush();
         if res.is_err() {

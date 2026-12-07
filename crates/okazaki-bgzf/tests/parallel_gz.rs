@@ -565,3 +565,105 @@ fn reader_decodes_in_parallel_or_falls_back_to_sequential() {
         assert!(io::Read::read(&mut reader, &mut [0; 8]).is_err());
     }
 }
+
+#[test]
+fn reader_used_concurrently_from_inside_its_own_pool_does_not_deadlock() {
+    use rayon::prelude::*;
+
+    let raw = fastq_text(91, 2 << 20);
+    let gz = gz_member(&raw, 6);
+    let paths: Vec<_> = (0..6)
+        .map(|i| tmp_file(&format!("reader_in_pool_{i}.gz"), &gz))
+        .collect();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let expected_len = raw.len();
+    std::thread::spawn(move || {
+        for threads in [2usize, 3] {
+            let pool = pool(threads);
+            let cfg = small_config();
+            let results: Vec<(bool, usize)> = pool.install(|| {
+                paths
+                    .par_iter()
+                    .enumerate()
+                    .map(|(idx, path)| {
+                        let mut reader = okazaki_bgzf::parallel_gz::Reader::from_path_with_config(
+                            path, &pool, &cfg,
+                        )
+                        .unwrap();
+                        let parallel = reader.is_parallel();
+                        if idx % 3 == 0 {
+                            // Exercise early drop while tasks are still running on the pool.
+                            let mut head = [0u8; 64];
+                            io::Read::read_exact(&mut reader, &mut head).unwrap();
+                            drop(reader);
+                            (parallel, expected_len)
+                        } else {
+                            let mut out = Vec::new();
+                            io::Read::read_to_end(&mut reader, &mut out).unwrap();
+                            assert_eq!(out, raw);
+                            (parallel, out.len())
+                        }
+                    })
+                    .collect()
+            });
+            for (parallel, len) in results {
+                assert_eq!(len, expected_len);
+                assert_eq!(parallel, threads >= 3);
+            }
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .expect("parallel_gz::Reader deadlocked when used inside its own Rayon pool");
+}
+
+#[test]
+fn truncated_small_first_header_is_reported_as_unexpected_eof() {
+    // 32-byte file whose FNAME is never NUL-terminated: the whole file fits in the 64 KiB probe.
+    let mut bad = vec![0x1f, 0x8b, 0x08, 0x08, 0, 0, 0, 0, 0, 0xff];
+    bad.extend_from_slice(b"unterminated-filename-without-nul");
+    let path = tmp_file("truncated_first_header.gz", &bad);
+    let cfg = ParallelGzConfig::default().set_min_parallel_bytes(0);
+    let err = decompress_file_parallel_with_config(&path, &pool(4), &cfg, |_| Ok(())).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn non_regular_path_is_declined_early() {
+    let dir = std::env::temp_dir();
+    let cfg = ParallelGzConfig::default().set_min_parallel_bytes(0);
+    let res = decompress_file_parallel_with_config(&dir, &pool(4), &cfg, |_| Ok(()));
+    // A directory opens on Unix and is declined as not a regular file; elsewhere opening it fails.
+    if cfg!(unix) {
+        assert!(matches!(res, Ok(false)), "{res:?}");
+    } else {
+        assert!(res.is_err());
+    }
+}
+
+#[test]
+fn on_seams_panic_propagates_and_cancels_workers() {
+    let raw = fastq_text(97, 4 << 20);
+    let path = tmp_file("on_seams_panic.gz", &gz_member(&raw, 6));
+    let cfg = small_config();
+    let pool = pool(4);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        struct Collect;
+        impl ParallelGzSink<Vec<u8>> for Collect {
+            fn init_chunk(&self, _: usize, _: bool) -> Vec<u8> {
+                Vec::new()
+            }
+
+            fn on_slab(&self, s: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
+                s.extend_from_slice(bytes);
+                Ok(())
+            }
+        }
+        let _ =
+            decompress_file_parallel_streaming_with_config(&path, &pool, &cfg, &Collect, |_, _| {
+                panic!("on_seams boom")
+            });
+    }));
+    assert!(res.is_err());
+}

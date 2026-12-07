@@ -810,9 +810,25 @@ impl<R> Positioned<R> {
         }
     }
 
+    /// Reclaims a batch buffer from the furthest completed non-head entry so the head entry can
+    /// make progress when all other buffers are held by speculative entries or the consumer.
+    fn reclaim_slot_for_head(&mut self) {
+        for idx in (1..self.entries.len()).rev() {
+            if let Some(outcome) = self.entries[idx].outcome.take() {
+                self.free.push(outcome.slot);
+                self.entries[idx].job = None;
+                self.drop_continuations_after(idx);
+                return;
+            }
+        }
+    }
+
     /// Starts jobs for entries in order while batch buffers are free, keeping one spare buffer
     /// for the head entry.
     fn dispatch(&mut self) {
+        if self.entries.front().is_some_and(|e| e.job.is_none()) && self.free.is_empty() {
+            self.reclaim_slot_for_head();
+        }
         for i in 0..self.entries.len() {
             if self.entries[i].job.is_some() {
                 continue;
@@ -872,7 +888,9 @@ impl<R> Positioned<R> {
             self.free.push(outcome.slot);
             return;
         };
-        if let (Next::Continue(p), Some(_)) = (&outcome.next, outcome.claimed) {
+        if let (Next::Continue(p), Some(_)) = (&outcome.next, outcome.claimed)
+            && (i == 0 || self.entries.len() < self.window)
+        {
             let end = self.entries[i].end;
             self.entries.insert(i + 1, Entry::continuation(*p, end));
         }

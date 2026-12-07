@@ -11,6 +11,7 @@ use super::{BatchReader, BatchScanner, MultithreadedReader};
 
 /// Default number of BGZF blocks grouped into one parallel work batch (8 blocks ≈ 512 KiB).
 const DEFAULT_BLOCKS_PER_BATCH: usize = 8;
+const MAX_BLOCKS_PER_BATCH: usize = 4096;
 
 /// Builder for [`BatchReader`] and [`MultithreadedReader`].
 ///
@@ -107,7 +108,7 @@ impl ReaderBuilder {
         self
     }
 
-    /// Sets the batch size in BGZF blocks (clamped to at least 1, default 8).
+    /// Sets the batch size in BGZF blocks (clamped to `1..=4096`, default 8).
     ///
     /// With streaming reads a batch holds at most `blocks` blocks, and fewer once about
     /// `blocks * 32 KiB` of compressed data is buffered and at end of input; each batch buffer
@@ -118,7 +119,7 @@ impl ReaderBuilder {
     /// batch buffer reserves `blocks * 96 KiB`.
     #[must_use]
     pub fn set_blocks_per_batch(mut self, blocks: usize) -> Self {
-        self.blocks_per_batch = blocks.max(1);
+        self.blocks_per_batch = blocks.clamp(1, MAX_BLOCKS_PER_BATCH);
         self
     }
 
@@ -234,6 +235,10 @@ impl ReaderBuilder {
     /// [`BlockMeta`](crate::BlockMeta) and virtual positions are relative to that position.
     /// A regular [`File`](std::fs::File) is read with positioned reads; see
     /// [`set_positioned_reads`](Self::set_positioned_reads).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn the background threads.
     #[must_use]
     pub fn build_batch_reader<R: Read + Send + 'static>(self, inner: R) -> BatchReader<R> {
         let scanner = Arc::new(OnceLock::new());
@@ -279,6 +284,10 @@ impl ReaderBuilder {
 
     /// Spawns the background threads and returns a streaming [`MultithreadedReader`] over
     /// `reader`. See [`build_batch_reader`](Self::build_batch_reader).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn the background threads.
     #[must_use]
     pub fn build_from_reader<R: Read + Send + 'static>(self, reader: R) -> MultithreadedReader<R> {
         MultithreadedReader::from_batch_reader(self.build_batch_reader(reader))
@@ -290,6 +299,10 @@ impl ReaderBuilder {
     /// # Errors
     ///
     /// Returns any error from opening the file.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn the background threads.
     pub fn build_from_path(self, path: impl AsRef<Path>) -> io::Result<MultithreadedReader<File>> {
         File::open(path).map(|file| self.build_from_reader(file))
     }
@@ -300,10 +313,35 @@ impl ReaderBuilder {
     /// # Errors
     ///
     /// Returns any error from opening the file.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn the background threads.
     pub fn build_batch_reader_from_path(
         self,
         path: impl AsRef<Path>,
     ) -> io::Result<BatchReader<File>> {
         File::open(path).map(|file| self.build_batch_reader(file))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_per_batch_is_clamped() {
+        assert_eq!(
+            ReaderBuilder::new()
+                .set_blocks_per_batch(0)
+                .blocks_per_batch,
+            1
+        );
+        assert_eq!(
+            ReaderBuilder::new()
+                .set_blocks_per_batch(usize::MAX)
+                .blocks_per_batch,
+            MAX_BLOCKS_PER_BATCH
+        );
     }
 }

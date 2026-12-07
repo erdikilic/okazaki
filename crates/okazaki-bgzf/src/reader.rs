@@ -5,8 +5,8 @@ use std::io::{self, BufRead, Read, Seek, SeekFrom};
 
 use crate::codec::Decoder;
 use crate::format::{
-    BGZF_HEADER_SIZE, BGZF_MAX_BLOCK_SIZE, BGZF_MAX_ISIZE, BGZF_TRAILER_SIZE, parse_header_bsize,
-    parse_trailer,
+    BGZF_HEADER_SIZE, BGZF_MAX_BLOCK_SIZE, BGZF_MAX_ISIZE, BGZF_TRAILER_SIZE,
+    is_valid_header_prefix, parse_header_bsize, parse_trailer,
 };
 use crate::virtual_position::VirtualPosition;
 
@@ -62,7 +62,7 @@ pub(crate) fn read_frame_into_slice<R: Read>(
         }
     } else {
         // Check if XLEN extends past 18 bytes and read the remaining extra bytes first.
-        if dst[0] != 0x1f || dst[1] != 0x8b || dst[2] != 0x08 || (dst[3] & 0x04) == 0 {
+        if !is_valid_header_prefix(dst) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid BGZF header",
@@ -382,11 +382,17 @@ impl<R: Read + Seek> Reader<R> {
             // The uncompressed offset addresses the block at `cpos` itself; it must not skip
             // over empty blocks into a later one.
             if !self.read_block()? || upos > self.data_len {
-                self.data_len = 0;
-                return Err(io::Error::new(
+                let err = io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "virtual position uncompressed offset out of bounds",
-                ));
+                );
+                self.data_len = 0;
+                self.data_pos = 0;
+                self.next_cpos = cpos;
+                self.eof_block_pending = false;
+                self.last_block_empty = false;
+                self.failed = Some((err.kind(), err.to_string()));
+                return Err(err);
             }
             self.data_pos = upos;
         }

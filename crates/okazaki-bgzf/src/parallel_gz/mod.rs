@@ -351,6 +351,19 @@ pub fn decompress_file_parallel_with_config<F>(
     path: impl AsRef<Path>,
     pool: &rayon::ThreadPool,
     config: &ParallelGzConfig,
+    on_chunk: F,
+) -> io::Result<bool>
+where
+    F: FnMut(Vec<u8>) -> io::Result<()>,
+{
+    let file = std::fs::File::open(path)?;
+    decompress_opened_file_parallel_with_config(&file, pool, config, on_chunk)
+}
+
+pub(super) fn decompress_opened_file_parallel_with_config<F>(
+    file: &std::fs::File,
+    pool: &rayon::ThreadPool,
+    config: &ParallelGzConfig,
     mut on_chunk: F,
 ) -> io::Result<bool>
 where
@@ -367,7 +380,7 @@ where
             Ok(())
         }
     }
-    decompress_file_parallel_streaming_with_config(path, pool, config, &Collect, |results, _| {
+    pipeline::run_file(file, pool, config, &Collect, |results, _| {
         for state in results {
             if !state.is_empty() {
                 on_chunk(state)?;

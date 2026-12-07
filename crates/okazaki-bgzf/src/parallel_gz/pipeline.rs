@@ -198,7 +198,7 @@ impl<'a, S: Send, K: ParallelGzSink<S>> Pipeline<'a, S, K> {
     /// block at `header_len`, or `None` if that decode fails.
     fn sample_ratio(&self, header_len: u64, compressed: u64, cap: usize) -> Option<(u64, u64)> {
         let start = Pos::Block(header_len << 3);
-        let stop = Stop::AtOrAfter((header_len + compressed) << 3);
+        let stop = Stop::AtOrAfter(header_len.saturating_add(compressed).saturating_mul(8));
         let mut input = ChunkInput::new(self.file, self.file_len, header_len);
         let d = decode_range(
             &mut input, start, None, true, stop, cap, 0, false, self.abort, self.bufs, &mut None,
@@ -251,6 +251,23 @@ pub(super) fn run<S, Sink, SeamFn>(
     pool: &rayon::ThreadPool,
     config: &ParallelGzConfig,
     sink: &Sink,
+    on_seams: SeamFn,
+) -> io::Result<bool>
+where
+    S: Send + Sync,
+    Sink: ParallelGzSink<S>,
+    SeamFn: FnMut(Vec<S>, bool) -> io::Result<()>,
+{
+    let file = File::open(path)?;
+    run_file(&file, pool, config, sink, on_seams)
+}
+
+/// Runs the parallel pipeline on an already-opened [`File`], declining non-regular files early.
+pub(super) fn run_file<S, Sink, SeamFn>(
+    file: &File,
+    pool: &rayon::ThreadPool,
+    config: &ParallelGzConfig,
+    sink: &Sink,
     mut on_seams: SeamFn,
 ) -> io::Result<bool>
 where
@@ -259,9 +276,11 @@ where
     SeamFn: FnMut(Vec<S>, bool) -> io::Result<()>,
 {
     let t_run = Instant::now();
-    let path = path.as_ref();
-    let file = File::open(path)?;
-    let file_len = file.metadata()?.len();
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let file_len = meta.len();
     let threads = pool.current_num_threads().max(1);
 
     // Smallest possible gzip member: 10-byte header + 2-byte empty DEFLATE + 8-byte trailer.
@@ -269,10 +288,12 @@ where
         return Ok(false);
     }
     let mut head = vec![0u8; (64usize << 10).min(file_len as usize)];
-    read_at(&file, &mut head, 0)?;
+    read_at(file, &mut head, 0)?;
     let header_len = match parse_gzip_header(&head) {
         Ok(h) => h as u64,
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && (head.len() as u64) < file_len => {
+            return Ok(false);
+        },
         Err(e) => return Err(e),
     };
 
@@ -283,8 +304,9 @@ where
     let in_flight = if config.chunks_in_flight > 0 {
         config.chunks_in_flight.max(2)
     } else {
-        threads + 4
+        threads.saturating_add(4)
     };
+    let in_flight_x2 = in_flight.saturating_mul(2);
     // Speculative chunks keep only their last symbols when delivery decodes them again.
     let sliding = match config.delivery_mode {
         DeliveryMode::Redecode => true,
@@ -297,13 +319,14 @@ where
     } else {
         config
             .chunk_output_bytes
-            .min(config.symbol_memory_bytes / (2 * in_flight))
+            .min(config.symbol_memory_bytes / in_flight_x2)
             .max(1 << 20)
     };
-    // Symbols per sequentially decoded tail piece, under the same memory budget.
+    // Symbols per sequentially decoded piece (tail or gap-fill), bounded by the memory budget and
+    // symbol cap with a 64 KiB floor so tiny marker caps still make bounded-overhead progress.
     let tail_cap = cap
-        .min(config.symbol_memory_bytes / (2 * in_flight))
-        .max(1 << 20);
+        .max(64 << 10)
+        .min((config.symbol_memory_bytes / in_flight_x2).max(1 << 20));
     let in_pool = pool.current_thread_index().is_some();
     let stats_arc = config.stats.clone();
     let stats = stats_arc.as_deref();
@@ -325,7 +348,7 @@ where
     let (tx, rx) = mpsc::channel::<Msg<S>>();
 
     let mut p = Pipeline {
-        file: &file,
+        file,
         file_len,
         sink,
         abort: &abort,
@@ -345,9 +368,29 @@ where
         _state: std::marker::PhantomData,
     };
 
+    struct AbortOnDrop<'a> {
+        abort: &'a AtomicBool,
+        stop_speculation: &'a AtomicBool,
+        armed: bool,
+    }
+
+    impl Drop for AbortOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.abort.store(true, Ordering::Relaxed);
+                self.stop_speculation.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     let result = pool.in_place_scope(|scope| -> io::Result<bool> {
+        let mut guard = AbortOnDrop {
+            abort: &abort,
+            stop_speculation: &stop_speculation,
+            armed: true,
+        };
         let r = (|| -> io::Result<bool> {
-            let (file, stop_speculation, bufs) = (&file, &stop_speculation, &bufs);
+            let (stop_speculation, bufs) = (&stop_speculation, &bufs);
             let stats_arc = &stats_arc;
             let mut plans: Vec<Plan> = Vec::new();
             let mut next_from = header_len;
@@ -398,19 +441,19 @@ where
                     // yet planned, so that the last chunks finish at about the same time.
                     let share = match config.tail_chunks_per_thread {
                         0 => u64::MAX,
-                        k => (file_len - from_byte) / (k * threads as u64),
+                        k => (file_len - from_byte) / k.saturating_mul(threads as u64),
                     };
                     let size = size.min(share).max(min_chunk);
                     if let Some(s) = stats {
                         stats::add(&s.chunks_planned, 1);
                         stats::add(&s.chunks_initial, u64::from(!ratio_known));
                     }
-                    let mut to_byte = from_byte + size;
+                    let mut to_byte = from_byte.saturating_add(size);
                     #[cfg(test)]
                     if let Some(f) = &forced {
                         to_byte = f.get(i).map_or(file_len, |&b| b >> 3);
                     }
-                    if to_byte + min_chunk >= file_len {
+                    if to_byte.saturating_add(min_chunk) >= file_len {
                         to_byte = file_len;
                         planning_done = true;
                         if let Some(s) = stats {
@@ -425,7 +468,9 @@ where
                     let reserve = if ratio_known {
                         let expected =
                             (to_byte - from_byte) as f64 * ratio_out as f64 / ratio_in as f64;
-                        ((expected * 1.125) as usize + (128 << 10)).min(cap + (128 << 10))
+                        ((expected * 1.125) as usize)
+                            .saturating_add(128 << 10)
+                            .min(cap.saturating_add(128 << 10))
                     } else {
                         0
                     };
@@ -495,7 +540,8 @@ where
                 }
 
                 // Confirm chunks in stream order.
-                while !stream_done && let Some(mut spec) = speculated.remove(&next_plan) {
+                let mut gap_blocked = false;
+                'confirm: while !stream_done && let Some(mut spec) = speculated.remove(&next_plan) {
                     let to_byte = plans[next_plan].to_byte;
                     let mut from_worker = true;
                     while let End::At {
@@ -541,6 +587,15 @@ where
                             }
                             break;
                         }
+                        // Each sequentially decoded piece is delivered on its own. Like the tail,
+                        // pieces wait for room among the deliveries in flight, so that memory stays
+                        // bounded on run-heavy data where every chunk reaches the symbol cap; the
+                        // chunk is confirmed again once deliveries have been collected.
+                        if p.issued - p.collected >= in_flight {
+                            speculated.insert(next_plan, spec);
+                            gap_blocked = true;
+                            break 'confirm;
+                        }
                         if let Some(s) = stats
                             && from_worker
                         {
@@ -554,21 +609,33 @@ where
                         };
                         let r = p.decode_from_prev_end(
                             stop,
-                            cap,
+                            tail_cap,
                             |s| &s.redecode_runs,
                             |s| &s.redecode_symbols,
                             |s| &s.redecode_ns,
                         )?;
-                        let fills_gap = matches!(r.end, End::At { pos, .. } if Some(pos) == start)
-                            && matches!(stop, Stop::Exact(_));
-                        if fills_gap || r.end == End::FileEnd {
+                        let fills_gap = matches!(stop, Stop::Exact(_))
+                            && matches!(r.end, End::At { pos, .. } if Some(pos) == start);
+                        let partial_gap = matches!(
+                            (stop, r.end),
+                            (Stop::Exact(target), End::At { pos, .. })
+                                if pos.bit() < target && pos.bit() > pe.bit()
+                        );
+                        if fills_gap || partial_gap || r.end == End::FileEnd {
                             p.push(scope, &tx, r);
                             continue;
                         }
-                        spec = Speculation::Decoded(r);
+                        if let Speculation::Decoded(old) =
+                            std::mem::replace(&mut spec, Speculation::Decoded(r))
+                        {
+                            p.bufs.lock().map(|mut b| b.push(old.syms)).ok();
+                        }
                         from_worker = false;
                     }
                     if p.prev_end == End::FileEnd {
+                        if let Speculation::Decoded(old) = spec {
+                            p.bufs.lock().map(|mut b| b.push(old.syms)).ok();
+                        }
                         stream_done = true;
                         break;
                     }
@@ -646,9 +713,13 @@ where
                     return Ok(true);
                 }
 
+                // A gap fill that waited for room among the deliveries resumes once collecting
+                // them has made room; deliveries collected above may have been all that was in
+                // flight, so waiting for a message could then block for ever.
+                let resume_gap = gap_blocked && p.issued - p.collected < in_flight;
                 let room =
                     (plans.len() - next_plan) + (p.issued - p.collected) + p.held.len() < in_flight;
-                if room && !stream_done && (!planning_done || tail) {
+                if resume_gap || (room && !stream_done && (!planning_done || tail)) {
                     continue;
                 }
                 let t_wait = stats::start(stats);
@@ -712,10 +783,10 @@ where
                 }
             }
         })();
-        if r.is_err() || matches!(r, Ok(false)) {
-            abort.store(true, Ordering::Relaxed);
-            stop_speculation.store(true, Ordering::Relaxed);
+        if matches!(r, Ok(true)) {
+            guard.armed = false;
         }
+        drop(guard);
         r
     });
     if let Some(payload) = panic_payload.into_inner().ok().flatten() {

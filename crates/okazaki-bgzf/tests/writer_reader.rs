@@ -435,3 +435,298 @@ fn builders_open_and_create_paths() {
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::NotFound);
 }
+
+/// Reader that yields `prefix` and then panics on the next read.
+struct PanickingReader {
+    prefix: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for PanickingReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.prefix.len() {
+            let n = buf.len().min(self.prefix.len() - self.pos);
+            buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        panic!("simulated reader panic");
+    }
+}
+
+#[test]
+fn streaming_readers_report_error_when_underlying_read_panics() {
+    let mut prefix = Vec::new();
+    encode_blocks(CompressionLevel::FAST, &sample(80_000), &mut prefix).unwrap();
+    let two = NonZeroUsize::new(2).unwrap();
+
+    // Dedicated worker mode with BatchReader and MultithreadedReader.
+    let mut br = okazaki_bgzf::ReaderBuilder::new()
+        .set_worker_count(two)
+        .set_blocks_per_batch(1)
+        .build_batch_reader(PanickingReader {
+            prefix: prefix.clone(),
+            pos: 0,
+        });
+    let mut saw_err = false;
+    loop {
+        match br.next_batch() {
+            Ok(Some(_)) => {},
+            Ok(None) => break,
+            Err(_) => {
+                saw_err = true;
+                break;
+            },
+        }
+    }
+    assert!(saw_err, "BatchReader must report an error on reader panic");
+
+    let mut mr = okazaki_bgzf::ReaderBuilder::new()
+        .set_worker_count(two)
+        .set_blocks_per_batch(1)
+        .build_from_reader(PanickingReader {
+            prefix: prefix.clone(),
+            pos: 0,
+        });
+    let mut out = Vec::new();
+    assert!(
+        mr.read_to_end(&mut out).is_err(),
+        "MultithreadedReader must report an error on reader panic"
+    );
+
+    #[cfg(feature = "rayon")]
+    {
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap(),
+        );
+        let mut br = okazaki_bgzf::ReaderBuilder::new()
+            .set_rayon_pool(pool)
+            .set_blocks_per_batch(1)
+            .build_batch_reader(PanickingReader { prefix, pos: 0 });
+        let mut saw_err = false;
+        loop {
+            match br.next_batch() {
+                Ok(Some(_)) => {},
+                Ok(None) => break,
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                },
+            }
+        }
+        assert!(
+            saw_err,
+            "Rayon BatchReader must report an error on reader panic"
+        );
+    }
+}
+
+/// Sink whose `flush` always fails while recording every written byte.
+#[derive(Clone, Default)]
+struct FailingFlushSink {
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Write for FailingFlushSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "flush failed"))
+    }
+}
+
+#[test]
+fn multithreaded_writer_flush_failure_latches_and_omits_eof_block() {
+    let two = NonZeroUsize::new(2).unwrap();
+
+    // Case 1: explicit finish after flush failure.
+    let sink = FailingFlushSink::default();
+    let mut w = WriterBuilder::new()
+        .set_worker_count(two)
+        .set_blocks_per_batch(1)
+        .build_from_writer(sink.clone());
+    w.write_all(b"ACGT\n").unwrap();
+    let err = w.flush().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    assert!(w.write_all(b"more").is_err());
+    assert!(w.finish().is_err());
+    assert!(!sink.bytes.lock().unwrap().ends_with(&EOF_BLOCK));
+
+    // Case 2: drop after flush failure.
+    let sink = FailingFlushSink::default();
+    {
+        let mut w = WriterBuilder::new()
+            .set_worker_count(two)
+            .set_blocks_per_batch(1)
+            .build_from_writer(sink.clone());
+        w.write_all(b"ACGT\n").unwrap();
+        let err = w.flush().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+    assert!(!sink.bytes.lock().unwrap().ends_with(&EOF_BLOCK));
+}
+
+#[test]
+fn bgzf_header_flag_and_xlen_validation_is_consistent() {
+    let mut canonical = Vec::new();
+    encode_blocks(CompressionLevel::FAST, b"hello", &mut canonical).unwrap();
+    canonical.extend_from_slice(&EOF_BLOCK);
+
+    // FTEXT | FEXTRA (0x05) is accepted consistently.
+    let mut ftext = canonical.clone();
+    ftext[3] = 0x05;
+    assert!(okazaki_bgzf::is_bgzf(&ftext));
+    assert_eq!(decompress(&ftext), b"hello");
+    let mut mt_out = Vec::new();
+    okazaki_bgzf::MultithreadedReader::with_worker_count(
+        NonZeroUsize::new(2).unwrap(),
+        Cursor::new(ftext),
+    )
+    .read_to_end(&mut mt_out)
+    .unwrap();
+    assert_eq!(mt_out, b"hello");
+
+    // FHCRC (0x02), FNAME (0x08), FCOMMENT (0x10), and reserved bits (0x20, 0x80) are rejected.
+    for bad_flg in [0x06u8, 0x0c, 0x14, 0x24, 0x84] {
+        let mut bad = canonical.clone();
+        bad[3] = bad_flg;
+        assert!(!okazaki_bgzf::is_bgzf(&bad), "flg {bad_flg:#x}");
+        let mut out = Vec::new();
+        assert_eq!(
+            Reader::new(Cursor::new(bad.clone()))
+                .read_to_end(&mut out)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData,
+            "sync reader flg {bad_flg:#x}"
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            okazaki_bgzf::MultithreadedReader::with_worker_count(
+                NonZeroUsize::new(2).unwrap(),
+                Cursor::new(bad),
+            )
+            .read_to_end(&mut out)
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData,
+            "mt reader flg {bad_flg:#x}"
+        );
+    }
+
+    // Stray trailing bytes inside XLEN after the BC subfield (1..=3 bytes) are rejected.
+    let mut single = Vec::new();
+    encode_blocks(CompressionLevel::FAST, b"hello", &mut single).unwrap();
+    for stray in 1usize..=3 {
+        let mut bad = single[..10].to_vec();
+        let xlen = (6 + stray) as u16;
+        bad.extend_from_slice(&xlen.to_le_bytes());
+        bad.extend_from_slice(b"BC\x02\x00");
+        let bsize = (single.len() + stray - 1) as u16;
+        bad.extend_from_slice(&bsize.to_le_bytes());
+        bad.extend(std::iter::repeat_n(0u8, stray));
+        bad.extend_from_slice(&single[18..]);
+        bad.extend_from_slice(&EOF_BLOCK);
+
+        assert!(!okazaki_bgzf::is_bgzf(&bad), "stray {stray}");
+        let mut out = Vec::new();
+        assert_eq!(
+            Reader::new(Cursor::new(bad.clone()))
+                .read_to_end(&mut out)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData,
+            "sync reader stray {stray}"
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            okazaki_bgzf::MultithreadedReader::with_worker_count(
+                NonZeroUsize::new(2).unwrap(),
+                Cursor::new(bad),
+            )
+            .read_to_end(&mut out)
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData,
+            "mt reader stray {stray}"
+        );
+    }
+}
+
+#[test]
+fn seek_out_of_bounds_latches_error_and_preserves_position() {
+    let mut stream = Vec::new();
+    encode_blocks(CompressionLevel::FAST, b"first", &mut stream).unwrap();
+    encode_blocks(CompressionLevel::FAST, b"second", &mut stream).unwrap();
+    stream.extend_from_slice(&EOF_BLOCK);
+
+    let mut r = Reader::new(Cursor::new(stream));
+    let err = r
+        .seek_to_virtual_position(VirtualPosition::new(0, 100).unwrap())
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(r.virtual_position(), VirtualPosition::new(0, 0).unwrap());
+
+    let mut buf = [0u8; 16];
+    let err = r.read(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // Seeking to a valid virtual position recovers cleanly.
+    r.seek_to_virtual_position(VirtualPosition::new(0, 0).unwrap())
+        .unwrap();
+    let mut out = Vec::new();
+    r.read_to_end(&mut out).unwrap();
+    assert_eq!(out, b"firstsecond");
+}
+
+/// Sink that fails writes once its byte budget is exhausted.
+#[derive(Clone)]
+struct BudgetSink {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    limit: usize,
+}
+
+impl Write for BudgetSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut guard = self.bytes.lock().unwrap();
+        if guard.len() >= self.limit {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "budget exhausted"));
+        }
+        let n = buf.len().min(self.limit - guard.len());
+        guard.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn single_threaded_writer_failure_is_sticky_across_all_operations() {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let sink = BudgetSink {
+        bytes: Arc::clone(&bytes),
+        limit: 10,
+    };
+    let mut precompressed = Vec::new();
+    encode_blocks(CompressionLevel::FAST, b"ok", &mut precompressed).unwrap();
+
+    let mut w = Writer::new(sink);
+    w.write_all(b"hello world").unwrap();
+    assert!(w.flush().is_err());
+    let written_after_err = bytes.lock().unwrap().len();
+
+    assert!(w.write_all(b"more").is_err());
+    assert!(w.flush().is_err());
+    assert!(w.write_compressed_blocks(&precompressed).is_err());
+    assert!(w.finish().is_err());
+    assert_eq!(bytes.lock().unwrap().len(), written_after_err);
+    assert!(!bytes.lock().unwrap().ends_with(&EOF_BLOCK));
+}

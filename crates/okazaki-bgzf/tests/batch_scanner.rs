@@ -29,16 +29,22 @@ fn builders() -> Vec<ReaderBuilder> {
     let base = ReaderBuilder::new()
         .set_worker_count(NonZeroUsize::new(2).unwrap())
         .set_blocks_per_batch(3);
-    let mut out = vec![base.clone()];
-    #[cfg(feature = "rayon")]
-    for threads in [1, 2] {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .unwrap();
-        out.push(base.clone().set_rayon_pool(Arc::new(pool)));
+    #[cfg(not(feature = "rayon"))]
+    {
+        vec![base]
     }
-    out
+    #[cfg(feature = "rayon")]
+    {
+        let mut out = vec![base.clone()];
+        for threads in [1, 2] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            out.push(base.clone().set_rayon_pool(Arc::new(pool)));
+        }
+        out
+    }
 }
 
 /// Data and marks of each delivered batch.
@@ -138,5 +144,49 @@ fn scanner_panic_fails_its_batch_in_order() {
         assert_eq!(delivered, (0..17).collect::<Vec<u8>>());
         assert_eq!(err.to_string(), "BGZF batch scanner panicked");
         assert!(r.next_batch().is_err());
+    }
+}
+
+#[cfg(feature = "rayon")]
+#[test]
+fn streaming_rayon_scanner_can_join_on_shared_pool() {
+    let input = tagged_blocks(60);
+    for threads in [1usize, 2] {
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap(),
+        );
+        let scanner: BatchScanner = Arc::new(|data, marks| {
+            let (left, right) = rayon::join(
+                || {
+                    data.iter()
+                        .take(data.len() / 2)
+                        .filter(|&&b| b < 100)
+                        .count()
+                },
+                || {
+                    data.iter()
+                        .skip(data.len() / 2)
+                        .filter(|&&b| b < 100)
+                        .count()
+                },
+            );
+            marks.push((left + right) as u32);
+        });
+        let r = ReaderBuilder::new()
+            .set_rayon_pool(pool)
+            .set_positioned_reads(false)
+            .set_blocks_per_batch(1)
+            .set_batch_scanner(scanner)
+            .build_batch_reader(Cursor::new(input.clone()));
+        assert!(!r.uses_positioned_reads());
+        let (batches, err) = read_all(r);
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        assert_eq!(batches.len(), 60);
+        for (data, marks) in &batches {
+            assert_eq!(marks, &[data.len() as u32]);
+        }
     }
 }

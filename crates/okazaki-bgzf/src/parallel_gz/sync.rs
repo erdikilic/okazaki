@@ -2,6 +2,7 @@
 //! inside fixed-Huffman blocks, where a speculative chunk can start decoding.
 
 use std::fs::File;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::WINDOW_SIZE;
@@ -16,6 +17,13 @@ const MAX_SYNC_SCAN_BYTES: usize = 512 << 10;
 
 /// Number of concrete/marker symbols decoded cleanly to confirm a true DEFLATE block boundary.
 const SYNC_VERIFY_SYMBOLS: usize = 24 * 1024;
+
+/// Maximum decoded tokens/blocks in a trial decode before locating the second Dynamic-Huffman
+/// block.
+const MAX_VERIFY_STEPS_BEFORE_SPLIT: usize = 512 << 10;
+
+/// Maximum decoded tokens/blocks in a trial decode overall, including verification after `split`.
+const MAX_VERIFY_STEPS_TOTAL: usize = MAX_VERIFY_STEPS_BEFORE_SPLIT + (64 << 10);
 
 /// Compressed bytes read past the scan range so a trial decode that starts near its end can
 /// cover the candidate block, the following block, and `SYNC_VERIFY_SYMBOLS` symbols.
@@ -97,10 +105,12 @@ pub(super) fn verify_sync_candidate(
     data: &[u8],
     bit_pos: usize,
     max_end_bit: usize,
+    abort: &AtomicBool,
 ) -> Option<usize> {
     let mut br = BitReader::from_bit_offset(data, bit_pos);
     // Symbols decoded since the candidate, and the split point with the count at that point.
     let mut produced = 0usize;
+    let mut steps = 0usize;
     let mut split: Option<(usize, usize)> = None;
     let verified = |split: Option<(usize, usize)>, produced: usize| match split {
         Some((bit, at)) if produced - at >= SYNC_VERIFY_SYMBOLS => Some(bit),
@@ -108,6 +118,13 @@ pub(super) fn verify_sync_candidate(
     };
 
     for blocks in 0usize.. {
+        steps += 1;
+        if abort.load(Ordering::Relaxed)
+            || steps > MAX_VERIFY_STEPS_TOTAL
+            || (split.is_none() && steps > MAX_VERIFY_STEPS_BEFORE_SPLIT)
+        {
+            return None;
+        }
         if let Some(bit) = verified(split, produced) {
             return Some(bit);
         }
@@ -148,6 +165,15 @@ pub(super) fn verify_sync_candidate(
                 };
                 let block_start = produced;
                 loop {
+                    steps += 1;
+                    if (steps & 4095) == 0 && abort.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    if steps > MAX_VERIFY_STEPS_TOTAL
+                        || (split.is_none() && steps > MAX_VERIFY_STEPS_BEFORE_SPLIT)
+                    {
+                        return None;
+                    }
                     let sym = litlen.decode(&mut br)?;
                     if sym < 256 {
                         produced += 1;
@@ -200,12 +226,16 @@ pub(super) fn find_deflate_block_start(
     data: &[u8],
     approx_bit_pos: usize,
     hard_limit_bit: usize,
+    abort: &AtomicBool,
 ) -> Option<usize> {
     let scan_end = (approx_bit_pos + (MAX_SYNC_SCAN_BYTES << 3)).min(hard_limit_bit);
     let mut bit_pos = approx_bit_pos;
     while bit_pos + 128 < scan_end {
+        if (bit_pos & 4095) == 0 && abort.load(Ordering::Relaxed) {
+            return None;
+        }
         if quick_dynamic_header_check(data, bit_pos)
-            && let Some(split) = verify_sync_candidate(data, bit_pos, data.len() << 3)
+            && let Some(split) = verify_sync_candidate(data, bit_pos, data.len() << 3, abort)
         {
             return Some(split);
         }
@@ -233,16 +263,19 @@ impl SyncCell {
         }
     }
 
-    pub(super) fn get(&self, file: &File, file_len: u64) -> Option<Pos> {
+    pub(super) fn get(&self, file: &File, file_len: u64, abort: &AtomicBool) -> Option<Pos> {
         if let Some(&pos) = self.cell.get() {
             return pos;
+        }
+        if abort.load(Ordering::Relaxed) {
+            return None;
         }
         let stats = self.stats.as_deref();
         let t0 = stats::start(stats);
         let mut found_ns = None;
         let pos = *self.cell.get_or_init(|| {
             let t1 = stats::start(stats);
-            let pos = find_sync_from(file, file_len, self.from_byte);
+            let pos = find_sync_from(file, file_len, self.from_byte, abort);
             found_ns = t1.map(stats::ns_since);
             pos
         });
@@ -267,7 +300,10 @@ const FIXED_SYNC_TRIES: usize = 64;
 
 /// Scans `MAX_SYNC_SCAN_BYTES` from `from_byte` and returns the first verified split point, or
 /// a symbol boundary inside a fixed-Huffman block if no Dynamic-Huffman block start is found.
-fn find_sync_from(file: &File, file_len: u64, from_byte: u64) -> Option<Pos> {
+fn find_sync_from(file: &File, file_len: u64, from_byte: u64, abort: &AtomicBool) -> Option<Pos> {
+    if abort.load(Ordering::Relaxed) {
+        return None;
+    }
     let avail = file_len.saturating_sub(from_byte);
     let len = avail.min((MAX_SYNC_SCAN_BYTES + SYNC_TRIAL_MARGIN) as u64) as usize;
     if len < 64 {
@@ -281,11 +317,14 @@ fn find_sync_from(file: &File, file_len: u64, from_byte: u64) -> Option<Pos> {
         MAX_SYNC_SCAN_BYTES.min(len)
     };
     let base = from_byte << 3;
-    if let Some(local) = find_deflate_block_start(&buf, 0, scan << 3) {
+    if let Some(local) = find_deflate_block_start(&buf, 0, scan << 3, abort) {
         return Some(Pos::Block(base + local as u64));
     }
     let mut out = Vec::new();
     (0..FIXED_SYNC_TRIES).find_map(|start| {
+        if abort.load(Ordering::Relaxed) {
+            return None;
+        }
         out.clear();
         match decode_fixed_body::<u16>(
             &buf,

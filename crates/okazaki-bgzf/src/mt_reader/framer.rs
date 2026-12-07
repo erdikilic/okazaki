@@ -3,7 +3,10 @@
 use std::io::{self, Read};
 
 use super::batch::{BatchSlot, RawFrame};
-use crate::format::{BGZF_HEADER_SIZE, BGZF_MAX_BLOCK_SIZE, BGZF_TRAILER_SIZE, parse_header_bsize};
+use crate::format::{
+    BGZF_HEADER_SIZE, BGZF_MAX_BLOCK_SIZE, BGZF_TRAILER_SIZE, is_valid_header_prefix,
+    parse_header_bsize,
+};
 
 /// Result of framing the block that starts at the beginning of a buffer.
 pub(super) enum Frame {
@@ -58,7 +61,7 @@ pub(super) fn frame_block(buf: &[u8]) -> io::Result<Frame> {
         });
     }
     // Extended XLEN header or invalid header.
-    if hdr[0] != 0x1f || hdr[1] != 0x8b || hdr[2] != 0x08 || (hdr[3] & 0x04) == 0 {
+    if !is_valid_header_prefix(hdr) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid BGZF header",

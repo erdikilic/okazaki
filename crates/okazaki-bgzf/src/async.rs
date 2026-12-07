@@ -44,7 +44,7 @@ use tokio::io::{
 use crate::codec::{CompressionLevel, Decoder};
 use crate::format::{
     BGZF_HEADER_SIZE, BGZF_MAX_BLOCK_SIZE, BGZF_MAX_ISIZE, BGZF_TRAILER_SIZE, EOF_BLOCK,
-    MAX_BLOCK_PAYLOAD, parse_header_bsize, parse_trailer,
+    MAX_BLOCK_PAYLOAD, is_valid_header_prefix, parse_header_bsize, parse_trailer,
 };
 use crate::virtual_position::VirtualPosition;
 
@@ -227,7 +227,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             match self.stage {
                 Stage::Header => {
                     let h = &self.raw_buf[..BGZF_HEADER_SIZE];
-                    if h[0] != 0x1f || h[1] != 0x8b || h[2] != 0x08 || h[3] & 0x04 == 0 {
+                    if !is_valid_header_prefix(h) {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "invalid BGZF header",
@@ -322,11 +322,16 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Reader<R> {
             // over empty blocks into a later one.
             let read = std::future::poll_fn(|cx| self.poll_read_block(cx)).await?;
             if !read || upos > self.data_len {
-                self.data_len = 0;
-                return Err(io::Error::new(
+                let err = io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "virtual position uncompressed offset out of bounds",
-                ));
+                );
+                self.data_len = 0;
+                self.data_pos = 0;
+                self.next_cpos = cpos;
+                self.eof_block_pending = false;
+                self.failed = Some((err.kind(), err.to_string()));
+                return Err(err);
             }
             self.data_pos = upos;
         }
