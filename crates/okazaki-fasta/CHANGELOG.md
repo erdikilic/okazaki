@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 - 2026-12-07
+
+### Fixed
+
+  * Async `Writer` flushes in order; compression detection on short input;
+    `fai::Index::build` on FIFOs and other non-seekable input.
+
 ## 0.1.0 - 2026-12-02
 
 Initial release.

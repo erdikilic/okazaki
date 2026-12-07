@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::Path;
 
 use okazaki_bgzf::{Reader as BgzfReader, is_bgzf};
@@ -94,6 +94,9 @@ struct PendingRecord {
 }
 
 impl Index {
+    /// Bytes read from the start of the input to detect its compression.
+    const MAGIC_LEN: usize = 64;
+
     /// Creates an index from records.
     ///
     /// # Errors
@@ -334,15 +337,94 @@ impl Index {
     /// Returns [`io::ErrorKind::InvalidData`] for plain gzip input, and the errors of
     /// [`Index::build`].
     pub fn build_from_path(path: impl AsRef<Path>) -> io::Result<Self> {
-        let mut file = BufReader::with_capacity(1 << 20, File::open(path)?);
-        if is_bgzf(file.fill_buf()?) {
-            Self::build(BgzfReader::new(file))
-        } else if file.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+        Self::build_from_reader(File::open(path)?)
+    }
+
+    fn build_from_reader<R: Read>(mut reader: R) -> io::Result<Self> {
+        let mut head = Vec::with_capacity(Self::MAGIC_LEN);
+        (&mut reader)
+            .take(Self::MAGIC_LEN as u64)
+            .read_to_end(&mut head)?;
+        let bgzf = is_bgzf(&head);
+        let gzip = head.starts_with(&[0x1f, 0x8b]);
+        let stream = BufReader::with_capacity(1 << 20, Cursor::new(head).chain(reader));
+        if bgzf {
+            Self::build(BgzfReader::new(stream))
+        } else if gzip {
             Err(invalid_data(
                 "gzip-compressed FASTA must be BGZF-compressed (bgzip) to be indexed",
             ))
         } else {
-            Self::build(file)
+            Self::build(stream)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Read, Write};
+
+    use okazaki_bgzf::{CompressionLevel, Writer as BgzfWriter};
+
+    use super::*;
+
+    /// Reader that delivers at most `step` bytes per `read` call, mimicking short FIFO/pipe reads.
+    struct ShortReader {
+        data: Vec<u8>,
+        pos: usize,
+        step: usize,
+    }
+
+    impl Read for ShortReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let rem = self.data.len() - self.pos;
+            if rem == 0 {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.step).min(rem);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn build_from_reader_handles_short_reads_on_plain_bgzf_and_gzip() {
+        let fasta = b">chr1\nACGT\nACGT\n>chr2\nTT\n";
+        let expected = Index::build(&fasta[..]).unwrap();
+
+        let mut bgzf = BgzfWriter::with_level(Vec::new(), CompressionLevel::FAST);
+        bgzf.write_all(fasta).unwrap();
+        let bgzf_bytes = bgzf.finish().unwrap();
+
+        for step in [1, 2, 7, 17] {
+            let idx_plain = Index::build_from_reader(ShortReader {
+                data: fasta.to_vec(),
+                pos: 0,
+                step,
+            })
+            .unwrap();
+            assert_eq!(idx_plain, expected, "plain step {step}");
+
+            let idx_bgzf = Index::build_from_reader(ShortReader {
+                data: bgzf_bytes.clone(),
+                pos: 0,
+                step,
+            })
+            .unwrap();
+            assert_eq!(idx_bgzf, expected, "bgzf step {step}");
+        }
+
+        // Plain gzip delivered in 1-byte reads is still rejected cleanly.
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(fasta).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        let err = Index::build_from_reader(ShortReader {
+            data: gz_bytes,
+            pos: 0,
+            step: 1,
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

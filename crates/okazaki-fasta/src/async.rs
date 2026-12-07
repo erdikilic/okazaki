@@ -48,8 +48,8 @@ use crate::writer::{DEFAULT_LINE_WIDTH, append_record};
 /// Decoded input of [`Reader::from_path`] and [`Reader::from_compressed`].
 pub type Decompressed = BufReader<Pin<Box<dyn AsyncRead + Send>>>;
 
-/// Bytes read ahead to detect the compression format (a full BGZF header).
-const MAGIC_LEN: usize = 18;
+/// Bytes read ahead to detect the compression format.
+const MAGIC_LEN: usize = 64;
 
 /// An asynchronous FASTA reader. See the [module documentation](self).
 #[derive(Debug)]
@@ -192,6 +192,7 @@ pub struct Writer<W> {
     inner: W,
     line_width: Option<usize>,
     buf: Vec<u8>,
+    written: usize,
 }
 
 /// Builder for an asynchronous FASTA [`Writer`] with a sequence line width.
@@ -247,6 +248,7 @@ impl WriterBuilder {
             inner: writer,
             line_width: self.line_width,
             buf: Vec::with_capacity(1 << 16),
+            written: 0,
         }
     }
 }
@@ -256,6 +258,27 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
     /// other widths.
     pub fn new(inner: W) -> Self {
         WriterBuilder::new().build_from_writer(inner)
+    }
+
+    /// Drains `self.buf[self.written..]` to `self.inner`, advancing `self.written` after each
+    /// write so a cancelled or interrupted drain never duplicates bytes.
+    async fn drain_buf(&mut self) -> io::Result<()> {
+        while self.written < self.buf.len() {
+            match self.inner.write(&self.buf[self.written..]).await {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ));
+                },
+                Ok(n) => self.written += n,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {},
+                Err(e) => return Err(e),
+            }
+        }
+        self.buf.clear();
+        self.written = 0;
+        Ok(())
     }
 
     /// Writes one record.
@@ -270,9 +293,8 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
             record.sequence(),
             self.line_width,
         );
-        if self.buf.len() >= 1 << 16 {
-            self.inner.write_all(&self.buf).await?;
-            self.buf.clear();
+        if self.buf.len() - self.written >= 1 << 16 || self.written > 0 {
+            self.drain_buf().await?;
         }
         Ok(())
     }
@@ -284,7 +306,7 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
     ///
     /// Returns any error from the inner writer.
     pub async fn finish(mut self) -> io::Result<W> {
-        self.inner.write_all(&self.buf).await?;
+        self.drain_buf().await?;
         self.inner.flush().await?;
         Ok(self.inner)
     }
