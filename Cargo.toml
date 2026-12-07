@@ -44,7 +44,7 @@ okazaki-csi = { path = "crates/okazaki-csi", version = "0.1.1" }
 okazaki-fasta = { path = "crates/okazaki-fasta", version = "0.1.1" }
 okazaki-fastq = { path = "crates/okazaki-fastq", version = "0.1.1", default-features = false }
 okazaki-sam = { path = "crates/okazaki-sam", version = "0.1.1" }
-okazaki-vcf = { path = "crates/okazaki-vcf", version = "0.1.1" }
+okazaki-vcf = { path = "crates/okazaki-vcf", version = "0.1.2" }
 
 [profile.release]
 lto = "thin"

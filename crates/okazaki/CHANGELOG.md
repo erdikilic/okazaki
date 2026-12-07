@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2 - 2026-12-07
+
+### Fixed
+
+  * Depends on `okazaki-vcf` 0.1.2 (BCF reading no longer panics on an empty `GT` vector).
+
 ## 0.1.1 - 2026-12-07
 
 ### Fixed

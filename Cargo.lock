@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "okazaki"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "okazaki-bam",
  "okazaki-bgzf",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "okazaki-vcf"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-compression",
  "flate2",
