@@ -6,22 +6,92 @@ use std::path::Path;
 
 use crate::record::RecordRef;
 
+/// Target scratch chunk size for streaming long FASTA sequences to the underlying writer.
+const WRITE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Appends `seq` wrapped at a compile-time constant line width `W` directly into `out`'s spare
+/// capacity.
+#[inline]
+fn append_wrapped_fixed<const W: usize>(out: &mut Vec<u8>, seq: &[u8]) {
+    if seq.is_empty() {
+        return;
+    }
+    let added = seq.len() + seq.len().div_ceil(W);
+    out.reserve(added);
+    let start = out.len();
+    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    let (chunks, rem) = seq.as_chunks::<W>();
+    // SAFETY: `out.reserve(added)` guarantees at least `added` writable bytes at `dst`, matching
+    // the exact number of bytes written below.
+    unsafe {
+        let mut p = 0usize;
+        for line in chunks {
+            std::ptr::copy_nonoverlapping(line.as_ptr(), dst.add(p), W);
+            p += W;
+            *dst.add(p) = b'\n';
+            p += 1;
+        }
+        if !rem.is_empty() {
+            std::ptr::copy_nonoverlapping(rem.as_ptr(), dst.add(p), rem.len());
+            p += rem.len();
+            *dst.add(p) = b'\n';
+            p += 1;
+        }
+        debug_assert_eq!(p, added);
+        out.set_len(start + added);
+    }
+}
+
+/// Appends `seq` wrapped at `width` bases per line (`width > 0`) into `out`.
+#[inline]
+fn append_wrapped_seq(out: &mut Vec<u8>, seq: &[u8], width: usize) {
+    match width {
+        60 => append_wrapped_fixed::<60>(out, seq),
+        80 => append_wrapped_fixed::<80>(out, seq),
+        _ => {
+            if seq.is_empty() {
+                return;
+            }
+            let added = seq.len() + seq.len().div_ceil(width);
+            out.reserve(added);
+            let start = out.len();
+            let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+            // SAFETY: `out.reserve(added)` guarantees at least `added` writable bytes at `dst`,
+            // matching the exact number of bytes written below.
+            unsafe {
+                let mut p = 0usize;
+                for line in seq.chunks(width) {
+                    std::ptr::copy_nonoverlapping(line.as_ptr(), dst.add(p), line.len());
+                    p += line.len();
+                    *dst.add(p) = b'\n';
+                    p += 1;
+                }
+                debug_assert_eq!(p, added);
+                out.set_len(start + added);
+            }
+        },
+    }
+}
+
 /// Appends one FASTA record to `out`, wrapping sequence lines at `wrap_width` bases.
 ///
 /// `None` or `Some(0)` writes the sequence on a single line. An empty sequence writes no
 /// sequence line, only the header, as `samtools faidx` does.
 pub fn append_record(out: &mut Vec<u8>, head: &[u8], seq: &[u8], wrap_width: Option<usize>) {
-    out.push(b'>');
-    out.extend_from_slice(head);
-    out.push(b'\n');
     let width = match wrap_width {
         Some(w) if w > 0 => w,
         _ => seq.len().max(1),
     };
-    for line in seq.chunks(width) {
-        out.extend_from_slice(line);
-        out.push(b'\n');
-    }
+    let seq_bytes = if seq.is_empty() {
+        0
+    } else {
+        seq.len() + seq.len().div_ceil(width)
+    };
+    out.reserve(head.len() + 2 + seq_bytes);
+    out.push(b'>');
+    out.extend_from_slice(head);
+    out.push(b'\n');
+    append_wrapped_seq(out, seq, width);
 }
 
 /// Writes FASTA records to any [`Write`], wrapping sequence lines at a fixed width.
@@ -56,18 +126,59 @@ impl<W: Write> Writer<W> {
 
     /// Writes one record.
     ///
+    /// Long sequences are formatted and streamed in ~64 KiB chunks aligned to the configured line
+    /// width so writing large chromosomes does not allocate a proportional scratch buffer.
+    ///
     /// # Errors
     ///
     /// Returns any error from the inner writer.
     pub fn write_record(&mut self, record: RecordRef<'_>) -> io::Result<()> {
+        let head = record.head();
+        let seq = record.sequence();
+
         self.buf.clear();
-        append_record(
-            &mut self.buf,
-            record.head(),
-            record.sequence(),
-            self.line_width,
-        );
-        self.inner.write_all(&self.buf)
+        self.buf.reserve(head.len() + 2);
+        self.buf.push(b'>');
+        self.buf.extend_from_slice(head);
+        self.buf.push(b'\n');
+
+        if seq.is_empty() {
+            return self.inner.write_all(&self.buf);
+        }
+
+        let Some(width) = self.line_width.filter(|&w| w > 0) else {
+            if self.buf.len() + seq.len() < WRITE_CHUNK_BYTES {
+                self.buf.reserve(seq.len() + 1);
+                self.buf.extend_from_slice(seq);
+                self.buf.push(b'\n');
+                return self.inner.write_all(&self.buf);
+            }
+            self.inner.write_all(&self.buf)?;
+            self.inner.write_all(seq)?;
+            return self.inner.write_all(b"\n");
+        };
+
+        if width >= WRITE_CHUNK_BYTES {
+            self.inner.write_all(&self.buf)?;
+            for line in seq.chunks(width) {
+                self.inner.write_all(line)?;
+                self.inner.write_all(b"\n")?;
+            }
+            return Ok(());
+        }
+
+        let lines_per_chunk = (WRITE_CHUNK_BYTES / (width + 1)).max(1);
+        let chunk_bases = lines_per_chunk * width;
+        if self.buf.len() >= WRITE_CHUNK_BYTES {
+            self.inner.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        for chunk in seq.chunks(chunk_bases) {
+            append_wrapped_seq(&mut self.buf, chunk, width);
+            self.inner.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
     }
 
     /// Returns a reference to the inner writer.
@@ -157,7 +268,37 @@ impl WriterBuilder {
         Writer {
             inner: writer,
             line_width: self.line_width,
-            buf: Vec::with_capacity(1 << 16),
+            buf: Vec::with_capacity(WRITE_CHUNK_BYTES),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_writer_matches_append_record_for_large_sequences() {
+        let seq: Vec<u8> = (0..200_000).map(|i| b"ACGTN"[i % 5]).collect();
+        let head = b"chr1 large";
+        for width in [
+            None,
+            Some(0),
+            Some(1),
+            Some(59),
+            Some(60),
+            Some(80),
+            Some(70_000),
+        ] {
+            let mut expected = Vec::new();
+            append_record(&mut expected, head, &seq, width);
+
+            let mut writer = WriterBuilder::new()
+                .set_line_width(width)
+                .build_from_writer(Vec::new());
+            writer.write_record(RecordRef::new(head, &seq)).unwrap();
+            let got = writer.finish().unwrap();
+            assert_eq!(got, expected, "width {width:?}");
         }
     }
 }

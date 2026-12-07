@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.0 - 2026-12-07
+
+### Added
+
+  * `dict` module for `.dict` sequence dictionaries (output as `samtools dict`).
+  * `SharedReference`: thread-safe cached reference reads (plain or BGZF FASTA).
+
+### Changed
+
+  * `fai::Index::build` writes the same index as `samtools faidx`, and rejects input with no
+    sequences as it does.
+  * Breaking: `dict::Dictionary` and `dict::SequenceRecord` are `#[non_exhaustive]`; use
+    their `new` constructors.
+
+### Performance
+
+  * Faster `Reader`, `fai::Index::build` and `Writer`.
+
 ## 0.1.1 - 2026-12-07
 
 ### Fixed

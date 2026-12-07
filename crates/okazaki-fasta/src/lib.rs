@@ -15,6 +15,10 @@
 //! - [`fai::Index`] and [`IndexedReader`]: `.fai` indexes and region queries ([`Region`], 1-based
 //!   and inclusive) on plain or BGZF-compressed FASTA. [`IndexedReader`] is also the reference
 //!   source of the `okazaki-cram` reader and writer.
+//! - [`dict::Dictionary`] and [`dict::SequenceRecord`]: `.dict` sequence dictionaries with MD5
+//!   checksum computation and SAM-header serialization.
+//! - [`SharedReference`]: `Send + Sync` cached reference reader for concurrent multi-threaded
+//!   region fetches over plain or BGZF-compressed FASTA.
 //! - `async::Reader`, `async::Writer` and `async::WriterBuilder`: asynchronous FASTA reading and
 //!   writing on Tokio (feature `async`).
 //!
@@ -122,14 +126,31 @@
 
 #[cfg(feature = "async")]
 pub mod r#async;
+pub mod dict;
 pub mod fai;
 mod indexed_reader;
 mod reader;
 mod record;
+mod reference;
 mod writer;
 
 pub use indexed_reader::IndexedReader;
 pub use okazaki_core::Region;
 pub use reader::{Reader, ReaderBuilder, Records};
 pub use record::{Record, RecordRef};
+pub use reference::SharedReference;
 pub use writer::{Writer, WriterBuilder, append_record};
+
+/// Probes the leading buffered bytes of `reader` for BGZF and plain-gzip headers, retrying
+/// `io::ErrorKind::Interrupted` (`EINTR`).
+pub(crate) fn probe_gzip_magic<R: std::io::BufRead>(
+    reader: &mut R,
+) -> std::io::Result<(bool, bool)> {
+    loop {
+        match reader.fill_buf() {
+            Ok(head) => return Ok((okazaki_bgzf::is_bgzf(head), head.starts_with(&[0x1f, 0x8b]))),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {},
+            Err(e) => return Err(e),
+        }
+    }
+}

@@ -85,12 +85,191 @@ fn invalid_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
+/// One line of FASTA text after the first byte that classifies it, summarised as
+/// `fai_build_core` sees it.
+#[derive(Default)]
+struct LineStat {
+    /// Bytes before the `\n`.
+    bytes: u64,
+    /// First byte of the line.
+    first: u8,
+    /// Graphic (`[!-~]`) bytes before the first non-graphic byte.
+    bases: u64,
+    /// Whether a non-graphic byte has been seen.
+    in_tail: bool,
+    /// Whether a graphic byte follows a non-graphic byte.
+    interior: bool,
+}
+
+impl LineStat {
+    #[inline]
+    fn feed(&mut self, chunk: &[u8]) {
+        let Some(&first) = chunk.first() else {
+            return;
+        };
+        if self.bytes == 0 {
+            self.first = first;
+        }
+        self.bytes += chunk.len() as u64;
+        let graphic = chunk.iter().filter(|b| b.is_ascii_graphic()).count();
+        if self.in_tail {
+            self.interior |= graphic > 0;
+        } else if graphic == chunk.len() {
+            self.bases += graphic as u64;
+        } else {
+            let p = chunk
+                .iter()
+                .position(|b| !b.is_ascii_graphic())
+                .unwrap_or(chunk.len());
+            self.interior |= graphic != p;
+            self.bases += p as u64;
+            self.in_tail = true;
+        }
+    }
+
+    /// Whether the line is blank: empty, or a lone `\r` before `\n`.
+    #[inline]
+    fn is_blank(&self, has_nl: bool) -> bool {
+        self.bytes == 0 || (has_nl && self.bytes == 1 && self.first == b'\r')
+    }
+}
+
 /// A sequence being scanned by [`Index::build`].
 struct PendingRecord {
     record: Record,
-    /// Set once a line shorter than `line_bases` (or an empty line) has been seen; any further
-    /// bases make the layout irregular.
+    /// Set once the sequence has a line other than an empty one; a sequence without one is not
+    /// indexed.
+    has_line: bool,
+    /// Set once a line narrower than the first, or an empty line, has been seen; only blank lines
+    /// may follow.
     ended: bool,
+    /// Set once a line with fewer bases than the first has been seen; only lines without bases
+    /// may follow.
+    short: bool,
+}
+
+/// The state of [`Index::build`] between lines.
+#[derive(Default)]
+struct Builder {
+    records: Vec<Record>,
+    by_name: HashMap<Vec<u8>, usize>,
+    pending: Option<PendingRecord>,
+}
+
+/// Whether `b` is whitespace for C `isspace` in the C locale.
+#[inline]
+fn is_c_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
+}
+
+impl Builder {
+    /// Adds the pending sequence to the index if it has a sequence line and its name is new.
+    fn flush(&mut self) {
+        let Some(p) = self.pending.take() else {
+            return;
+        };
+        if p.has_line && !self.by_name.contains_key(&p.record.name) {
+            self.by_name
+                .insert(p.record.name.clone(), self.records.len());
+            self.records.push(p.record);
+        }
+    }
+
+    /// Starts a sequence from its definition line (the bytes after `>`), whose first base is at
+    /// `seq_offset`.
+    fn header(&mut self, header: &[u8], seq_offset: u64) {
+        self.flush();
+        let start = header
+            .iter()
+            .position(|&b| !is_c_space(b))
+            .unwrap_or(header.len());
+        let name = &header[start..];
+        let name = &name[..name
+            .iter()
+            .position(|&b| is_c_space(b))
+            .unwrap_or(name.len())];
+        self.pending = Some(PendingRecord {
+            record: Record::new(name.to_vec(), 0, seq_offset, 0, 0),
+            has_line: false,
+            ended: false,
+            short: false,
+        });
+    }
+
+    /// Adds a line that does not start with `>`; `has_nl` is false for a last line without a
+    /// terminator.
+    fn line(&mut self, line: &LineStat, has_nl: bool) -> io::Result<()> {
+        let p = match self.pending.as_mut() {
+            Some(p) if !p.ended => p,
+            pending => {
+                if line.is_blank(has_nl) {
+                    return Ok(());
+                }
+                return Err(match pending {
+                    None => {
+                        invalid_data("FASTA sequence data before the first '>' definition line")
+                    },
+                    Some(p) => different_line_length(&p.record),
+                });
+            },
+        };
+        if line.bytes == 0 {
+            p.ended = true;
+            return Ok(());
+        }
+        p.has_line = true;
+        // The line width counts the terminator, which a last line without one is taken to have.
+        let width = line.bytes + 1;
+        let r = &mut p.record;
+        if r.line_width == 0 {
+            r.line_width = width;
+            r.line_bases = line.bases;
+        } else if width < r.line_width {
+            p.ended = true;
+        } else if width > r.line_width {
+            return Err(different_line_length(r));
+        }
+        if line.interior {
+            return Err(invalid_data(format!(
+                "whitespace or another non-graphic byte between bases in FASTA sequence {}",
+                String::from_utf8_lossy(&r.name)
+            )));
+        }
+        if line.bases > r.line_bases || (p.short && line.bases > 0) {
+            return Err(invalid_data(format!(
+                "different number of bases per line in FASTA sequence {}",
+                String::from_utf8_lossy(&r.name)
+            )));
+        }
+        p.short |= line.bases < r.line_bases;
+        r.length += line.bases;
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<Index> {
+        match &self.pending {
+            Some(p) if p.has_line => {},
+            Some(p) => {
+                return Err(invalid_data(format!(
+                    "FASTA file truncated: the last sequence, {}, has no sequence lines",
+                    String::from_utf8_lossy(&p.record.name)
+                )));
+            },
+            None => return Err(invalid_data("FASTA input has no sequences")),
+        }
+        self.flush();
+        Ok(Index {
+            records: self.records,
+            by_name: self.by_name,
+        })
+    }
+}
+
+fn different_line_length(r: &Record) -> io::Error {
+    invalid_data(format!(
+        "different line length in FASTA sequence {}",
+        String::from_utf8_lossy(&r.name)
+    ))
 }
 
 impl Index {
@@ -132,6 +311,11 @@ impl Index {
     /// Returns the record named `name`.
     pub fn get(&self, name: &[u8]) -> Option<&Record> {
         self.by_name.get(name).map(|&i| &self.records[i])
+    }
+
+    /// Returns the ordinal index and record for `name`.
+    pub(crate) fn get_with_index(&self, name: &[u8]) -> Option<(usize, &Record)> {
+        self.by_name.get(name).map(|&i| (i, &self.records[i]))
     }
 
     /// Reads a `.fai` index from a file path.
@@ -222,111 +406,101 @@ impl Index {
         let mut out = Vec::with_capacity(64 * self.records.len());
         for r in &self.records {
             out.extend_from_slice(&r.name);
-            out.extend_from_slice(
-                format!(
-                    "\t{}\t{}\t{}\t{}\n",
-                    r.length, r.offset, r.line_bases, r.line_width
-                )
-                .as_bytes(),
-            );
+            writeln!(
+                &mut out,
+                "\t{}\t{}\t{}\t{}",
+                r.length, r.offset, r.line_bases, r.line_width
+            )?;
         }
         writer.write_all(&out)
     }
 
-    /// Builds an index by scanning uncompressed FASTA text.
+    /// Builds an index by scanning uncompressed FASTA text, giving the same index as
+    /// `samtools faidx` (htslib `fai_build_core`) wherever that index reads the bases back
+    /// correctly.
     ///
-    /// The name of a sequence is its definition line after `>` up to the first space or tab.
-    /// Within a sequence every line but the last must have the same number of bases and the same
-    /// terminator (`\n` or `\r\n`); the last line may be shorter, and empty lines may follow it
-    /// before the next definition line. An empty sequence gets `line_bases` and `line_width` of
-    /// zero.
+    /// As in `samtools faidx`:
+    /// - the name of a sequence is its definition line after `>`, with leading whitespace skipped,
+    ///   up to the next whitespace (C `isspace`: space, `\t`, `\n`, `\v`, `\f`, `\r`); it may be
+    ///   empty;
+    /// - bases are the graphic bytes (`[!-~]`) of a line; whitespace and other bytes after the last
+    ///   base of a line count towards the line width, as a `\r` before `\n` does;
+    /// - every line of a sequence but the last must have the same width in bytes; the last may be
+    ///   narrower, and only empty lines (or lone `\r`) may follow it before the next definition
+    ///   line;
+    /// - a sequence with no line other than empty ones is left out of the index;
+    /// - of two sequences with the same name, only the first is indexed.
     ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::InvalidData`] if the line layout of a sequence is irregular, if
-    /// non-empty text precedes the first definition line, if a name is empty, or if two
-    /// sequences share a name; and any I/O error from `reader`.
+    /// Returns [`io::ErrorKind::InvalidData`] in the cases where `samtools faidx` fails: an
+    /// irregular line width, text before the first definition line, a last sequence with no
+    /// sequence lines (or no sequences at all). Also returns it where `samtools faidx` would
+    /// write an index that reads the wrong bases: a non-graphic byte between two bases of a
+    /// line, or a line other than the last with fewer bases than the first line, or a line with
+    /// more. Any I/O error from `reader` is returned as is.
     pub fn build<R: BufRead>(mut reader: R) -> io::Result<Self> {
-        let mut records = Vec::new();
-        let mut pending: Option<PendingRecord> = None;
+        let mut builder = Builder::default();
         let mut offset = 0u64;
-        let mut line = Vec::new();
+        // The current line, which may span several `fill_buf()` refills.
+        let mut in_line = false;
+        let mut in_header = false;
+        let mut header = Vec::with_capacity(256);
+        let mut line = LineStat::default();
+
         loop {
-            line.clear();
-            let n = reader.read_until(b'\n', &mut line)?;
-            if n == 0 {
+            let buf = match reader.fill_buf() {
+                Ok(buf) => buf,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if buf.is_empty() {
+                if in_line {
+                    if in_header {
+                        builder.header(&header, offset);
+                    } else {
+                        builder.line(&line, false)?;
+                    }
+                }
                 break;
             }
-            offset += n as u64;
 
-            if line[0] == b'>' {
-                records.extend(pending.take().map(|p| p.record));
-                let header = line.strip_suffix(b"\n").unwrap_or(&line);
-                let header = header.strip_suffix(b"\r").unwrap_or(header);
-                let name: Vec<u8> = header[1..]
-                    .iter()
-                    .copied()
-                    .take_while(|&b| b != b' ' && b != b'\t')
-                    .collect();
-                if name.is_empty() {
-                    return Err(invalid_data(format!(
-                        "empty FASTA sequence name at byte offset {}",
-                        offset - n as u64
-                    )));
+            let mut pos = 0usize;
+            while pos < buf.len() {
+                if !in_line {
+                    in_line = true;
+                    in_header = buf[pos] == b'>';
+                    if in_header {
+                        header.clear();
+                        pos += 1;
+                    } else {
+                        line = LineStat::default();
+                    }
                 }
-                pending = Some(PendingRecord {
-                    record: Record {
-                        name,
-                        length: 0,
-                        offset,
-                        line_bases: 0,
-                        line_width: 0,
-                    },
-                    ended: false,
-                });
-                continue;
-            }
-
-            let content = line.strip_suffix(b"\n").unwrap_or(&line);
-            let bases = content.strip_suffix(b"\r").unwrap_or(content).len() as u64;
-            let Some(p) = pending.as_mut() else {
-                if bases == 0 {
-                    continue;
+                let rest = &buf[pos..];
+                let Some(nl) = memchr::memchr(b'\n', rest) else {
+                    if in_header {
+                        header.extend_from_slice(rest);
+                    } else {
+                        line.feed(rest);
+                    }
+                    pos = buf.len();
+                    break;
+                };
+                pos += nl + 1;
+                in_line = false;
+                if in_header {
+                    header.extend_from_slice(&rest[..nl]);
+                    builder.header(&header, offset + pos as u64);
+                } else {
+                    line.feed(&rest[..nl]);
+                    builder.line(&line, true)?;
                 }
-                return Err(invalid_data(
-                    "FASTA sequence data before the first '>' definition line",
-                ));
-            };
-            if bases == 0 {
-                p.ended = true;
-                continue;
             }
-            let r = &mut p.record;
-            let width = n as u64;
-            let irregular = if p.ended {
-                true
-            } else if r.line_bases == 0 {
-                r.line_bases = bases;
-                r.line_width = width;
-                false
-            } else if bases < r.line_bases || (bases == r.line_bases && !line.ends_with(b"\n")) {
-                // A shorter line, or a full line without a terminator at the end of the input,
-                // can only be the last line of the sequence.
-                p.ended = true;
-                false
-            } else {
-                bases > r.line_bases || width != r.line_width
-            };
-            if irregular {
-                return Err(invalid_data(format!(
-                    "different line length in FASTA sequence {}",
-                    String::from_utf8_lossy(&r.name)
-                )));
-            }
-            r.length += bases;
+            offset += pos as u64;
+            reader.consume(pos);
         }
-        records.extend(pending.map(|p| p.record));
-        Self::new(records)
+        builder.finish()
     }
 
     /// Builds an index for the FASTA file at `path`, which may be BGZF-compressed; offsets then
@@ -426,5 +600,70 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn build_handles_split_crlf_and_eof_lines_across_small_buffers() {
+        let fasta = b"\r\n>chr1 desc\r\nACGT\r\nACGT\r\nAC\r\n\r\n>empty\r\n>chr2\tinfo\nTTTT\nTT";
+        let expected = Index::build(&fasta[..]).unwrap();
+        for step in [1, 2, 3, 5, 11] {
+            let reader = BufReader::with_capacity(
+                step,
+                ShortReader {
+                    data: fasta.to_vec(),
+                    pos: 0,
+                    step,
+                },
+            );
+            let got = Index::build(reader).unwrap();
+            assert_eq!(got, expected, "step {step}");
+        }
+    }
+
+    #[test]
+    fn build_retries_interrupted_fill_buf() {
+        struct InterruptingBufReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            step: usize,
+            interrupt_next: bool,
+        }
+
+        impl Read for InterruptingBufReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let avail = self.fill_buf()?;
+                let n = avail.len().min(buf.len());
+                buf[..n].copy_from_slice(&avail[..n]);
+                self.consume(n);
+                Ok(n)
+            }
+        }
+
+        impl BufRead for InterruptingBufReader<'_> {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                if self.interrupt_next {
+                    self.interrupt_next = false;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+                }
+                self.interrupt_next = true;
+                let end = (self.pos + self.step).min(self.data.len());
+                Ok(&self.data[self.pos..end])
+            }
+
+            fn consume(&mut self, amt: usize) {
+                self.pos = (self.pos + amt).min(self.data.len());
+            }
+        }
+
+        let fasta = b">chr1 desc\r\nACGT\r\nACGT\r\n>chr2\nTTTT\nTT\n";
+        let expected = Index::build(&fasta[..]).unwrap();
+        let src = InterruptingBufReader {
+            data: fasta,
+            pos: 0,
+            step: 3,
+            interrupt_next: true,
+        };
+        let got = Index::build(src).unwrap();
+        assert_eq!(got, expected);
     }
 }

@@ -1,13 +1,13 @@
 //! Random access to FASTA sequences through a `.fai` index, as with `samtools faidx`.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use okazaki_bgzf::{Reader as BgzfReader, gzi, is_bgzf};
+use okazaki_bgzf::{BGZF_MAX_ISIZE, Reader as BgzfReader, gzi};
 use okazaki_core::Region;
 
-use crate::fai;
+use crate::{fai, probe_gzip_magic};
 
 fn invalid_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
@@ -62,6 +62,8 @@ pub struct IndexedReader<R> {
     source: Source<R>,
     index: fai::Index,
     raw: Vec<u8>,
+    /// Upper bound on the uncompressed length of the source, found on the first fetch.
+    data_len: Option<u64>,
 }
 
 impl IndexedReader<BufReader<File>> {
@@ -77,9 +79,9 @@ impl IndexedReader<BufReader<File>> {
     /// reading or parsing the FASTA file and its indexes.
     pub fn from_path(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
-        let mut file = BufReader::new(File::open(path)?);
-        let bgzf = is_bgzf(file.fill_buf()?);
-        if !bgzf && file.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+        let mut file = BufReader::with_capacity(256 * 1024, File::open(path)?);
+        let (bgzf, gzip) = probe_gzip_magic(&mut file)?;
+        if !bgzf && gzip {
             return Err(invalid_data(
                 "gzip-compressed FASTA must be BGZF-compressed (bgzip) for random access",
             ));
@@ -112,6 +114,7 @@ impl<R: Read + Seek> IndexedReader<R> {
             source: Source::Plain(inner),
             index,
             raw: Vec::new(),
+            data_len: None,
         }
     }
 
@@ -124,12 +127,32 @@ impl<R: Read + Seek> IndexedReader<R> {
             },
             index,
             raw: Vec::new(),
+            data_len: None,
         }
     }
 
     /// Returns the FASTA index.
     pub fn index(&self) -> &fai::Index {
         &self.index
+    }
+
+    /// Returns an upper bound on the uncompressed length of the source: the exact length of
+    /// plain FASTA, and for BGZF the start of the last block listed in the `.gzi` plus the
+    /// largest uncompressed block size.
+    fn data_len(&mut self) -> io::Result<u64> {
+        if let Some(len) = self.data_len {
+            return Ok(len);
+        }
+        let len = match &mut self.source {
+            Source::Plain(r) => r.seek(SeekFrom::End(0))?,
+            Source::Bgzf { gzi, .. } => gzi
+                .entries
+                .last()
+                .map_or(0, |e| e.uncompressed)
+                .saturating_add(BGZF_MAX_ISIZE as u64),
+        };
+        self.data_len = Some(len);
+        Ok(len)
     }
 
     /// Appends bases `[start, end)` (0-based, half-open) of sequence `name` to `dst`: the
@@ -143,7 +166,8 @@ impl<R: Read + Seek> IndexedReader<R> {
     /// # Errors
     ///
     /// Returns [`io::ErrorKind::NotFound`] if `name` is not in the index,
-    /// [`io::ErrorKind::UnexpectedEof`] if the file is shorter than the index describes,
+    /// [`io::ErrorKind::UnexpectedEof`] if the file is shorter than the index describes (checked
+    /// before any buffer is sized from the index),
     /// [`io::ErrorKind::InvalidData`] if the index offsets overflow,
     /// [`io::ErrorKind::InvalidInput`] if the range spans more bytes than fit in `usize`, and any
     /// seek, read or BGZF error.
@@ -154,6 +178,7 @@ impl<R: Read + Seek> IndexedReader<R> {
         end: u64,
         dst: &mut Vec<u8>,
     ) -> io::Result<()> {
+        let data_len = self.data_len()?;
         let record = self.index.get(name).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -175,6 +200,9 @@ impl<R: Read + Seek> IndexedReader<R> {
             .base_offset(end - 1)
             .and_then(|o| o.checked_add(1))
             .ok_or_else(overflow)?;
+        if last > data_len {
+            return Err(shorter_than_index());
+        }
         let len = usize::try_from(last - first)
             .map_err(|_| invalid_input("FASTA region too large for this platform"))?;
         let line_bases = record.line_bases;
@@ -234,13 +262,23 @@ impl<R: Read + Seek> IndexedReader<R> {
         self.fetch_into(region.name().as_bytes(), start, end, dst)
     }
 }
+
+fn shorter_than_index() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "FASTA file is shorter than its index describes",
+    )
+}
+
 fn read_exact_into<R: Read>(reader: &mut R, dst: &mut Vec<u8>, len: usize) -> io::Result<()> {
-    let n = reader.take(len as u64).read_to_end(dst)?;
-    if n < len {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "FASTA file is shorter than its index describes",
-        ));
+    let start = dst.len();
+    dst.resize(start + len, 0);
+    if let Err(e) = reader.read_exact(&mut dst[start..start + len]) {
+        dst.truncate(start);
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            return Err(shorter_than_index());
+        }
+        return Err(e);
     }
     Ok(())
 }
@@ -353,8 +391,15 @@ mod tests {
             b">a\nACGT\n\nACGT\n",
             b">a\nACGT\r\nACGT\nAC\n",
             b"ACGT\n>a\nAC\n",
-            b"> a\nAC\n",
-            b">a\nAC\n>a\nGT\n",
+            b" \n>a\nAC\n",
+            b">a\nAC GT\nACGT\n",
+            b">a\nACGT\nAC  \nACGT\n",
+            b">a\nACGT \nACGTA\n",
+            b">a\nAC\n>b\n",
+            b">a\nAC\n>b",
+            b">a\n\n",
+            b"\n\n",
+            b"",
         ] {
             let err = fai::Index::build(bad).unwrap_err();
             assert_eq!(
@@ -370,20 +415,11 @@ mod tests {
     fn empty_sequences_and_missing_final_newline() {
         let fasta = b"\n>e\n>f\nACG\nT";
         let index = fai::Index::build(&fasta[..]).unwrap();
-        assert_eq!(
-            index.records()[0],
-            fai::Record {
-                name: b"e".to_vec(),
-                length: 0,
-                offset: 4,
-                line_bases: 0,
-                line_width: 0
-            }
-        );
+        assert_eq!(index.records().len(), 1);
+        assert!(index.get(b"e").is_none());
         let f = index.get(b"f").unwrap();
         assert_eq!((f.length, f.line_bases, f.line_width), (4, 3, 4));
         let mut r = IndexedReader::new(Cursor::new(&fasta[..]), index);
-        assert_eq!(query(&mut r, "e").unwrap(), b"");
         assert_eq!(query(&mut r, "f").unwrap(), b"ACGT");
 
         let fasta = b">a\nACGT\nACGT";

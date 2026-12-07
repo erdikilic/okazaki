@@ -15,8 +15,8 @@ use crate::record::Record;
 /// without their line terminators and are not otherwise validated.
 pub struct Reader<R> {
     inner: R,
-    line: Vec<u8>,
-    pending_header: Option<Vec<u8>>,
+    pending_header: Vec<u8>,
+    has_pending_header: bool,
     eof: bool,
 }
 
@@ -33,8 +33,8 @@ impl<R: BufRead> Reader<R> {
     pub fn new(inner: R) -> Self {
         Self {
             inner,
-            line: Vec::with_capacity(256),
-            pending_header: None,
+            pending_header: Vec::with_capacity(256),
+            has_pending_header: false,
             eof: false,
         }
     }
@@ -57,69 +57,192 @@ impl<R: BufRead> Reader<R> {
     pub fn read_record(&mut self, dst: &mut Record) -> io::Result<bool> {
         dst.clear();
 
-        // Find the header line if we don't already have one pending from the previous record.
-        let head = if let Some(h) = self.pending_header.take() {
-            h
+        if self.has_pending_header {
+            self.has_pending_header = false;
+            dst.head.extend_from_slice(&self.pending_header);
+            self.pending_header.clear();
         } else {
-            loop {
+            let mut pending_cr = false;
+            'find_header: loop {
                 if self.eof {
                     return Ok(false);
                 }
-                self.line.clear();
-                let n = self.inner.read_until(b'\n', &mut self.line)?;
-                if n == 0 {
+                let buf = match self.inner.fill_buf() {
+                    Ok(buf) => buf,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
+                if buf.is_empty() {
                     self.eof = true;
                     return Ok(false);
                 }
-                trim_line_end(&mut self.line);
-                if self.line.is_empty() {
-                    continue;
+                let mut pos = 0usize;
+                if pending_cr {
+                    pending_cr = false;
+                    if buf[0] == b'\n' {
+                        pos = 1;
+                    } else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "expected '>' at start of FASTA record, found 0x{:02x}",
+                                b'\r'
+                            ),
+                        ));
+                    }
                 }
-                if self.line[0] != b'>' {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "expected '>' at start of FASTA record, found 0x{:02x}",
-                            self.line[0]
-                        ),
-                    ));
+                while pos < buf.len() {
+                    let b = buf[pos];
+                    if b == b'\n' {
+                        pos += 1;
+                    } else if b == b'\r' {
+                        if pos + 1 < buf.len() {
+                            if buf[pos + 1] == b'\n' {
+                                pos += 2;
+                            } else {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "expected '>' at start of FASTA record, found 0x{:02x}",
+                                        b'\r'
+                                    ),
+                                ));
+                            }
+                        } else {
+                            pending_cr = true;
+                            pos += 1;
+                        }
+                    } else if b == b'>' {
+                        self.inner.consume(pos + 1);
+                        read_header_into(&mut self.inner, &mut self.eof, &mut dst.head)?;
+                        break 'find_header;
+                    } else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("expected '>' at start of FASTA record, found 0x{b:02x}"),
+                        ));
+                    }
                 }
-                break self.line[1..].to_vec();
+                self.inner.consume(pos);
             }
-        };
+        }
 
-        dst.head.extend_from_slice(&head);
-
-        // Read sequence lines until next '>' or EOF.
-        loop {
-            self.line.clear();
-            let n = self.inner.read_until(b'\n', &mut self.line)?;
-            if n == 0 {
+        // Scan sequence lines directly in `fill_buf()` until EOF or a `>` at a line start.
+        let mut at_line_start = true;
+        let mut pending_cr = false;
+        while !self.eof {
+            let buf = match self.inner.fill_buf() {
+                Ok(buf) => buf,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if buf.is_empty() {
                 self.eof = true;
                 break;
             }
-            trim_line_end(&mut self.line);
-            if self.line.is_empty() {
-                continue;
+            let mut start = 0usize;
+            if pending_cr {
+                pending_cr = false;
+                if buf[0] == b'\n' {
+                    start = 1;
+                    at_line_start = true;
+                } else {
+                    dst.sequence.push(b'\r');
+                    at_line_start = false;
+                }
             }
-            if self.line[0] == b'>' {
-                self.pending_header = Some(self.line[1..].to_vec());
+
+            let mut search = start;
+            let mut next_header = None;
+            while let Some(rel) = memchr::memchr(b'>', &buf[search..]) {
+                let gt = search + rel;
+                if (gt == start && at_line_start) || (gt > start && buf[gt - 1] == b'\n') {
+                    next_header = Some(gt);
+                    break;
+                }
+                search = gt + 1;
+            }
+
+            let seq_end = next_header.unwrap_or(buf.len());
+            let seq_slice = &buf[start..seq_end];
+            if !seq_slice.is_empty() {
+                dst.sequence.reserve(seq_slice.len());
+                let mut p = 0usize;
+                while let Some(rel) = memchr::memchr(b'\n', &seq_slice[p..]) {
+                    let nl = p + rel;
+                    let line = &seq_slice[p..nl];
+                    let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+                    if !trimmed.is_empty() {
+                        dst.sequence.extend_from_slice(trimmed);
+                    }
+                    p = nl + 1;
+                }
+                if p < seq_slice.len() {
+                    let rem = &seq_slice[p..];
+                    if let Some(stripped) = rem.strip_suffix(b"\r") {
+                        if !stripped.is_empty() {
+                            dst.sequence.extend_from_slice(stripped);
+                        }
+                        pending_cr = true;
+                    } else {
+                        dst.sequence.extend_from_slice(rem);
+                    }
+                    at_line_start = false;
+                } else {
+                    at_line_start = true;
+                }
+            }
+
+            if let Some(gt) = next_header {
+                self.inner.consume(gt + 1);
+                self.pending_header.clear();
+                read_header_into(&mut self.inner, &mut self.eof, &mut self.pending_header)?;
+                self.has_pending_header = true;
                 break;
             }
-            dst.sequence.extend_from_slice(&self.line);
+            let len = buf.len();
+            self.inner.consume(len);
         }
 
         Ok(true)
     }
 }
 
-#[inline]
-fn trim_line_end(line: &mut Vec<u8>) {
-    if line.last() == Some(&b'\n') {
-        line.pop();
-    }
-    if line.last() == Some(&b'\r') {
-        line.pop();
+/// Reads the remainder of a header line (after its leading `>`) into `dst`, stripping a trailing
+/// `\r\n`, `\n`, or EOF `\r`.
+fn read_header_into<R: BufRead>(
+    inner: &mut R,
+    eof: &mut bool,
+    dst: &mut Vec<u8>,
+) -> io::Result<()> {
+    loop {
+        let buf = match inner.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            *eof = true;
+            if dst.last() == Some(&b'\r') {
+                dst.pop();
+            }
+            return Ok(());
+        }
+        if let Some(nl) = memchr::memchr(b'\n', buf) {
+            let line = &buf[..nl];
+            if let Some(stripped) = line.strip_suffix(b"\r") {
+                dst.extend_from_slice(stripped);
+            } else if line.is_empty() && dst.last() == Some(&b'\r') {
+                dst.pop();
+            } else {
+                dst.extend_from_slice(line);
+            }
+            inner.consume(nl + 1);
+            return Ok(());
+        }
+        dst.extend_from_slice(buf);
+        let len = buf.len();
+        inner.consume(len);
     }
 }
 
@@ -146,7 +269,7 @@ impl Reader<Box<dyn BufRead + Send>> {
 const MAGIC_LEN: usize = 64;
 
 /// Buffer size of the reader over the input and over the decoder.
-const BUF_BYTES: usize = 1 << 16;
+const BUF_BYTES: usize = 256 * 1024;
 
 /// Builder for a [`Reader`] over plain, BGZF-compressed or gzip-compressed input, detected from
 /// its first bytes; [`Reader::from_path`] uses the defaults.
@@ -232,7 +355,7 @@ impl ReaderBuilder {
         let inner: Box<dyn BufRead + Send> = if bgzf {
             let mut bgzf = BgzfReader::new(stream);
             bgzf.set_require_eof_block(self.require_eof_block);
-            Box::new(BufReader::with_capacity(BUF_BYTES, bgzf))
+            Box::new(bgzf)
         } else if gzip {
             Box::new(BufReader::with_capacity(BUF_BYTES, gz::Reader::new(stream)))
         } else {
@@ -314,5 +437,141 @@ mod eof_block_tests {
             .unwrap();
         assert_eq!(lenient.len(), 2);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fill_buf_scanner_handles_edge_cases_across_chunk_boundaries() {
+        use std::io::{BufReader, Read};
+
+        struct Chunked<'a> {
+            data: &'a [u8],
+            pos: usize,
+            step: usize,
+        }
+
+        impl Read for Chunked<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let rem = self.data.len() - self.pos;
+                if rem == 0 {
+                    return Ok(0);
+                }
+                let n = rem.min(self.step).min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let input = b"\r\n\n>s1 a>b\r\nAC\r\n\r\nGT>N\r\n>empty\r\n>\nA\rG\n>tail_no_nl\nTT\r";
+        let expected: Vec<(&[u8], &[u8])> = vec![
+            (b"s1 a>b", b"ACGT>N"),
+            (b"empty", b""),
+            (b"", b"A\rG"),
+            (b"tail_no_nl", b"TT"),
+        ];
+
+        for step in [1, 2, 3, 4, 7, 13, 64] {
+            let buf_reader = BufReader::with_capacity(
+                step,
+                Chunked {
+                    data: input,
+                    pos: 0,
+                    step,
+                },
+            );
+            let mut reader = Reader::new(buf_reader);
+            let mut rec = crate::Record::default();
+            let mut got = Vec::new();
+            while reader.read_record(&mut rec).unwrap() {
+                got.push((rec.head.clone(), rec.sequence.clone()));
+            }
+            let got_refs: Vec<(&[u8], &[u8])> = got
+                .iter()
+                .map(|(h, s)| (h.as_slice(), s.as_slice()))
+                .collect();
+            assert_eq!(got_refs, expected, "step {step}");
+        }
+
+        // Trailing empty record without newline at EOF.
+        let mut reader = Reader::new(&b">a\nAC\n>last"[..]);
+        let recs: Vec<_> = reader
+            .records()
+            .map(|r| {
+                let r = r.unwrap();
+                (r.head, r.sequence)
+            })
+            .collect();
+        assert_eq!(
+            recs,
+            vec![(b"a".to_vec(), b"AC".to_vec()), (b"last".to_vec(), vec![])]
+        );
+
+        // Lone `\r` before text at start of input is rejected as invalid record start.
+        let mut reader = Reader::new(BufReader::with_capacity(
+            1,
+            Chunked {
+                data: b"\r>a\nAC\n",
+                pos: 0,
+                step: 1,
+            },
+        ));
+        let mut rec = crate::Record::default();
+        assert_eq!(
+            reader.read_record(&mut rec).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn reader_retries_interrupted_fill_buf() {
+        use std::io::BufRead;
+
+        struct InterruptingBufReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            step: usize,
+            interrupt_next: bool,
+        }
+
+        impl io::Read for InterruptingBufReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let avail = self.fill_buf()?;
+                let n = avail.len().min(buf.len());
+                buf[..n].copy_from_slice(&avail[..n]);
+                self.consume(n);
+                Ok(n)
+            }
+        }
+
+        impl BufRead for InterruptingBufReader<'_> {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                if self.interrupt_next {
+                    self.interrupt_next = false;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+                }
+                self.interrupt_next = true;
+                let end = (self.pos + self.step).min(self.data.len());
+                Ok(&self.data[self.pos..end])
+            }
+
+            fn consume(&mut self, amt: usize) {
+                self.pos = (self.pos + amt).min(self.data.len());
+            }
+        }
+
+        let input = b"\n>chr1 desc\r\nACGT\r\nTGCA\n>chr2\nGGGG\n";
+        let src = InterruptingBufReader {
+            data: input,
+            pos: 0,
+            step: 3,
+            interrupt_next: true,
+        };
+        let mut reader = Reader::new(src);
+        let recs: Vec<_> = reader.records().collect::<io::Result<_>>().unwrap();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].head, b"chr1 desc");
+        assert_eq!(recs[0].sequence, b"ACGTTGCA");
+        assert_eq!(recs[1].head, b"chr2");
+        assert_eq!(recs[1].sequence, b"GGGG");
     }
 }

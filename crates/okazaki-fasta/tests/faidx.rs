@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use flate2::write::GzEncoder;
 use okazaki_bgzf::{CompressionLevel, Writer as BgzfWriter, gzi};
-use okazaki_fasta::{IndexedReader, Region, fai};
+use okazaki_fasta::{IndexedReader, Region, SharedReference, fai};
 
 struct Rng(u64);
 
@@ -151,7 +151,8 @@ fn region_fetches_match_sequences_plain_and_bgzf() {
         let index = fai::Index::build(fasta.as_slice()).unwrap();
         let bgzf = bgzip(&fasta);
         let blocks = gzi::Index::build(bgzf.as_slice()).unwrap();
-        assert!(blocks.entries.len() >= 4);
+        // An entry per data block after the first.
+        assert!(blocks.entries.len() >= 3);
 
         let mut plain = IndexedReader::new(Cursor::new(&fasta), index.clone());
         let mut compressed = IndexedReader::new_bgzf(Cursor::new(&bgzf), index, blocks);
@@ -291,4 +292,98 @@ fn reader_decodes_gzip_members_with_zero_padding() {
         .find_map(Result::err)
         .unwrap();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn oversized_fai_extents_are_errors_not_aborts() {
+    let dir = TempDir::new("oversized");
+    let fasta = b">chr1\nAC\n";
+    let plain = dir.0.join("ref.fa");
+    std::fs::write(&plain, fasta).unwrap();
+    let compressed = dir.0.join("ref.fa.gz");
+    std::fs::write(&compressed, bgzip(fasta)).unwrap();
+    let eof = std::io::ErrorKind::UnexpectedEof;
+    // A 1 TiB line width, then a 1 Ti-base length with a valid line layout.
+    for fai in [
+        "chr1\t2\t6\t1\t1099511627776\n",
+        "chr1\t1099511627776\t6\t2\t3\n",
+    ] {
+        for path in [&plain, &compressed] {
+            let mut fai_path = path.clone().into_os_string();
+            fai_path.push(".fai");
+            std::fs::write(&fai_path, fai).unwrap();
+            let whole = Region::whole("chr1").unwrap();
+            let mut r = IndexedReader::from_path(path).unwrap();
+            assert_eq!(r.query(&whole).unwrap_err().kind(), eof, "{fai}");
+            let s = SharedReference::from_path(path).unwrap();
+            assert_eq!(s.fetch_region(&whole).unwrap_err().kind(), eof, "{fai}");
+            let s = SharedReference::from_path(path)
+                .unwrap()
+                .with_cache_bytes(0);
+            assert_eq!(s.fetch_region(&whole).unwrap_err().kind(), eof, "{fai}");
+            if fai.contains("\t1099511627776\n") {
+                assert_eq!(
+                    r.query(&"chr1:1-2".parse().unwrap()).unwrap_err().kind(),
+                    eof
+                );
+                assert_eq!(s.fetch("chr1", 1, 2).unwrap_err().kind(), eof);
+            } else {
+                assert_eq!(r.query(&"chr1:1-2".parse().unwrap()).unwrap(), b"AC");
+                assert_eq!(s.fetch("chr1", 1, 2).unwrap(), b"AC");
+            }
+        }
+    }
+}
+
+/// `.fai` text written by `samtools faidx` 1.24 for each input.
+const SAMTOOLS_FAIDX: &[(&[u8], &str)] = &[
+    (
+        b">chr1 first\nACGTA\nCGTAC\nGT\n>empty\n>chr2\nTTTT\n",
+        "chr1\t12\t12\t5\t6\nchr2\t4\t40\t4\t5\n",
+    ),
+    (b"> chr1 x\nACGT\nAC\n", "chr1\t6\t9\t4\t5\n"),
+    (b">chr1\nACGT\n>chr1\nGG\n", "chr1\t4\t6\t4\t5\n"),
+    (b">\nACGT\n", "\t4\t2\t4\t5\n"),
+    (b">  \nACGT\n", "\t4\t4\t4\t5\n"),
+    (b">a\x0bb c\nACGT\n", "a\t4\t7\t4\t5\n"),
+    (
+        b">a\nACGT\n>b\n\n>c\nGG\n",
+        "a\t4\t3\t4\t5\nc\t2\t15\t2\t3\n",
+    ),
+    (b">a\nAC\r\nAC\r\n", "a\t4\t3\t2\t4\n"),
+    (b">a\n>b\nAC\n", "b\t2\t6\t2\t3\n"),
+    (b">a\nACGT\n\n", "a\t4\t3\t4\t5\n"),
+    (b">a\n\n>b\nAC\n", "b\t2\t7\t2\t3\n"),
+    (b">a\n   \n>b\nAC\n", "a\t0\t3\t0\t4\nb\t2\t10\t2\t3\n"),
+    (b">a\n\r\n>b\nAC\n", "a\t0\t3\t0\t2\nb\t2\t8\t2\t3\n"),
+    (b">a\nACGT \nACGT \nAC\n", "a\t10\t3\t4\t6\n"),
+    (
+        b">a\r\nACGT\r\n\r\n>b\r\nAC\r\n",
+        "a\t4\t4\t4\t6\nb\t2\t16\t2\t4\n",
+    ),
+    (b">a\nACGT\n\r", "a\t4\t3\t4\t5\n"),
+    (b">a\nAC\x01\nAC\n", "a\t4\t3\t2\t4\n"),
+];
+
+#[test]
+fn fai_build_matches_samtools_faidx() {
+    for &(fasta, want) in SAMTOOLS_FAIDX {
+        let index = fai::Index::build(fasta).unwrap();
+        assert_eq!(
+            String::from_utf8(fai_text(&index)).unwrap(),
+            want,
+            "{}",
+            String::from_utf8_lossy(fasta)
+        );
+        assert_eq!(fai::Index::read(want.as_bytes()).unwrap(), index);
+    }
+    // Bases after trailing whitespace are read back without it.
+    let fasta = b">a\nACGT \nACGT \nAC\n";
+    let index = fai::Index::build(&fasta[..]).unwrap();
+    let mut r = IndexedReader::new(Cursor::new(&fasta[..]), index);
+    assert_eq!(
+        r.query(&Region::whole("a").unwrap()).unwrap(),
+        b"ACGTACGTAC"
+    );
+    assert_eq!(r.query(&"a:4-5".parse().unwrap()).unwrap(), b"TA");
 }
