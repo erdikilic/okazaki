@@ -41,7 +41,8 @@ enum EditOp {
 /// order.
 ///
 /// Core fields that are not replaced are copied unchanged, and so is `bin` unless the position,
-/// the CIGAR or a clip changes, in which case it is recomputed with [`reg2bin`]. Without
+/// the CIGAR, a clip, or the unmapped flag on a placed record changes, in which case it is
+/// recomputed with [`reg2bin`]. Without
 /// clipping or a new CIGAR, the CIGAR is copied verbatim, so SEQ/QUAL slicing is only accepted
 /// for records without CIGAR operations (or when the range covers the full read). Clipping
 /// rewrites the CIGAR, the alignment start and `bin`, and for hard clips SEQ and QUAL; it leaves
@@ -114,7 +115,8 @@ impl<'a> RecordEditor<'a> {
         self
     }
 
-    /// Replaces alignment flags.
+    /// Replaces alignment flags. If [`Flags::UNMAPPED`] changes on a placed record, `bin` is
+    /// recomputed.
     #[must_use]
     pub fn set_flags(mut self, flags: Flags) -> Self {
         self.new_flags = Some(flags);
@@ -417,45 +419,63 @@ impl<'a> RecordEditor<'a> {
             .mate_alignment_start
             .map(|p| to_i32(position(p), "mate alignment start"))
             .transpose()?;
+        let effective_flags = self.new_flags.unwrap_or_else(|| src.flags());
+        let unmapped_changed = self
+            .new_flags
+            .is_some_and(|f| f.is_unmapped() != src.flags().is_unmapped());
         let (pos, bin, n_cigar_op) = match &clip {
             // `plan_clip` bounds the operation count by `u16::MAX`.
-            Some(plan) => (
-                Some(plan.pos),
-                Some(plan.bin),
-                Some(plan.cigar.len() as u16),
-            ),
-            None if core.alignment_start.is_some() || core.cigar.is_some() => {
+            Some(plan) => {
+                let bin = if effective_flags.is_unmapped() {
+                    reg2bin(plan.pos, plan.pos + 1)
+                } else {
+                    plan.bin
+                };
+                (Some(plan.pos), Some(bin), Some(plan.cigar.len() as u16))
+            },
+            None if core.alignment_start.is_some()
+                || core.cigar.is_some()
+                || (unmapped_changed && src.raw_alignment_start() >= 0) =>
+            {
                 let pos = match core.alignment_start {
                     Some(p) => to_i32(position(p), "alignment start")?,
                     None => src.raw_alignment_start(),
                 };
-                let ref_span: u64 = match &core.cigar {
-                    Some(cigar) => cigar
-                        .iter()
-                        .filter(|op| op.kind().consumes_reference())
-                        .map(|op| u64::from(op.len()))
-                        .sum(),
-                    // The inline CIGAR, including a `CG` placeholder, spans the full alignment.
-                    None => src
-                        .raw_cigar()
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|&w| CigarOp::from_bam_u32(u32::from_le_bytes(w)))
-                        .filter(|op| {
-                            op.as_ref()
-                                .map_or(true, |op| op.kind().consumes_reference())
-                        })
-                        .map(|op| op.map(|op| u64::from(op.len())))
-                        .sum::<io::Result<u64>>()?,
-                };
                 let bin = if pos < 0 {
                     UNMAPPED_BIN
                 } else {
-                    let end = i64::from(pos) + ref_span.max(1) as i64;
-                    let end = i32::try_from(end).map_err(|_| {
-                        invalid("alignment end exceeds the BAM coordinate limit (i32::MAX)")
-                    })?;
+                    let effective_span = if effective_flags.is_unmapped() {
+                        1u64
+                    } else {
+                        let ref_span: u64 = match &core.cigar {
+                            Some(cigar) => cigar
+                                .iter()
+                                .filter(|op| op.kind().consumes_reference())
+                                .map(|op| u64::from(op.len()))
+                                .sum(),
+                            // The inline CIGAR, including a `CG` placeholder, spans the full
+                            // alignment.
+                            None => src
+                                .raw_cigar()
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|&w| CigarOp::from_bam_u32(u32::from_le_bytes(w)))
+                                .filter(|op| {
+                                    op.as_ref()
+                                        .map_or(true, |op| op.kind().consumes_reference())
+                                })
+                                .map(|op| op.map(|op| u64::from(op.len())))
+                                .sum::<io::Result<u64>>()?,
+                        };
+                        ref_span.max(1)
+                    };
+                    let end = i64::from(pos)
+                        .checked_add(i64::try_from(effective_span).unwrap_or(i64::MAX))
+                        .and_then(|v| i32::try_from(v).ok())
+                        .ok_or_else(|| {
+                            invalid("alignment end exceeds the BAM coordinate limit (i32::MAX)")
+                        })?;
                     reg2bin(pos, end)
                 };
                 // The operation count is checked against `u16::MAX` above.

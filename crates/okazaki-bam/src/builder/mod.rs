@@ -271,7 +271,9 @@ impl RecordBuilder {
     /// Returns [`io::ErrorKind::InvalidInput`] if the name is empty or longer than 254 bytes,
     /// if QUAL is non-empty and its length differs from SEQ, if the reference index, mate
     /// reference index, alignment start, mate alignment start or alignment end exceeds
-    /// `i32::MAX`, or if SEQ is longer than `u32::MAX`.
+    /// `i32::MAX`, if SEQ is longer than `u32::MAX`, or if the CIGAR has more than 65,535
+    /// operations while `self` already contains a `CG` auxiliary field or its reference span
+    /// exceeds [`CigarOp::MAX_LEN`].
     /// Returns an error if a CIGAR operation length or an auxiliary value cannot be encoded. On
     /// error `dst` may contain a partially encoded record.
     pub fn encode_into(&self, dst: &mut Vec<u8>) -> io::Result<()> {
@@ -298,16 +300,23 @@ impl RecordBuilder {
         let mate_reference_id = bam_i32(self.mate_reference_id, "mate reference index")?;
         let pos = bam_i32(self.pos, "alignment start")?;
         let mate_pos = bam_i32(self.mate_pos, "mate alignment start")?;
+        let effective_span = if self.flags.is_unmapped() {
+            1u64
+        } else {
+            ref_span.max(1)
+        };
         let bin = if pos < 0 {
             UNMAPPED_BIN
         } else {
-            let end = i64::from(pos) + ref_span.max(1) as i64;
-            let end = i32::try_from(end).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "alignment end exceeds the BAM coordinate limit (i32::MAX)",
-                )
-            })?;
+            let end = i64::from(pos)
+                .checked_add(i64::try_from(effective_span).unwrap_or(i64::MAX))
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "alignment end exceeds the BAM coordinate limit (i32::MAX)",
+                    )
+                })?;
             reg2bin(pos, end)
         };
 
@@ -321,6 +330,26 @@ impl RecordBuilder {
         let l_read_name = (self.name.len() + 1) as u8;
         let l_seq = u32::try_from(self.sequence.len())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+        let long_cigar_placeholder = if long_cigar {
+            if self.aux.iter().any(|(tag, _)| *tag == Tag::CIGAR_OVERFLOW) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot supply a CG aux field when CIGAR has more than 65535 operations",
+                ));
+            }
+            let s_op = CigarOp::new(CigarKind::SoftClip, l_seq).to_bam_u32()?;
+            let ref_span_u32 = u32::try_from(ref_span).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "long CIGAR reference span exceeds 28-bit BAM limit",
+                )
+            })?;
+            let n_op = CigarOp::new(CigarKind::Skip, ref_span_u32).to_bam_u32()?;
+            Some((s_op, n_op))
+        } else {
+            None
+        };
 
         dst.extend_from_slice(&reference_id.to_le_bytes());
         dst.extend_from_slice(&pos.to_le_bytes());
@@ -336,10 +365,7 @@ impl RecordBuilder {
         dst.extend_from_slice(&self.name);
         dst.push(0);
 
-        if long_cigar {
-            let s_op = CigarOp::new(CigarKind::SoftClip, l_seq).to_bam_u32()?;
-            // `ref_span` fits in `i32` after the alignment-end check above.
-            let n_op = CigarOp::new(CigarKind::Skip, ref_span as u32).to_bam_u32()?;
+        if let Some((s_op, n_op)) = long_cigar_placeholder {
             dst.extend_from_slice(&s_op.to_le_bytes());
             dst.extend_from_slice(&n_op.to_le_bytes());
         } else {

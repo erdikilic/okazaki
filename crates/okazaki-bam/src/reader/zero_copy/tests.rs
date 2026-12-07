@@ -360,3 +360,48 @@ fn truncated_final_record_is_unexpected_eof() {
     assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), 90);
     assert_eq!(err.unwrap().0, io::ErrorKind::UnexpectedEof);
 }
+
+#[test]
+fn corrupt_block_size_is_bounded_by_max_seam_bytes() {
+    let (mut data, starts) = stream((0..150).map(|i| record(&format!("r{i}"), 70, None)));
+    // Inflate record 10's `block_size` far past the remaining stream while keeping enough
+    // trailing bytes across batches to trip a 2 KiB seam limit.
+    data[starts[10] + 3] = 0x40;
+    let bgzf = bgzf_with_cuts(&data, &[starts[1], starts[20], starts[60], starts[100]]);
+
+    for mode in [Mode::Off, Mode::Builder, Mode::Late] {
+        let mut builder = ReaderBuilder::new()
+            .set_worker_count(NonZeroUsize::new(2).unwrap())
+            .set_blocks_per_batch(1);
+        if matches!(mode, Mode::Builder) {
+            builder = builder.set_batch_scanner(Arc::new(spec_walk));
+        }
+        let mut reader =
+            Reader::from_decompressed(builder.build_from_reader(Cursor::new(bgzf.clone())));
+        reader.read_header().unwrap();
+        let (mut bgzf_r, rem) = reader.into_inner().into_batch_reader_with_remainder();
+        let use_marks = match mode {
+            Mode::Off => false,
+            Mode::Builder => true,
+            Mode::Late => bgzf_r.set_batch_scanner(Arc::new(spec_walk)).is_ok(),
+        };
+        let mut splitter = Splitter::new(rem, use_marks).with_max_seam_bytes(2048);
+        let mut err = splitter.take_initial().err();
+        while err.is_none() {
+            match bgzf_r.next_owned_batch().unwrap() {
+                Some(owned) => {
+                    if let Err(e) = splitter.split(owned) {
+                        err = Some(e);
+                    }
+                },
+                None => break,
+            }
+        }
+        let err = err.expect("expected InvalidData when seam limit is exceeded");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{mode:?}: {err}");
+        assert!(
+            err.to_string().contains("maximum seam size"),
+            "{mode:?}: {err}"
+        );
+    }
+}

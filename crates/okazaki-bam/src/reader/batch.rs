@@ -126,11 +126,12 @@ impl<R: BufRead> Reader<R> {
     /// (at least 64 KiB), filled with [`Reader::read_batch`].
     ///
     /// Each item allocates a fresh batch, so batches can be moved to other threads. The
-    /// iterator yields `Err` when reading fails.
+    /// iterator yields `Err` when reading fails and terminates on the following call.
     pub fn batches(&mut self, target_bytes: usize) -> BatchIter<'_, R> {
         BatchIter {
             reader: self,
             target_bytes: target_bytes.max(64 * 1024),
+            done: false,
         }
     }
 
@@ -177,22 +178,70 @@ impl<R: BufRead> Reader<R> {
     where
         F: Fn(&RecordBatch) -> io::Result<()> + Sync,
     {
+        /// Returns a batch to the recycle channel on task exit and signals abort on unwind.
+        struct RecycleGuard<'a> {
+            batch: Option<RecordBatch>,
+            tx: crossbeam_channel::Sender<RecordBatch>,
+            aborted: &'a AtomicBool,
+        }
+
+        impl Drop for RecycleGuard<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.aborted.store(true, Ordering::Relaxed);
+                }
+                if let Some(batch) = self.batch.take() {
+                    let _ = self.tx.send(batch);
+                }
+            }
+        }
+
         let target = target_bytes.max(64 * 1024);
         let workers = pool.current_num_threads().max(1);
         let inflight = (workers * 2).max(2);
+        // Preallocate at most 64 MiB per batch; `read_batch` grows a batch on demand, so a huge
+        // target such as `usize::MAX` (one batch for everything) does not fail up front.
+        let batch_cap = target.min(64 << 20).saturating_add(64 << 10);
         let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<RecordBatch>(inflight);
         for _ in 0..inflight {
-            let _ = recycle_tx.send(RecordBatch::with_capacity(target + (64 << 10), 256));
+            let _ = recycle_tx.send(RecordBatch::with_capacity(batch_cap, 256));
         }
 
         let aborted = AtomicBool::new(false);
         let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+        let on_pool = pool.current_thread_index().is_some();
 
         pool.in_place_scope(|s| {
             while !aborted.load(Ordering::Relaxed) {
-                let Ok(mut batch) = recycle_rx.recv() else {
+                let batch = if on_pool {
+                    // The calling thread is a worker of `pool`: drive pending tasks while waiting
+                    // for a recycled batch so a small or single-threaded pool cannot deadlock.
+                    loop {
+                        match recycle_rx.try_recv() {
+                            Ok(b) => break Some(b),
+                            Err(crossbeam_channel::TryRecvError::Disconnected) => break None,
+                            Err(crossbeam_channel::TryRecvError::Empty) => {
+                                if aborted.load(Ordering::Relaxed) {
+                                    break None;
+                                }
+                                if pool.yield_now() != Some(rayon::Yield::Executed)
+                                    && let Ok(b) = recycle_rx
+                                        .recv_timeout(std::time::Duration::from_micros(200))
+                                {
+                                    break Some(b);
+                                }
+                            },
+                        }
+                    }
+                } else {
+                    recycle_rx.recv().ok()
+                };
+                let Some(mut batch) = batch else {
                     break;
                 };
+                if aborted.load(Ordering::Relaxed) {
+                    break;
+                }
                 match self.read_batch(&mut batch, target) {
                     Ok(0) => break,
                     Ok(_) => {
@@ -201,21 +250,29 @@ impl<R: BufRead> Reader<R> {
                         let ab_ref = &aborted;
                         let err_ref = &first_err;
                         s.spawn(move |_| {
+                            let guard = RecycleGuard {
+                                batch: Some(batch),
+                                tx,
+                                aborted: ab_ref,
+                            };
                             if !ab_ref.load(Ordering::Relaxed)
-                                && let Err(e) = f_ref(&batch)
+                                && let Err(e) = f_ref(guard.batch.as_ref().unwrap())
                             {
                                 ab_ref.store(true, Ordering::Relaxed);
-                                let mut slot = err_ref.lock().unwrap();
+                                let mut slot = err_ref
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 if slot.is_none() {
                                     *slot = Some(e);
                                 }
                             }
-                            let _ = tx.send(batch);
                         });
                     },
                     Err(e) => {
                         aborted.store(true, Ordering::Relaxed);
-                        let mut slot = first_err.lock().unwrap();
+                        let mut slot = first_err
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if slot.is_none() {
                             *slot = Some(e);
                         }
@@ -225,7 +282,10 @@ impl<R: BufRead> Reader<R> {
             }
         });
 
-        if let Some(e) = first_err.into_inner().unwrap() {
+        if let Some(e) = first_err
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
             return Err(e);
         }
         Ok(())
@@ -239,17 +299,30 @@ impl<R: BufRead> Reader<R> {
 pub struct BatchIter<'a, R> {
     reader: &'a mut Reader<R>,
     target_bytes: usize,
+    done: bool,
 }
 
 impl<R: BufRead> Iterator for BatchIter<'_, R> {
     type Item = io::Result<RecordBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut batch = RecordBatch::with_capacity(self.target_bytes + (64 << 10), 256);
+        if self.done {
+            return None;
+        }
+        let mut batch = RecordBatch::with_capacity(
+            self.target_bytes.min(64 << 20).saturating_add(64 << 10),
+            256,
+        );
         match self.reader.read_batch(&mut batch, self.target_bytes) {
-            Ok(0) => None,
+            Ok(0) => {
+                self.done = true;
+                None
+            },
             Ok(_) => Some(Ok(batch)),
-            Err(e) => Some(Err(e)),
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            },
         }
     }
 }

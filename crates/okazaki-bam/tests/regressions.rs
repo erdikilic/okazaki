@@ -464,3 +464,431 @@ fn write_header_rejects_reference_lengths_outside_sam_range() {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
     }
 }
+
+#[test]
+fn par_for_each_batch_on_pool_propagates_callback_panic() {
+    let header = coordinate_header(1_000_000);
+    let rec = mapped("r", 100, 10);
+    // Exceed 4 batches of 64 KiB so the producer blocks waiting on recycled batches.
+    let n_recs = 6_000;
+    let mut raw = Vec::new();
+    write_header(&mut raw, &header).unwrap();
+    for _ in 0..n_recs {
+        raw.extend_from_slice(&(rec.as_bytes().len() as u32).to_le_bytes());
+        raw.extend_from_slice(rec.as_bytes());
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let mut rdr = Reader::from_decompressed(Cursor::new(&raw));
+    rdr.read_header().unwrap();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = rdr.par_for_each_batch_on_pool(&pool, 64 * 1024, |_batch| {
+            panic!("boom in batch callback");
+        });
+    }));
+    assert!(res.is_err());
+}
+
+#[test]
+fn par_for_each_batch_on_pool_works_from_inside_single_thread_pool() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let header = coordinate_header(1_000_000);
+    let rec = mapped("r", 100, 10);
+    let n_recs = 5_000;
+    let mut raw = Vec::new();
+    write_header(&mut raw, &header).unwrap();
+    for _ in 0..n_recs {
+        raw.extend_from_slice(&(rec.as_bytes().len() as u32).to_le_bytes());
+        raw.extend_from_slice(rec.as_bytes());
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let count = AtomicUsize::new(0);
+    pool.install(|| {
+        let mut rdr = Reader::from_decompressed(Cursor::new(&raw));
+        rdr.read_header().unwrap();
+        rdr.par_for_each_batch_on_pool(&pool, 64 * 1024, |batch| {
+            count.fetch_add(batch.len(), Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+    });
+    assert_eq!(count.load(Ordering::Relaxed), n_recs);
+
+    let panicked = pool.install(|| {
+        let mut rdr = Reader::from_decompressed(Cursor::new(&raw));
+        rdr.read_header().unwrap();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = rdr.par_for_each_batch_on_pool(&pool, 64 * 1024, |_batch| {
+                panic!("boom on 1-thread pool");
+            });
+        }))
+        .is_err()
+    });
+    assert!(panicked);
+}
+
+#[test]
+fn bai_reg2bins_clamps_negative_and_past_max_intervals() {
+    use okazaki_bam::bai::reg2bins;
+
+    assert!(reg2bins(-10, -5).is_empty());
+    assert!(reg2bins(-10, 0).is_empty());
+    assert!(reg2bins(i32::MIN, 0).is_empty());
+    assert!(reg2bins(BAI_MAX_POS as i32, i32::MAX).is_empty());
+    assert_eq!(reg2bins(-10, 1), reg2bins(0, 1));
+}
+
+#[test]
+fn bai_read_distinguishes_clean_eof_from_truncated_tail_and_retries_eintr() {
+    struct InterruptingReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        interrupt_next: bool,
+    }
+
+    impl Read for InterruptingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.interrupt_next = !self.interrupt_next;
+            if self.interrupt_next {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "retry"));
+            }
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(3).min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    // Minimal valid BAI with 0 references and no trailing n_no_coor.
+    let base = [b'B', b'A', b'I', 1, 0, 0, 0, 0];
+    let idx = BaiIndex::read(&mut Cursor::new(&base)).unwrap();
+    assert_eq!(idx.unplaced_unmapped_count, None);
+
+    for extra in 1..=7 {
+        let mut bytes = base.to_vec();
+        bytes.extend(std::iter::repeat_n(0u8, extra));
+        let err = BaiIndex::read(&mut Cursor::new(&bytes)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "extra={extra}");
+    }
+
+    let mut with_tail = base.to_vec();
+    with_tail.extend_from_slice(&42u64.to_le_bytes());
+    let mut reader = InterruptingReader {
+        data: &with_tail,
+        pos: 0,
+        interrupt_next: false,
+    };
+    let idx = BaiIndex::read(&mut reader).unwrap();
+    assert_eq!(idx.unplaced_unmapped_count, Some(42));
+}
+
+#[test]
+fn clip_rejects_i32_overflow_two_op_cg_and_zero_length_only_remaining() {
+    use okazaki_bam::ClipMode;
+    use okazaki_sam::{AuxArrayBuf, AuxValueBuf, Tag};
+
+    // 1. Overhanging record near i32::MAX must return InvalidInput rather than wrap.
+    let rec = RecordBuilder::new()
+        .set_name("edge")
+        .set_flags(Flags::empty())
+        .set_reference_id(Some(0))
+        .set_alignment_start(Some(1))
+        .set_cigar(vec![CigarOp::new(CigarKind::Match, 20)])
+        .set_sequence(vec![b'A'; 20])
+        .build()
+        .unwrap();
+    let mut raw = rec.as_bytes().to_vec();
+    raw[4..8].copy_from_slice(&(i32::MAX - 5).to_le_bytes());
+    let edge = Record::from_bytes(raw).unwrap();
+    for n in [2u32, 10] {
+        let err = RecordEditor::new(edge.as_ref())
+            .clip_alignment_start(n, ClipMode::Soft)
+            .encode_body_into(&mut Vec::new())
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "n={n}");
+    }
+
+    // 2. A 2-op CIGAR stored in a CG tag must still be rejected by clipping.
+    let cg_words = vec![
+        CigarOp::new(CigarKind::Match, 5).to_bam_u32().unwrap(),
+        CigarOp::new(CigarKind::Match, 5).to_bam_u32().unwrap(),
+    ];
+    let cg_rec = RecordBuilder::new()
+        .set_name("cg2")
+        .set_flags(Flags::empty())
+        .set_reference_id(Some(0))
+        .set_alignment_start(Some(10))
+        .set_cigar(vec![
+            CigarOp::new(CigarKind::SoftClip, 10),
+            CigarOp::new(CigarKind::Skip, 10),
+        ])
+        .set_sequence(vec![b'A'; 10])
+        .push_aux(
+            Tag::CIGAR_OVERFLOW,
+            AuxValueBuf::Array(AuxArrayBuf::UInt32(cg_words)),
+        )
+        .build()
+        .unwrap();
+    assert_eq!(cg_rec.as_ref().n_cigar_op(), 2);
+    assert_eq!(cg_rec.as_ref().cigar().unwrap().len(), 2);
+    let err = RecordEditor::new(cg_rec.as_ref())
+        .clip_alignment_start(1, ClipMode::Soft)
+        .encode_body_into(&mut Vec::new())
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // 3. Zero-length M ops do not count as remaining aligned bases and are skipped at boundary.
+    let trailing_zero = RecordBuilder::new()
+        .set_name("z0")
+        .set_flags(Flags::empty())
+        .set_reference_id(Some(0))
+        .set_alignment_start(Some(10))
+        .set_cigar(vec![
+            CigarOp::new(CigarKind::Match, 10),
+            CigarOp::new(CigarKind::Match, 0),
+        ])
+        .set_sequence(vec![b'A'; 10])
+        .build()
+        .unwrap();
+    let err = RecordEditor::new(trailing_zero.as_ref())
+        .clip_alignment_start(10, ClipMode::Soft)
+        .encode_body_into(&mut Vec::new())
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    let boundary_zero = RecordBuilder::new()
+        .set_name("z1")
+        .set_flags(Flags::empty())
+        .set_reference_id(Some(0))
+        .set_alignment_start(Some(10))
+        .set_cigar(vec![
+            CigarOp::new(CigarKind::Match, 5),
+            CigarOp::new(CigarKind::Match, 0),
+            CigarOp::new(CigarKind::Insertion, 5),
+            CigarOp::new(CigarKind::Match, 5),
+        ])
+        .set_sequence(vec![b'A'; 15])
+        .build()
+        .unwrap();
+    let mut dst = Vec::new();
+    RecordEditor::new(boundary_zero.as_ref())
+        .clip_alignment_start(5, ClipMode::Soft)
+        .encode_body_into(&mut dst)
+        .unwrap();
+    let clipped = Record::from_bytes(dst).unwrap();
+    let ops: Vec<_> = clipped
+        .as_ref()
+        .cigar()
+        .unwrap()
+        .iter()
+        .map(io::Result::unwrap)
+        .collect();
+    assert_eq!(
+        ops,
+        vec![
+            CigarOp::new(CigarKind::SoftClip, 10),
+            CigarOp::new(CigarKind::Match, 5),
+        ]
+    );
+}
+
+#[test]
+fn builder_rejects_long_cigar_duplicate_cg_and_ref_span_overflow() {
+    use okazaki_sam::{AuxValueBuf, Tag};
+
+    let n_ops = 65_536usize;
+    let cigar = vec![CigarOp::new(CigarKind::Match, 1); n_ops];
+    let mut dst = b"keep".to_vec();
+    let err = RecordBuilder::new()
+        .set_name("dup_cg")
+        .set_flags(Flags::empty())
+        .set_reference_id(Some(0))
+        .set_alignment_start(Some(1))
+        .set_cigar(cigar)
+        .set_sequence(vec![b'A'; n_ops])
+        .push_aux(Tag::CIGAR_OVERFLOW, AuxValueBuf::UInt8(1))
+        .encode_into(&mut dst)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(dst, b"keep");
+
+    // Total ref_span = 65536 * 65536 = 2^32, which would wrap to 0 if cast with `as u32`.
+    let huge_span_cigar = vec![CigarOp::new(CigarKind::Skip, 65_536); 65_536];
+    let err = RecordBuilder::new()
+        .set_name("huge_span")
+        .set_flags(Flags::UNMAPPED)
+        .set_cigar(huge_span_cigar)
+        .build()
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn unmapped_placed_bin_uses_span_one_in_builder_and_editor() {
+    use okazaki_bam::reg2bin;
+
+    // Position 16000 (0-based) with 1000M spans [16000, 17000), crossing the 16384 window
+    // boundary, so mapped bin (585) differs from unmapped placed bin (4681).
+    let mapped_bin = reg2bin(16_000, 17_000);
+    let unmapped_placed_bin = reg2bin(16_000, 16_001);
+    assert_ne!(mapped_bin, unmapped_placed_bin);
+
+    let unmapped_rec = RecordBuilder::new()
+        .set_name("u")
+        .set_flags(Flags::UNMAPPED)
+        .set_reference_id(Some(0))
+        .set_alignment_start(Some(16_001))
+        .set_cigar(vec![CigarOp::new(CigarKind::Match, 1000)])
+        .set_sequence(vec![b'A'; 1000])
+        .build()
+        .unwrap();
+    assert_eq!(unmapped_rec.as_ref().bin(), unmapped_placed_bin);
+
+    // Editing a mapped record to set Flags::UNMAPPED updates bin to span 1.
+    let mapped_rec = RecordBuilder::new()
+        .set_name("m")
+        .set_flags(Flags::empty())
+        .set_reference_id(Some(0))
+        .set_alignment_start(Some(16_001))
+        .set_cigar(vec![CigarOp::new(CigarKind::Match, 1000)])
+        .set_sequence(vec![b'A'; 1000])
+        .build()
+        .unwrap();
+    assert_eq!(mapped_rec.as_ref().bin(), mapped_bin);
+
+    let flipped_unmapped = edited(&mapped_rec, |e| e.set_flags(Flags::UNMAPPED));
+    assert_eq!(flipped_unmapped.as_ref().bin(), unmapped_placed_bin);
+
+    // Flipping back to mapped restores the CIGAR-span bin.
+    let flipped_mapped = edited(&flipped_unmapped, |e| e.set_flags(Flags::empty()));
+    assert_eq!(flipped_mapped.as_ref().bin(), mapped_bin);
+
+    // Moving an unmapped placed record preserves span-1 binning.
+    let moved_unmapped = edited(&unmapped_rec, |e| e.set_alignment_start(Some(16_001)));
+    assert_eq!(moved_unmapped.as_ref().bin(), unmapped_placed_bin);
+}
+
+#[test]
+fn read_header_validates_binary_reference_lengths() {
+    let make_raw_header = |l_ref: u32| {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"BAM\x01");
+        b.extend_from_slice(&0u32.to_le_bytes()); // l_text
+        b.extend_from_slice(&1u32.to_le_bytes()); // n_ref
+        b.extend_from_slice(&5u32.to_le_bytes()); // l_name ("chr1\0")
+        b.extend_from_slice(b"chr1\0");
+        b.extend_from_slice(&l_ref.to_le_bytes());
+        b
+    };
+
+    for bad in [0u32, 1 << 31, u32::MAX] {
+        let raw = make_raw_header(bad);
+        let err = read_header(&mut Cursor::new(&raw)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "l_ref={bad}");
+    }
+
+    let ok_raw = make_raw_header(i32::MAX as u32);
+    let h = read_header(&mut Cursor::new(&ok_raw)).unwrap();
+    assert_eq!(h.references()[0].length, i32::MAX as u32);
+}
+
+#[test]
+fn reader_bufread_retries_eintr_and_batch_iter_terminates_after_error() {
+    use std::io::BufRead;
+
+    struct InterruptingBufRead<'a> {
+        data: &'a [u8],
+        pos: usize,
+        interrupt_next: bool,
+    }
+
+    impl Read for InterruptingBufRead<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let avail = self.fill_buf()?;
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    impl BufRead for InterruptingBufRead<'_> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            self.interrupt_next = !self.interrupt_next;
+            if self.interrupt_next {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "retry"));
+            }
+            let end = (self.pos + 7).min(self.data.len());
+            Ok(&self.data[self.pos..end])
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.pos += amt;
+        }
+    }
+
+    let header = coordinate_header(1_000_000);
+    let recs = [mapped("r1", 100, 10), mapped("r2", 200, 10)];
+    let mut raw = Vec::new();
+    write_header(&mut raw, &header).unwrap();
+    for r in &recs {
+        raw.extend_from_slice(&(r.as_bytes().len() as u32).to_le_bytes());
+        raw.extend_from_slice(r.as_bytes());
+    }
+
+    let mut rdr = Reader::from_decompressed(InterruptingBufRead {
+        data: &raw,
+        pos: 0,
+        interrupt_next: false,
+    });
+    rdr.read_header().unwrap();
+    let mut batch = okazaki_bam::RecordBatch::default();
+    let n = rdr.read_batch(&mut batch, 64 * 1024).unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(rdr.read_batch(&mut batch, 64 * 1024).unwrap(), 0);
+
+    // BatchIter stops after yielding an error even when more bytes follow.
+    let mut bad_stream = Vec::new();
+    write_header(&mut bad_stream, &header).unwrap();
+    let mut corrupt = recs[0].as_bytes()[..40].to_vec();
+    corrupt[8] = 200; // invalid l_read_name
+    bad_stream.extend_from_slice(&(corrupt.len() as u32).to_le_bytes());
+    bad_stream.extend_from_slice(&corrupt);
+    bad_stream.extend_from_slice(&(recs[1].as_bytes().len() as u32).to_le_bytes());
+    bad_stream.extend_from_slice(recs[1].as_bytes());
+
+    let mut rdr = Reader::from_decompressed(Cursor::new(&bad_stream));
+    rdr.read_header().unwrap();
+    let mut iter = rdr.batches(64 * 1024);
+    assert_eq!(
+        iter.next().unwrap().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(iter.next().is_none());
+    assert!(iter.next().is_none());
+}
+
+#[test]
+fn write_framed_bytes_indexed_rejects_oversized_block_size() {
+    use okazaki_bam::{IndexFormat, WriterBuilder};
+
+    let header = coordinate_header(1_000_000);
+    let mut w = WriterBuilder::new()
+        .set_index_format(IndexFormat::Bai)
+        .build_from_writer(Vec::new())
+        .unwrap();
+    w.write_header(&header).unwrap();
+    let err = w.write_framed_bytes(&u32::MAX.to_le_bytes()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+}

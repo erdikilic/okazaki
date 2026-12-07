@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.1 - 2026-12-07
+
+### Fixed
+
+  * Deadlock when called inside a Rayon pool; binning wraparound at the BAI maximum position.
+  * Index building retries `EINTR`.
+  * Batch preallocation is capped at 64 MiB and the zero-copy seam buffer at 256 MiB, so corrupt
+    or huge sizes no longer panic or grow without bound.
+
 ## 0.1.0 - 2026-12-02
 
 Initial release.

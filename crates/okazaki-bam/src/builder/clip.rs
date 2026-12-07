@@ -53,6 +53,10 @@ fn clip_leading(ops: &[CigarOp], n: u32, mode: ClipMode) -> io::Result<LeadingCl
     let mut split: Option<CigarOp> = None;
     while let Some(&op) = ops.get(i) {
         let len = u64::from(op.len());
+        if len == 0 {
+            i += 1;
+            continue;
+        }
         match op.kind() {
             CigarKind::Match | CigarKind::SequenceMatch | CigarKind::SequenceMismatch => {
                 if remaining == 0 {
@@ -85,10 +89,11 @@ fn clip_leading(ops: &[CigarOp], n: u32, mode: ClipMode) -> io::Result<LeadingCl
 
     let rest = split.iter().chain(&ops[i..]);
     if !rest.clone().any(|op| {
-        matches!(
-            op.kind(),
-            CigarKind::Match | CigarKind::SequenceMatch | CigarKind::SequenceMismatch
-        )
+        !op.is_empty()
+            && matches!(
+                op.kind(),
+                CigarKind::Match | CigarKind::SequenceMatch | CigarKind::SequenceMismatch
+            )
     }) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -152,14 +157,14 @@ impl RecordEditor<'_> {
         if self.seq_range.is_some() {
             return Err(invalid("clipping cannot be combined with slicing SEQ/QUAL"));
         }
-        let cigar = src.cigar()?;
-        if cigar.is_empty() {
-            return Err(invalid("cannot clip a record without CIGAR operations"));
-        }
-        if cigar.len() != usize::from(src.n_cigar_op()) {
+        let (cigar, cigar_in_aux) = src.resolve_cigar()?;
+        if cigar_in_aux {
             return Err(invalid(
                 "cannot clip a record whose CIGAR is stored in a CG tag",
             ));
+        }
+        if cigar.is_empty() {
+            return Err(invalid("cannot clip a record without CIGAR operations"));
         }
         let mut ops = cigar.iter().collect::<io::Result<Vec<_>>>()?;
         let seq_len = src.sequence_len();
@@ -196,9 +201,15 @@ impl RecordEditor<'_> {
             .filter(|op| op.kind().consumes_reference())
             .map(|op| u64::from(op.len()))
             .sum();
-        // The clipped alignment lies within the original one, so both bounds fit in `i32`.
-        let new_pos = new_pos as i32;
-        let end = (i64::from(new_pos) + ref_span.max(1) as i64) as i32;
+        let new_pos = i32::try_from(new_pos).map_err(|_| {
+            invalid("clipped alignment start exceeds the BAM coordinate limit (i32::MAX)")
+        })?;
+        let end = i64::from(new_pos)
+            .checked_add(i64::try_from(ref_span.max(1)).unwrap_or(i64::MAX))
+            .and_then(|v| i32::try_from(v).ok())
+            .ok_or_else(|| {
+                invalid("clipped alignment end exceeds the BAM coordinate limit (i32::MAX)")
+            })?;
         let (seq_start, seq_end) = if seq_len == 0 {
             (0, 0)
         } else {

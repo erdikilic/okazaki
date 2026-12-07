@@ -42,8 +42,9 @@ const FILE_BUF_CAPACITY: usize = 1 << 20;
 /// # Errors
 ///
 /// Returns [`io::ErrorKind::InvalidData`] if the magic number is wrong, a reference name has
-/// length 0 or appears twice, [`io::ErrorKind::UnexpectedEof`] if the stream ends inside the
-/// header, and any error from parsing the SAM header text with [`Header::parse_sam_text`].
+/// length 0 or appears twice, or a reference length is outside `1..=2147483647`,
+/// [`io::ErrorKind::UnexpectedEof`] if the stream ends inside the header, and any error from
+/// parsing the SAM header text with [`Header::parse_sam_text`].
 pub fn read_header<R: Read>(reader: &mut R) -> io::Result<Header> {
     let mut magic = [0u8; 4];
     reader.read_exact(&mut magic)?;
@@ -81,6 +82,15 @@ pub fn read_header<R: Read>(reader: &mut R) -> io::Result<Header> {
         }
         reader.read_exact(&mut u32_buf)?;
         let length = u32::from_le_bytes(u32_buf);
+        if !(1..=i32::MAX as u32).contains(&length) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "BAM reference {} length {length} is outside 1..=2147483647",
+                    String::from_utf8_lossy(&name)
+                ),
+            ));
+        }
         refs.push(ReferenceSequence::new(name, length));
     }
     header
@@ -159,7 +169,11 @@ fn append_exact_bufread<R: BufRead>(
 ) -> io::Result<()> {
     dst.reserve(len.min(MAX_PREALLOC_BYTES));
     while len > 0 {
-        let avail = reader.fill_buf()?;
+        let avail = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if avail.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -178,11 +192,17 @@ fn append_exact_bufread<R: BufRead>(
 /// four bytes; returns `Ok(None)` on clean EOF.
 #[inline]
 fn read_block_size_bufread<R: BufRead>(reader: &mut R) -> io::Result<Option<usize>> {
-    let avail = reader.fill_buf()?;
-    if avail.len() >= 4 {
-        let n = u32::from_le_bytes([avail[0], avail[1], avail[2], avail[3]]) as usize;
-        reader.consume(4);
-        return Ok(Some(n));
+    loop {
+        match reader.fill_buf() {
+            Ok(avail) if avail.len() >= 4 => {
+                let n = u32::from_le_bytes([avail[0], avail[1], avail[2], avail[3]]) as usize;
+                reader.consume(4);
+                return Ok(Some(n));
+            },
+            Ok(_) => break,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {},
+            Err(e) => return Err(e),
+        }
     }
     read_block_size(reader)
 }

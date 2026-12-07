@@ -15,6 +15,10 @@ use crate::record::{RecordRef, validate_record_bytes};
 /// Smallest pool on which record boundaries are located on the BGZF inflate threads.
 pub(super) const SCAN_MIN_THREADS: usize = 4;
 
+/// Upper bound on bytes buffered in [`Splitter::carry`] for a single record straddling BGZF
+/// batches (256 MiB). A corrupt `block_size` cannot grow the seam buffer past this limit.
+const MAX_SEAM_RECORD_BYTES: usize = 256 << 20;
+
 /// Batch of BAM records borrowed from a decompressed BGZF buffer ([`OwnedBatch`]).
 ///
 /// Produced by [`Reader::into_par_for_each_zero_copy`]. Records that lie entirely inside the
@@ -110,6 +114,8 @@ pub(super) struct Splitter {
     spans_capacity: usize,
     /// Whether the batches carry marks written by [`spec_walk`].
     use_marks: bool,
+    /// Maximum record payload bytes buffered in `carry` before rejecting the stream.
+    max_seam_bytes: usize,
 }
 
 impl Splitter {
@@ -121,7 +127,27 @@ impl Splitter {
             carry: initial,
             spans_capacity: 64,
             use_marks,
+            max_seam_bytes: MAX_SEAM_RECORD_BYTES,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_max_seam_bytes(mut self, max_seam_bytes: usize) -> Self {
+        self.max_seam_bytes = max_seam_bytes;
+        self
+    }
+
+    fn check_carry_limit(&self, next_len: usize) -> io::Result<()> {
+        if next_len > self.max_seam_bytes.saturating_add(4) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "BAM record exceeds maximum seam size ({} bytes)",
+                    self.max_seam_bytes
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Returns the complete records at the start of the initial bytes as a batch, keeping a
@@ -134,10 +160,10 @@ impl Splitter {
             let bsz =
                 u32::from_le_bytes([carry[pos], carry[pos + 1], carry[pos + 2], carry[pos + 3]])
                     as usize;
-            if pos + 4 + bsz > carry.len() {
+            let rec_start = pos + 4;
+            if bsz > carry.len() - rec_start {
                 break;
             }
-            let rec_start = pos + 4;
             let rec_end = rec_start + bsz;
             validate_record_bytes(&carry[rec_start..rec_end])?;
             spans.push((rec_start, rec_end));
@@ -148,6 +174,7 @@ impl Splitter {
         }
         let tail = carry[pos..].to_vec();
         let seam_data = std::mem::replace(carry, tail);
+        self.check_carry_limit(self.carry.len())?;
         Ok(Some(ZeroCopyBatch {
             seam_data,
             seam_spans: spans,
@@ -183,18 +210,30 @@ impl Splitter {
             if carry.len() < 4 {
                 return Ok(None);
             }
-            let bsz = u32::from_le_bytes([carry[0], carry[1], carry[2], carry[3]]) as usize;
-            let total_needed = 4 + bsz;
-            if carry.len() < total_needed {
-                let need = (total_needed - carry.len()).min(data.len() - pos);
+            let bsz = u32::from_le_bytes([carry[0], carry[1], carry[2], carry[3]]);
+            let total_needed = 4u64 + u64::from(bsz);
+            if (carry.len() as u64) < total_needed {
+                let remaining = total_needed - carry.len() as u64;
+                let need = remaining.min((data.len() - pos) as u64) as usize;
+                let next_len = carry.len().saturating_add(need);
+                if next_len > self.max_seam_bytes.saturating_add(4) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "BAM record exceeds maximum seam size ({} bytes)",
+                            self.max_seam_bytes
+                        ),
+                    ));
+                }
                 carry.extend_from_slice(&data[pos..pos + need]);
                 pos += need;
             }
-            if carry.len() < total_needed {
+            if (carry.len() as u64) < total_needed {
                 // Even this entire batch was not enough to finish the record; `owned` drops and
                 // returns to the reader.
                 return Ok(None);
             }
+            let total_needed = total_needed as usize;
             validate_record_bytes(&carry[4..total_needed])?;
             seam_data = std::mem::take(carry);
             seam_spans.push((4, total_needed));
@@ -210,7 +249,17 @@ impl Splitter {
         let located = locate(data, marks, pos, &mut owned_spans)?;
 
         // 3. Copy only the final incomplete record tail (< 1 record) into `carry`.
-        carry.extend_from_slice(&data[located.tail..]);
+        let tail = &data[located.tail..];
+        if tail.len() > self.max_seam_bytes.saturating_add(4) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "BAM record exceeds maximum seam size ({} bytes)",
+                    self.max_seam_bytes
+                ),
+            ));
+        }
+        carry.extend_from_slice(tail);
 
         // Consecutive buffers hold similar numbers of records; sizing the next span table from
         // this one avoids regrowing it record by record.

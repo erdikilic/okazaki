@@ -46,15 +46,18 @@ pub struct Index {
 
 /// Computes all BAI bin IDs overlapping the 0-based half-open interval `[beg, end)` (SAMv1 §5.3).
 ///
-/// Returns an empty vector when `beg >= end`. A negative `beg` is treated as `0`, and `end` is
-/// clamped to [`BAI_MAX_POS`]. Bins are listed level by level, starting with bin `0`.
+/// Negative `beg` is clamped to `0` and `end` is clamped to [`BAI_MAX_POS`]; returns an empty
+/// vector when the clamped interval is empty (`beg >= end`). Bins are listed level by level,
+/// starting with bin `0`.
 pub fn reg2bins(beg: i32, end: i32) -> Vec<u32> {
     let mut bins = Vec::with_capacity(64);
+    let beg = beg.max(0);
+    let end = end.min(BAI_MAX_POS as i32);
     if beg >= end {
         return bins;
     }
-    let beg = beg.max(0) as u32;
-    let end = (end - 1).min((1 << 29) - 1) as u32;
+    let beg = beg as u32;
+    let end = (end - 1) as u32;
     bins.push(0);
     for k in (1 + (beg >> 26))..=(1 + (end >> 26)) {
         bins.push(k);
@@ -160,12 +163,26 @@ impl Index {
             references.push(ref_idx);
         }
 
-        // Optional trailing 8-byte `n_no_coor`.
+        // Optional trailing 8-byte `n_no_coor`: clean EOF yields `None`; 1..7 bytes is truncated.
         let mut tail = [0u8; 8];
-        let unplaced_unmapped_count = match reader.read_exact(&mut tail) {
-            Ok(()) => Some(u64::from_le_bytes(tail)),
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => None,
-            Err(e) => return Err(e),
+        let mut read = 0usize;
+        while read < tail.len() {
+            match reader.read(&mut tail[read..]) {
+                Ok(0) => break,
+                Ok(n) => read += n,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {},
+                Err(e) => return Err(e),
+            }
+        }
+        let unplaced_unmapped_count = match read {
+            0 => None,
+            8 => Some(u64::from_le_bytes(tail)),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated BAI trailing n_no_coor count",
+                ));
+            },
         };
 
         Ok(Self {
@@ -373,8 +390,8 @@ impl Builder {
             return Ok(());
         }
         let beg = rec.beg;
-        let end = beg as usize + rec.span;
-        if end > BAI_MAX_POS as usize {
+        let end = u64::from(beg as u32).saturating_add(rec.span as u64);
+        if end > u64::from(BAI_MAX_POS) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(

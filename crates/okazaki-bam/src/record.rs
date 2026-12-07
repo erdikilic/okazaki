@@ -130,7 +130,8 @@ impl<'a> CigarOps<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error if an operation has an invalid operation code.
+    /// Returns [`io::ErrorKind::InvalidData`] if an operation has an invalid operation code or
+    /// either accumulated length overflows `usize`.
     pub fn lengths(&self) -> io::Result<(usize, usize)> {
         let mut ref_span = 0usize;
         let mut query_len = 0usize;
@@ -138,10 +139,14 @@ impl<'a> CigarOps<'a> {
             let op = op?;
             let len = op.len() as usize;
             if op.kind().consumes_reference() {
-                ref_span += len;
+                ref_span = ref_span.checked_add(len).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "CIGAR reference span overflow")
+                })?;
             }
             if op.kind().consumes_query() {
-                query_len += len;
+                query_len = query_len.checked_add(len).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "CIGAR query length overflow")
+                })?;
             }
         }
         Ok((ref_span, query_len))

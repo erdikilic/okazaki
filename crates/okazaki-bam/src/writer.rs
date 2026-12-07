@@ -406,7 +406,10 @@ impl<W: Write> Writer<W> {
             let len = rest
                 .get(..4)
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
-            let Some(record) = len.and_then(|len| rest.get(4..4 + len)) else {
+            let Some(record) = len
+                .and_then(|len| 4usize.checked_add(len))
+                .and_then(|end| rest.get(4..end))
+            else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "framed BAM bytes end inside a record",

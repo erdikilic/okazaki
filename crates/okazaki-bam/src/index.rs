@@ -141,7 +141,12 @@ pub(crate) fn walk_sorted_records<R: Read>(
         let mut len_buf = [0u8; 4];
         let mut got = 0;
         while got < 4 {
-            match reader.read(&mut len_buf[got..])? {
+            let n = match reader.read(&mut len_buf[got..]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            match n {
                 0 if got == 0 => return Ok(placer.unplaced_unmapped()),
                 0 => {
                     return Err(io::Error::new(

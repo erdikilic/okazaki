@@ -109,11 +109,13 @@ pub fn unpack_seq(packed: &[u8], len: usize, dst: &mut Vec<u8>) {
             unpack_seq_neon(src, dst);
         }
         dst.truncate(len);
-        return;
     }
 
-    unpack_seq_scalar(src, dst);
-    dst.truncate(len);
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        unpack_seq_scalar(src, dst);
+        dst.truncate(len);
+    }
 }
 
 /// Appends two ASCII bases per byte of `src` to `dst` using a 256-entry lookup table.
