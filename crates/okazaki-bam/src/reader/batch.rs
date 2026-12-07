@@ -10,13 +10,14 @@ use crate::record::{RecordRef, validate_record_bytes};
 
 /// A contiguous arena of validated raw BAM records.
 ///
-/// Record bodies (without their `block_size` prefixes) are stored back to back in one byte
-/// buffer with an offset table, so filling a batch performs no heap allocation per record.
-/// Records are kept in stream order.
+/// Framed records (each with its 4-byte `block_size` prefix followed by the record body) are
+/// stored back to back in one byte buffer with an offset table, so filling a batch copies
+/// complete record runs contiguously without a heap allocation per record. Records are kept in
+/// stream order.
 #[derive(Debug, Clone)]
 pub struct RecordBatch {
     data: Vec<u8>,
-    /// Start byte offset of each record (`offsets.len() == record_count + 1`).
+    /// Start byte offset of each framed record (`offsets.len() == record_count + 1`).
     offsets: Vec<usize>,
 }
 
@@ -57,10 +58,10 @@ impl RecordBatch {
         self.len() == 0
     }
 
-    /// Total raw BAM record bytes stored in this batch.
+    /// Total raw BAM record bytes stored in this batch (excluding 4-byte `block_size` prefixes).
     #[inline]
     pub fn raw_bytes_len(&self) -> usize {
-        self.data.len()
+        self.data.len() - self.len() * 4
     }
 
     /// Returns record `index` as a [`RecordRef`] borrowing from the batch, or `None` if
@@ -70,7 +71,7 @@ impl RecordBatch {
         if index >= self.len() {
             return None;
         }
-        let s = self.offsets[index];
+        let s = self.offsets[index] + 4;
         let e = self.offsets[index + 1];
         Some(RecordRef::from_bytes_unchecked(&self.data[s..e]))
     }
@@ -80,7 +81,7 @@ impl RecordBatch {
     pub fn iter(&self) -> impl ExactSizeIterator<Item = RecordRef<'_>> {
         self.offsets
             .windows(2)
-            .map(|w| RecordRef::from_bytes_unchecked(&self.data[w[0]..w[1]]))
+            .map(|w| RecordRef::from_bytes_unchecked(&self.data[w[0] + 4..w[1]]))
     }
 }
 
@@ -105,18 +106,68 @@ impl<R: BufRead> Reader<R> {
         batch.clear();
         let target = target_bytes.max(1);
 
-        while batch.data.len() < target {
+        while batch.raw_bytes_len() < target {
+            let avail = match self.inner.fill_buf() {
+                Ok(b) => b,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if avail.is_empty() {
+                break;
+            }
+            let base = batch.data.len();
+            let mut body_bytes = batch.raw_bytes_len();
+            let mut pos = 0usize;
+            let mut err: Option<(io::Error, usize)> = None;
+            while body_bytes < target && pos + 4 <= avail.len() {
+                let bsz = u32::from_le_bytes([
+                    avail[pos],
+                    avail[pos + 1],
+                    avail[pos + 2],
+                    avail[pos + 3],
+                ]) as usize;
+                let rec_start = pos + 4;
+                if bsz > avail.len() - rec_start {
+                    break;
+                }
+                let rec_end = rec_start + bsz;
+                if let Err(e) = validate_record_bytes(&avail[rec_start..rec_end]) {
+                    err = Some((e, rec_end));
+                    break;
+                }
+                batch.offsets.push(base + rec_end);
+                body_bytes += bsz;
+                pos = rec_end;
+            }
+            if pos > 0 {
+                batch.data.extend_from_slice(&avail[..pos]);
+            }
+            if let Some((e, consume_end)) = err {
+                self.inner.consume(consume_end);
+                return Err(e);
+            }
+            if pos > 0 {
+                self.inner.consume(pos);
+                continue;
+            }
+            // Boundary path: the next record straddles the BufRead buffer.
             let Some(block_size) = read_block_size_bufread(&mut self.inner)? else {
                 break;
             };
             let start = batch.data.len();
-            let res = append_exact_bufread(&mut self.inner, &mut batch.data, block_size)
-                .and_then(|()| validate_record_bytes(&batch.data[start..start + block_size]));
+            batch
+                .data
+                .extend_from_slice(&(block_size as u32).to_le_bytes());
+            let body_start = batch.data.len();
+            let res =
+                append_exact_bufread(&mut self.inner, &mut batch.data, block_size).and_then(|()| {
+                    validate_record_bytes(&batch.data[body_start..body_start + block_size])
+                });
             if let Err(e) = res {
                 batch.data.truncate(start);
                 return Err(e);
             }
-            batch.offsets.push(start + block_size);
+            batch.offsets.push(body_start + block_size);
         }
 
         Ok(batch.len())

@@ -221,8 +221,8 @@ impl RecordBuilder {
 
     /// Sets the sequence as ASCII bases.
     ///
-    /// Bases are packed into the 4-bit BAM encoding case-insensitively; characters outside
-    /// `=ACMGRSVTWYHKDBN` are stored as `N`.
+    /// Bases are packed into the 4-bit BAM encoding as htslib does: case-insensitively, `U` as
+    /// `T`, the digits `0123` as `ACGT`, and other characters outside `=ACMGRSVTWYHKDBN` as `N`.
     #[must_use]
     pub fn set_sequence(mut self, ascii: impl AsRef<[u8]>) -> Self {
         self.sequence = ascii.as_ref().to_vec();
@@ -351,17 +351,33 @@ impl RecordBuilder {
             None
         };
 
-        dst.extend_from_slice(&reference_id.to_le_bytes());
-        dst.extend_from_slice(&pos.to_le_bytes());
-        dst.push(l_read_name);
-        dst.push(self.mapping_quality);
-        dst.extend_from_slice(&bin.to_le_bytes());
-        dst.extend_from_slice(&inline_cigar_count.to_le_bytes());
-        dst.extend_from_slice(&self.flags.bits().to_le_bytes());
-        dst.extend_from_slice(&l_seq.to_le_bytes());
-        dst.extend_from_slice(&mate_reference_id.to_le_bytes());
-        dst.extend_from_slice(&mate_pos.to_le_bytes());
-        dst.extend_from_slice(&self.template_length.to_le_bytes());
+        let mut hdr = [0u8; 32];
+        hdr[0..4].copy_from_slice(&reference_id.to_le_bytes());
+        hdr[4..8].copy_from_slice(&pos.to_le_bytes());
+        hdr[8] = l_read_name;
+        hdr[9] = self.mapping_quality;
+        hdr[10..12].copy_from_slice(&bin.to_le_bytes());
+        hdr[12..14].copy_from_slice(&inline_cigar_count.to_le_bytes());
+        hdr[14..16].copy_from_slice(&self.flags.bits().to_le_bytes());
+        hdr[16..20].copy_from_slice(&l_seq.to_le_bytes());
+        hdr[20..24].copy_from_slice(&mate_reference_id.to_le_bytes());
+        hdr[24..28].copy_from_slice(&mate_pos.to_le_bytes());
+        hdr[28..32].copy_from_slice(&self.template_length.to_le_bytes());
+
+        let long_cigar_aux_bytes = if long_cigar {
+            8 + self.cigar.len() * 4
+        } else {
+            0
+        };
+        dst.reserve(
+            32 + usize::from(l_read_name)
+                + usize::from(inline_cigar_count) * 4
+                + self.sequence.len().div_ceil(2)
+                + self.sequence.len()
+                + self.aux.len() * 8
+                + long_cigar_aux_bytes,
+        );
+        dst.extend_from_slice(&hdr);
         dst.extend_from_slice(&self.name);
         dst.push(0);
 
@@ -402,9 +418,10 @@ impl RecordBuilder {
     ///
     /// Returns the errors listed for [`RecordBuilder::encode_into`].
     pub fn build(&self) -> io::Result<Record> {
-        let mut buf = Vec::with_capacity(64 + self.name.len() + self.sequence.len() * 2);
+        let mut buf = Vec::new();
         self.encode_into(&mut buf)?;
-        Record::from_bytes(buf)
+        debug_assert!(crate::record::validate_record_bytes(&buf).is_ok());
+        Ok(Record(buf))
     }
 }
 

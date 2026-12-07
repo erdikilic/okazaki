@@ -10,8 +10,8 @@ use okazaki_csi::{BinningIndex, Chunk};
 use okazaki_sam::Header;
 
 use crate::index::{ReferenceIds, record_overlaps, resolve_region};
-use crate::reader::{Reader, Records, append_exact};
-use crate::record::Record;
+use crate::reader::{Reader, Records, append_exact_bufread, read_block_size_bufread};
+use crate::record::{Record, RecordRef, validate_record_bytes};
 use crate::{bai, csi};
 
 /// A BAM reader with random access through a `.bai` index or, with `I = `[`csi::Index`], a
@@ -223,6 +223,82 @@ impl<R: Read + Seek, I: BinningIndex> IndexedReader<R, I> {
         ))
     }
 
+    /// Returns the records overlapping any region in `regions`, in file order and without
+    /// duplicates.
+    ///
+    /// Every region is resolved against the header, all candidate BGZF chunks from the index are
+    /// sorted and merged into a single monotonically ordered chunk list, and each record within
+    /// those chunks is read at most once. Records that overlap multiple input regions (or
+    /// overlapping regions) are yielded only once.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::io::Cursor;
+    ///
+    /// use okazaki_bam::{IndexFormat, IndexedReader, RecordBuilder, Region, WriterBuilder};
+    /// use okazaki_sam::{CigarKind, CigarOp, Flags, Header};
+    ///
+    /// let mut header = Header::new();
+    /// header.add_reference("chr1", 100_000)?;
+    /// header.add_reference("chr2", 100_000)?;
+    ///
+    /// let mut writer = WriterBuilder::new()
+    ///     .set_index_format(IndexFormat::Bai)
+    ///     .build_from_writer(Vec::new())?;
+    /// writer.write_header(&header)?;
+    /// for (name, ref_id, start, len) in [("r1", 0, 100, 50), ("r2", 0, 500, 20), ("r3", 1, 200, 10)] {
+    ///     let record = RecordBuilder::new()
+    ///         .set_name(name)
+    ///         .set_flags(Flags::empty())
+    ///         .set_reference_id(Some(ref_id))
+    ///         .set_alignment_start(Some(start))
+    ///         .set_cigar(vec![CigarOp::new(CigarKind::Match, len)])
+    ///         .set_sequence(vec![b'A'; len as usize])
+    ///         .build()?;
+    ///     writer.write_record(record.as_ref())?;
+    /// }
+    /// let (bam, index) = writer.finish_with_index()?;
+    ///
+    /// let mut reader = IndexedReader::new(Cursor::new(bam), index);
+    /// reader.read_header()?;
+    /// // Two overlapping regions on chr1 plus one on chr2; r1 spans both chr1 regions.
+    /// let regions: Vec<Region> = ["chr1:100-120", "chr1:110-160", "chr2:200-210"]
+    ///     .iter()
+    ///     .map(|s| s.parse())
+    ///     .collect::<Result<_, _>>()?;
+    /// let names: Vec<Vec<u8>> = reader
+    ///     .query_regions(&regions)?
+    ///     .map(|r| r.map(|rec| rec.as_ref().raw_name().to_vec()))
+    ///     .collect::<std::io::Result<_>>()?;
+    /// assert_eq!(names, [b"r1".to_vec(), b"r3".to_vec()]);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if [`read_header`](Self::read_header) has not
+    /// been called or any region names a sequence missing from the header. The returned iterator
+    /// yields the errors listed for [`MultiQuery`].
+    pub fn query_regions(&mut self, regions: &[Region]) -> io::Result<MultiQuery<'_, R>> {
+        if self.reference_ids.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the BAM header has not been read (call IndexedReader::read_header first)",
+            ));
+        }
+        let mut raw_intervals = Vec::with_capacity(regions.len());
+        let mut raw_chunks = Vec::new();
+        for region in regions {
+            let (reference_id, start, end) = resolve_region(self.reference_ids.as_ref(), region)?;
+            raw_intervals.push((reference_id, start, end));
+            raw_chunks.extend(self.index.query_chunks(reference_id, start, end));
+        }
+        let intervals = merge_intervals(raw_intervals);
+        let chunks = merge_chunks(raw_chunks);
+        Ok(MultiQuery::new(self.inner.get_mut(), intervals, chunks))
+    }
+
     /// Returns the unplaced unmapped records (records without a reference), which follow all
     /// placed records in a coordinate-sorted file.
     ///
@@ -275,6 +351,7 @@ pub struct Query<'a, R> {
     chunks: Vec<Chunk>,
     chunk_idx: usize,
     need_seek: bool,
+    scratch: Vec<u8>,
 }
 
 impl<'a, R> Query<'a, R> {
@@ -285,16 +362,17 @@ impl<'a, R> Query<'a, R> {
             chunks,
             chunk_idx: 0,
             need_seek: true,
+            scratch: Vec::new(),
         }
     }
 }
 
 impl<R: Read + Seek> Query<'_, R> {
-    /// Reads the next record of the current chunk, or `None` at the end of the query.
-    fn advance(&mut self) -> io::Result<Option<Record>> {
+    /// Advances to the next matching record, leaving its validated bytes in `self.scratch`.
+    fn next_matching(&mut self) -> io::Result<bool> {
         loop {
             let Some(&chunk) = self.chunks.get(self.chunk_idx) else {
-                return Ok(None);
+                return Ok(false);
             };
             if self.need_seek {
                 self.reader.seek_to_virtual_position(chunk.start)?;
@@ -306,35 +384,27 @@ impl<R: Read + Seek> Query<'_, R> {
                 continue;
             }
 
-            let mut len_buf = [0u8; 4];
-            let mut got = 0;
-            while got < 4 {
-                match self.reader.read(&mut len_buf[got..]) {
-                    Ok(0) if got == 0 && matches!(self.target, Target::Unmapped) => {
-                        return Ok(None);
-                    },
-                    // The current virtual position lies before `chunk.end`, so the index
-                    // promises another record here; end of stream means truncated input.
-                    Ok(0) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "BAM stream ended inside an indexed chunk",
-                        ));
-                    },
-                    Ok(k) => got += k,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
-                    Err(e) => return Err(e),
-                }
-            }
-            let block_size = u32::from_le_bytes(len_buf) as usize;
-            let mut buf = Vec::new();
-            append_exact(self.reader, &mut buf, block_size)?;
-            let rec = Record::from_bytes(buf)?;
+            let block_size = match read_block_size_bufread(self.reader)? {
+                Some(n) => n,
+                None if matches!(self.target, Target::Unmapped) => return Ok(false),
+                // The current virtual position lies before `chunk.end`, so the index
+                // promises another record here; end of stream means truncated input.
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "BAM stream ended inside an indexed chunk",
+                    ));
+                },
+            };
+            self.scratch.clear();
+            append_exact_bufread(self.reader, &mut self.scratch, block_size)?;
+            validate_record_bytes(&self.scratch)?;
+            let r = RecordRef::from_bytes_unchecked(&self.scratch);
 
             match self.target {
                 Target::Unmapped => {
-                    if rec.as_ref().reference_id().is_none() {
-                        return Ok(Some(rec));
+                    if r.reference_id().is_none() {
+                        return Ok(true);
                     }
                 },
                 Target::Region {
@@ -342,7 +412,6 @@ impl<R: Read + Seek> Query<'_, R> {
                     start,
                     end,
                 } => {
-                    let r = rec.as_ref();
                     // Coordinate-sorted input: the chunk holds nothing more of the region once
                     // a record lies on another reference or starts at or past the region end.
                     if r.reference_id() != Some(reference_id)
@@ -353,10 +422,38 @@ impl<R: Read + Seek> Query<'_, R> {
                         continue;
                     }
                     if record_overlaps(r, reference_id, start, end)? {
-                        return Ok(Some(rec));
+                        return Ok(true);
                     }
                 },
             }
+        }
+    }
+
+    /// Reads the next matching record into `dst`, reusing its buffer without allocating per
+    /// record.
+    ///
+    /// Returns `Ok(true)` if a matching record was read, or `Ok(false)` when no matching records
+    /// remain.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if seeking, reading, or validating a record fails, including
+    /// [`io::ErrorKind::UnexpectedEof`] when the stream ends inside an indexed chunk. On error
+    /// `dst` is left unchanged and subsequent calls return `Ok(false)`.
+    pub fn read_record(&mut self, dst: &mut Record) -> io::Result<bool> {
+        match self.next_matching() {
+            Ok(true) => {
+                std::mem::swap(&mut dst.0, &mut self.scratch);
+                Ok(true)
+            },
+            Ok(false) => {
+                self.chunk_idx = self.chunks.len();
+                Ok(false)
+            },
+            Err(e) => {
+                self.chunk_idx = self.chunks.len();
+                Err(e)
+            },
         }
     }
 }
@@ -365,9 +462,195 @@ impl<R: Read + Seek> Iterator for Query<'_, R> {
     type Item = io::Result<Record>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.advance() {
-            Ok(Some(rec)) => Some(Ok(rec)),
-            Ok(None) => {
+        match self.next_matching() {
+            Ok(true) => Some(Ok(Record(self.scratch.clone()))),
+            Ok(false) => {
+                self.chunk_idx = self.chunks.len();
+                None
+            },
+            Err(e) => {
+                self.chunk_idx = self.chunks.len();
+                Some(Err(e))
+            },
+        }
+    }
+}
+
+/// Sorts and merges overlapping or adjacent BGZF chunks into a strictly increasing, disjoint list.
+fn merge_chunks(mut chunks: Vec<Chunk>) -> Vec<Chunk> {
+    chunks.sort_unstable_by_key(|c| (c.start, c.end));
+    let mut merged: Vec<Chunk> = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        if chunk.start >= chunk.end {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && chunk.start <= last.end
+        {
+            if chunk.end > last.end {
+                last.end = chunk.end;
+            }
+        } else {
+            merged.push(chunk);
+        }
+    }
+    merged
+}
+
+/// Sorts and merges overlapping or adjacent 0-based half-open `(reference_id, start, end)`
+/// intervals into a strictly increasing, disjoint list.
+fn merge_intervals(mut intervals: Vec<(usize, u64, u64)>) -> Vec<(usize, u64, u64)> {
+    intervals.sort_unstable();
+    let mut merged: Vec<(usize, u64, u64)> = Vec::with_capacity(intervals.len());
+    for (ref_id, start, end) in intervals {
+        if start >= end {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && last.0 == ref_id
+            && start <= last.2
+        {
+            if end > last.2 {
+                last.2 = end;
+            }
+        } else {
+            merged.push((ref_id, start, end));
+        }
+    }
+    merged
+}
+
+/// Iterator over the union of records overlapping multiple regions, returned by
+/// [`IndexedReader::query_regions`].
+///
+/// Yields owned [`Record`]s in file order without duplicates. Yields `Err` if seeking, reading,
+/// or validating a record fails, including [`io::ErrorKind::UnexpectedEof`] when the stream ends
+/// inside an indexed chunk; no further items are yielded after an error.
+#[derive(Debug)]
+pub struct MultiQuery<'a, R> {
+    reader: &'a mut BgzfReader<R>,
+    intervals: Vec<(usize, u64, u64)>,
+    chunks: Vec<Chunk>,
+    chunk_idx: usize,
+    need_seek: bool,
+    scratch: Vec<u8>,
+}
+
+impl<'a, R> MultiQuery<'a, R> {
+    fn new(
+        reader: &'a mut BgzfReader<R>,
+        intervals: Vec<(usize, u64, u64)>,
+        chunks: Vec<Chunk>,
+    ) -> Self {
+        Self {
+            reader,
+            intervals,
+            chunks,
+            chunk_idx: 0,
+            need_seek: true,
+            scratch: Vec::new(),
+        }
+    }
+}
+
+impl<R: Read + Seek> MultiQuery<'_, R> {
+    /// Advances to the next matching record, leaving its validated bytes in `self.scratch`.
+    fn next_matching(&mut self) -> io::Result<bool> {
+        let Some(&(last_ref, _, last_end)) = self.intervals.last() else {
+            return Ok(false);
+        };
+        loop {
+            let Some(&chunk) = self.chunks.get(self.chunk_idx) else {
+                return Ok(false);
+            };
+            if self.need_seek {
+                self.reader.seek_to_virtual_position(chunk.start)?;
+                self.need_seek = false;
+            }
+            if self.reader.virtual_position() >= chunk.end {
+                self.chunk_idx += 1;
+                self.need_seek = true;
+                continue;
+            }
+
+            let Some(block_size) = read_block_size_bufread(self.reader)? else {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "BAM stream ended inside an indexed chunk",
+                ));
+            };
+            self.scratch.clear();
+            append_exact_bufread(self.reader, &mut self.scratch, block_size)?;
+            validate_record_bytes(&self.scratch)?;
+            let r = RecordRef::from_bytes_unchecked(&self.scratch);
+
+            let Some(rec_ref) = r.reference_id() else {
+                self.chunk_idx = self.chunks.len();
+                return Ok(false);
+            };
+            let Some(rec_start) = r.zero_based_start().map(u64::from) else {
+                continue;
+            };
+            if rec_ref > last_ref || (rec_ref == last_ref && rec_start >= last_end) {
+                self.chunk_idx = self.chunks.len();
+                return Ok(false);
+            }
+
+            let idx = self
+                .intervals
+                .partition_point(|&(rid, _, end)| (rid, end) <= (rec_ref, rec_start));
+            if let Some(&(rid, int_start, _)) = self.intervals.get(idx)
+                && rid == rec_ref
+            {
+                let span = if r.flags().is_unmapped() {
+                    1
+                } else {
+                    let (s, _) = r.cigar()?.lengths()?;
+                    s.max(1) as u64
+                };
+                if int_start < rec_start.saturating_add(span) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    /// Reads the next matching record into `dst`, reusing its buffer without allocating per
+    /// record.
+    ///
+    /// Returns `Ok(true)` if a matching record was read, or `Ok(false)` when no matching records
+    /// remain.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if seeking, reading, or validating a record fails, including
+    /// [`io::ErrorKind::UnexpectedEof`] when the stream ends inside an indexed chunk. On error
+    /// `dst` is left unchanged and subsequent calls return `Ok(false)`.
+    pub fn read_record(&mut self, dst: &mut Record) -> io::Result<bool> {
+        match self.next_matching() {
+            Ok(true) => {
+                std::mem::swap(&mut dst.0, &mut self.scratch);
+                Ok(true)
+            },
+            Ok(false) => {
+                self.chunk_idx = self.chunks.len();
+                Ok(false)
+            },
+            Err(e) => {
+                self.chunk_idx = self.chunks.len();
+                Err(e)
+            },
+        }
+    }
+}
+
+impl<R: Read + Seek> Iterator for MultiQuery<'_, R> {
+    type Item = io::Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.next_matching() {
+            Ok(true) => Some(Ok(Record(self.scratch.clone()))),
+            Ok(false) => {
                 self.chunk_idx = self.chunks.len();
                 None
             },

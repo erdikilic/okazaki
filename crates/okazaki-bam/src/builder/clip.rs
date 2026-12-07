@@ -19,9 +19,95 @@ pub enum ClipMode {
     Hard,
 }
 
+/// Stack capacity for short CIGARs clipped without heap allocation.
+const INLINE_CIGAR_CAP: usize = 16;
+
+/// Stack-backed CIGAR operation list holding up to [`INLINE_CIGAR_CAP`] operations inline,
+/// spilling to a `Vec` for longer CIGARs.
+pub(super) enum SmallCigar {
+    Inline {
+        buf: [CigarOp; INLINE_CIGAR_CAP],
+        len: u8,
+    },
+    Heap(Vec<CigarOp>),
+}
+
+impl SmallCigar {
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= INLINE_CIGAR_CAP {
+            Self::Inline {
+                buf: [CigarOp::new(CigarKind::Match, 0); INLINE_CIGAR_CAP],
+                len: 0,
+            }
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, op: CigarOp) {
+        match self {
+            Self::Inline { buf, len } => {
+                let i = usize::from(*len);
+                if i < INLINE_CIGAR_CAP {
+                    buf[i] = op;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(INLINE_CIGAR_CAP * 2);
+                    v.extend_from_slice(&buf[..]);
+                    v.push(op);
+                    *self = Self::Heap(v);
+                }
+            },
+            Self::Heap(v) => v.push(op),
+        }
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, ops: &[CigarOp]) {
+        match self {
+            Self::Inline { buf, len } => {
+                let i = usize::from(*len);
+                if i + ops.len() <= INLINE_CIGAR_CAP {
+                    buf[i..i + ops.len()].copy_from_slice(ops);
+                    *len = (i + ops.len()) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(i + ops.len());
+                    v.extend_from_slice(&buf[..i]);
+                    v.extend_from_slice(ops);
+                    *self = Self::Heap(v);
+                }
+            },
+            Self::Heap(v) => v.extend_from_slice(ops),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[CigarOp] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [CigarOp] {
+        match self {
+            Self::Inline { buf, len } => &mut buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
 /// Result of clipping the leading end of a CIGAR.
 struct LeadingClip {
-    ops: Vec<CigarOp>,
+    ops: SmallCigar,
     /// Reference bases the clip removes from the alignment at this end.
     ref_removed: u64,
     /// Bases to remove from this end of SEQ and QUAL.
@@ -106,7 +192,12 @@ fn clip_leading(ops: &[CigarOp], n: u32, mode: ClipMode) -> io::Result<LeadingCl
             io::Error::new(io::ErrorKind::InvalidInput, "clip length exceeds u32::MAX")
         })
     };
-    let mut out = Vec::with_capacity(ops.len() - i + 3);
+    let prefix_ops = match mode {
+        ClipMode::Soft => usize::from(hard > 0) + usize::from(soft + clipped > 0),
+        ClipMode::Hard => usize::from(hard + soft + clipped > 0),
+    };
+    let mut out =
+        SmallCigar::with_capacity(prefix_ops + usize::from(split.is_some()) + (ops.len() - i));
     let seq_removed = match mode {
         ClipMode::Soft => {
             if hard > 0 {
@@ -128,7 +219,10 @@ fn clip_leading(ops: &[CigarOp], n: u32, mode: ClipMode) -> io::Result<LeadingCl
             (soft + clipped) as usize
         },
     };
-    out.extend(rest);
+    if let Some(op) = split {
+        out.push(op);
+    }
+    out.extend_from_slice(&ops[i..]);
     Ok(LeadingClip {
         ops: out,
         ref_removed,
@@ -138,7 +232,7 @@ fn clip_leading(ops: &[CigarOp], n: u32, mode: ClipMode) -> io::Result<LeadingCl
 
 /// Clipped CIGAR and the header fields and SEQ range that follow from it.
 pub(super) struct ClipPlan {
-    pub(super) cigar: Vec<CigarOp>,
+    pub(super) cigar: SmallCigar,
     pub(super) pos: i32,
     pub(super) bin: u16,
     pub(super) seq_start: usize,
@@ -166,7 +260,10 @@ impl RecordEditor<'_> {
         if cigar.is_empty() {
             return Err(invalid("cannot clip a record without CIGAR operations"));
         }
-        let mut ops = cigar.iter().collect::<io::Result<Vec<_>>>()?;
+        let mut ops = SmallCigar::with_capacity(cigar.len());
+        for op in cigar.iter() {
+            ops.push(op?);
+        }
         let seq_len = src.sequence_len();
         let (_, query_len) = cigar.lengths()?;
         if seq_len != 0 && seq_len != query_len {
@@ -180,16 +277,16 @@ impl RecordEditor<'_> {
         let mut front = 0;
         let mut back = 0;
         if let Some((n, mode)) = self.clip_start {
-            let clip = clip_leading(&ops, n, mode)?;
+            let clip = clip_leading(ops.as_slice(), n, mode)?;
             ops = clip.ops;
             new_pos += clip.ref_removed;
             front = clip.seq_removed;
         }
         if let Some((n, mode)) = self.clip_end {
-            ops.reverse();
-            let clip = clip_leading(&ops, n, mode)?;
+            ops.as_mut_slice().reverse();
+            let clip = clip_leading(ops.as_slice(), n, mode)?;
             ops = clip.ops;
-            ops.reverse();
+            ops.as_mut_slice().reverse();
             back = clip.seq_removed;
         }
         if ops.len() > usize::from(u16::MAX) {
@@ -197,6 +294,7 @@ impl RecordEditor<'_> {
         }
 
         let ref_span: u64 = ops
+            .as_slice()
             .iter()
             .filter(|op| op.kind().consumes_reference())
             .map(|op| u64::from(op.len()))

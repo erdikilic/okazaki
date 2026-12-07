@@ -734,5 +734,166 @@ fn bai_build_write_parse_and_query_matches_linear_scan() {
             actual, expected,
             "BAI query mismatch for ref={ref_id} [{start}, {end})"
         );
+
+        // `Query::read_record` matches `Iterator` and reuses `dst`.
+        let mut q = idx_reader.query(&region).unwrap();
+        let mut reused = Record::default();
+        let mut via_read_record = Vec::new();
+        while q.read_record(&mut reused).unwrap() {
+            via_read_record
+                .push(String::from_utf8(reused.as_ref().name().unwrap().to_vec()).unwrap());
+        }
+        assert_eq!(via_read_record, expected);
+        assert!(!q.read_record(&mut reused).unwrap());
     }
+
+    // `query_unmapped().read_record` matches `query_unmapped()` iterator.
+    let expected_unmapped: Vec<Record> = idx_reader
+        .query_unmapped()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut uq = idx_reader.query_unmapped().unwrap();
+    let mut reused = Record::default();
+    let mut got_unmapped = Vec::new();
+    while uq.read_record(&mut reused).unwrap() {
+        got_unmapped.push(reused.clone());
+    }
+    assert_eq!(got_unmapped, expected_unmapped);
+}
+
+#[test]
+fn simd_unpack_append_and_phred_to_ascii_match_scalar() {
+    use okazaki_bam::simd;
+
+    for len in 0..=150 {
+        let seq: Vec<u8> = (0..len)
+            .map(|i| simd::BAM_BASES[(i * 7 + 3) % 16])
+            .collect();
+        let mut packed = Vec::new();
+        simd::pack_seq(&seq, &mut packed);
+
+        let mut dst = b"prefix:".to_vec();
+        simd::unpack_seq_append(&packed, len, &mut dst);
+        assert_eq!(&dst[..7], b"prefix:");
+        assert_eq!(&dst[7..], seq.as_slice(), "len={len}");
+
+        let qual: Vec<u8> = (0..len)
+            .map(|i| match i % 8 {
+                0 => 0,
+                1 => 1,
+                2 => 40,
+                3 => 93,
+                4 => 94,
+                5 => 127,
+                6 => 128,
+                _ => 255,
+            })
+            .collect();
+        let expected: Vec<u8> = qual.iter().map(|&q| q.min(93) + 33).collect();
+        let mut qdst = b"q:".to_vec();
+        simd::append_phred_as_ascii(&qual, &mut qdst);
+        assert_eq!(&qdst[..2], b"q:");
+        assert_eq!(&qdst[2..], expected.as_slice(), "len={len}");
+    }
+}
+
+#[test]
+fn cigar_lengths_bitmasks_and_invalid_op_rejection() {
+    let ops = vec![
+        CigarOp::new(CigarKind::HardClip, 2),
+        CigarOp::new(CigarKind::SoftClip, 3),
+        CigarOp::new(CigarKind::Match, 10),
+        CigarOp::new(CigarKind::Insertion, 4),
+        CigarOp::new(CigarKind::Deletion, 5),
+        CigarOp::new(CigarKind::Skip, 6),
+        CigarOp::new(CigarKind::Pad, 7),
+        CigarOp::new(CigarKind::SequenceMatch, 8),
+        CigarOp::new(CigarKind::SequenceMismatch, 9),
+    ];
+    let rec = RecordBuilder::new()
+        .set_name("cigar_all")
+        .set_flags(Flags::empty())
+        .set_reference_id(Some(0))
+        .set_alignment_start(Some(1))
+        .set_cigar(ops)
+        .set_sequence(vec![b'A'; 3 + 10 + 4 + 8 + 9])
+        .build()
+        .unwrap();
+    // ref: 10(M) + 5(D) + 6(N) + 8(=) + 9(X) = 38
+    // query: 3(S) + 10(M) + 4(I) + 8(=) + 9(X) = 34
+    assert_eq!(rec.as_ref().cigar().unwrap().lengths().unwrap(), (38, 34));
+
+    for bad_code in 9u32..=15 {
+        let mut bytes = rec.as_bytes().to_vec();
+        let cigar_off = 32 + rec.as_ref().l_read_name();
+        let bad_word = (5u32 << 4) | bad_code;
+        bytes[cigar_off..cigar_off + 4].copy_from_slice(&bad_word.to_le_bytes());
+        let bad_rec = Record::from_bytes(bytes).unwrap();
+        let err = bad_rec.as_ref().cigar().unwrap().lengths().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+}
+
+#[test]
+fn read_batch_fast_path_and_straddling_buffers() {
+    use std::io::BufReader;
+
+    let mut header = Header::new();
+    header.add_reference("chr1", 10_000).unwrap();
+    let recs: Vec<Record> = (0..40)
+        .map(|i| {
+            let len = 10 + (i % 25) * 3;
+            RecordBuilder::new()
+                .set_name(format!("read_{i}"))
+                .set_flags(Flags::UNMAPPED)
+                .set_sequence(vec![b'A'; len])
+                .set_quality_scores(vec![30; len])
+                .build()
+                .unwrap()
+        })
+        .collect();
+    let mut raw = Vec::new();
+    okazaki_bam::write_header(&mut raw, &header).unwrap();
+    for r in &recs {
+        r.as_ref().write_framed_into(&mut raw);
+    }
+
+    for buf_cap in [1usize, 3, 4, 7, 32, 128, 4096] {
+        let mut reader = Reader::from_decompressed(BufReader::with_capacity(
+            buf_cap,
+            Cursor::new(raw.as_slice()),
+        ));
+        reader.read_header().unwrap();
+        let mut batch = okazaki_bam::RecordBatch::default();
+        let mut got = Vec::new();
+        while reader.read_batch(&mut batch, 256).unwrap() > 0 {
+            let expected_raw: usize = batch.iter().map(|r| r.as_bytes().len()).sum();
+            assert_eq!(batch.raw_bytes_len(), expected_raw);
+            for (idx, r) in batch.iter().enumerate() {
+                assert_eq!(batch.get(idx).unwrap().as_bytes(), r.as_bytes());
+                got.push(r.to_owned());
+            }
+        }
+        assert_eq!(got, recs, "buf_cap={buf_cap}");
+    }
+
+    // Corrupt record following valid records in the same buffer preserves the valid prefix.
+    let mut bad_stream = Vec::new();
+    okazaki_bam::write_header(&mut bad_stream, &header).unwrap();
+    recs[0].as_ref().write_framed_into(&mut bad_stream);
+    recs[1].as_ref().write_framed_into(&mut bad_stream);
+    let mut corrupt = recs[2].as_bytes()[..36].to_vec();
+    corrupt[8] = 0; // invalid l_read_name == 0
+    bad_stream.extend_from_slice(&(corrupt.len() as u32).to_le_bytes());
+    bad_stream.extend_from_slice(&corrupt);
+
+    let mut reader = Reader::from_decompressed(Cursor::new(bad_stream));
+    reader.read_header().unwrap();
+    let mut batch = okazaki_bam::RecordBatch::default();
+    let err = reader.read_batch(&mut batch, 64 * 1024).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch.get(0).unwrap().as_bytes(), recs[0].as_bytes());
+    assert_eq!(batch.get(1).unwrap().as_bytes(), recs[1].as_bytes());
 }

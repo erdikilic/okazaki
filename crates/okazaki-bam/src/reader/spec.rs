@@ -121,6 +121,7 @@ pub(crate) fn spec_walk(data: &[u8], marks: &mut Vec<u32>) {
         marks.push(NO_START);
         return;
     };
+    marks.reserve(data.len() / 160 + 2);
     marks.push(TAIL);
     // `data.len()` fits in u32, so every boundary does.
     marks.push(start as u32);

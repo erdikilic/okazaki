@@ -405,3 +405,21 @@ fn corrupt_block_size_is_bounded_by_max_seam_bytes() {
         );
     }
 }
+
+#[test]
+fn block_size_above_i32_max_is_rejected_before_buffering() {
+    assert_eq!(super::MAX_SEAM_RECORD_BYTES, i32::MAX as usize);
+    // A `block_size` of `u32::MAX` straddling a batch boundary, and one inside a batch, fail with
+    // `InvalidData` as soon as the size is read, not with `UnexpectedEof` after buffering the
+    // rest of the stream. The batch holding the corrupt record returns no records.
+    for (corrupt, cuts, returned) in [(10, [1, 10], 10), (30, [1, 10], 10)] {
+        let (mut data, starts) = stream((0..60).map(|i| record(&format!("r{i}"), 70, None)));
+        data[starts[corrupt]..starts[corrupt] + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let cut_at = cuts.map(|c| starts[c] + 2);
+        let (batches, err, _) = check_all_modes(&bgzf_with_cuts(&data, &cut_at));
+        assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), returned);
+        let (kind, msg) = err.expect("expected an error");
+        assert_eq!(kind, io::ErrorKind::InvalidData, "{msg}");
+        assert!(msg.contains("maximum seam size"), "{msg}");
+    }
+}

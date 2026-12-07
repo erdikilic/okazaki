@@ -2,6 +2,7 @@
 //! SEQ/QUAL and per-tag auxiliary edits.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io;
 
 use okazaki_sam::aux::scan_field_bounds;
@@ -9,7 +10,7 @@ use okazaki_sam::{AuxValueBuf, CigarOp, Flags, Tag};
 
 use super::clip::ClipMode;
 use super::{bam_i32, reference_index};
-use crate::record::{RecordRef, UNMAPPED_BIN, reg2bin};
+use crate::record::{Record, RecordRef, UNMAPPED_BIN, reg2bin};
 use crate::simd;
 
 /// An edit operation applied to a single auxiliary tag by [`RecordEditor`].
@@ -27,6 +28,89 @@ enum EditOp {
         /// Index one past the last element kept (exclusive).
         elem_end: usize,
     },
+}
+
+/// Inline storage for up to 4 auxiliary tag edits, spilling additional edits to the heap.
+#[derive(Debug)]
+struct SmallEdits {
+    inline: [Option<(Tag, EditOp)>; 4],
+    inline_len: u8,
+    overflow: Vec<(Tag, EditOp)>,
+}
+
+impl SmallEdits {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            inline: [None, None, None, None],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        usize::from(self.inline_len) + self.overflow.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inline_len == 0
+    }
+
+    #[inline]
+    fn push(&mut self, item: (Tag, EditOp)) {
+        let idx = usize::from(self.inline_len);
+        if idx < self.inline.len() {
+            self.inline[idx] = Some(item);
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(item);
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> &(Tag, EditOp) {
+        let inline_len = usize::from(self.inline_len);
+        if idx < inline_len {
+            self.inline[idx].as_ref().unwrap()
+        } else {
+            &self.overflow[idx - inline_len]
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = &(Tag, EditOp)> {
+        self.inline[..usize::from(self.inline_len)]
+            .iter()
+            .map(|slot| slot.as_ref().unwrap())
+            .chain(&self.overflow)
+    }
+
+    #[inline]
+    fn rposition_tag(&self, tag: Tag) -> Option<usize> {
+        let inline_len = usize::from(self.inline_len);
+        if let Some(pos) = self.overflow.iter().rposition(|(t, _)| *t == tag) {
+            return Some(inline_len + pos);
+        }
+        (0..inline_len)
+            .rev()
+            .find(|&idx| self.inline[idx].as_ref().unwrap().0 == tag)
+    }
+
+    #[inline]
+    fn has_later_tag(&self, after_idx: usize, tag: Tag) -> bool {
+        let inline_len = usize::from(self.inline_len);
+        let inline_start = (after_idx + 1).min(inline_len);
+        if self.inline[inline_start..inline_len]
+            .iter()
+            .any(|slot| slot.as_ref().unwrap().0 == tag)
+        {
+            return true;
+        }
+        let ov_start = (after_idx + 1).saturating_sub(inline_len);
+        self.overflow[ov_start..].iter().any(|(t, _)| *t == tag)
+    }
 }
 
 /// Copies a borrowed [`RecordRef`] into an output buffer with selected changes, without
@@ -62,7 +146,9 @@ pub struct RecordEditor<'a> {
     pub(super) clip_start: Option<(u32, ClipMode)>,
     pub(super) clip_end: Option<(u32, ClipMode)>,
     core: CoreEdits<'a>,
-    edits: Vec<(Tag, EditOp)>,
+    edits: SmallEdits,
+    strict: bool,
+    recomputed_md_nm: bool,
 }
 
 /// Replacement core fields of a [`RecordEditor`]; `None` keeps the source value.
@@ -93,8 +179,37 @@ impl<'a> RecordEditor<'a> {
             clip_start: None,
             clip_end: None,
             core: CoreEdits::default(),
-            edits: Vec::new(),
+            edits: SmallEdits::new(),
+            strict: false,
+            recomputed_md_nm: false,
         }
+    }
+
+    fn has_alignment_edits(&self) -> bool {
+        self.seq_range.is_some()
+            || self.clip_start.is_some()
+            || self.clip_end.is_some()
+            || self.core.alignment_start.is_some()
+            || self.core.cigar.is_some()
+            || self.core.sequence.is_some()
+    }
+
+    /// Enables or disables strict output validation (default `false`).
+    ///
+    /// When `strict` is `true`, [`encode_body_into`](Self::encode_body_into),
+    /// [`write_framed_into`](Self::write_framed_into), and [`build`](Self::build) validate the
+    /// resulting record before returning:
+    /// - No duplicate auxiliary tags (whether from the source record or edits), and all auxiliary
+    ///   bytes are well-formed.
+    /// - If `l_seq > 0` and QUAL is present (not all `0xFF`), every quality score is `<= 93`.
+    /// - For mapped reads with `l_seq > 0`, the resolved CIGAR query-consuming length equals
+    ///   `l_seq`.
+    /// - Core reference/position fields satisfy `ref_id >= -1`, `pos >= -1`, `next_ref_id >= -1`,
+    ///   and `next_pos >= -1`.
+    #[must_use]
+    pub fn set_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
     }
 
     /// Slices SEQ and QUAL to base interval `[start, end)`.
@@ -262,6 +377,56 @@ impl<'a> RecordEditor<'a> {
         self
     }
 
+    /// Sets the `MD` (`Z` string) and `NM` (narrowest BAM integer) auxiliary tags.
+    #[must_use]
+    pub fn set_md_nm(self, md: impl Into<Vec<u8>>, nm: u32) -> Self {
+        let nm_val = AuxValueBuf::from_narrow_int(i64::from(nm))
+            .expect("u32 always fits in BAM integer aux value");
+        self.set_aux(Tag::new(b'M', b'D'), AuxValueBuf::String(md.into()))
+            .set_aux(Tag::EDIT_DISTANCE, nm_val)
+    }
+
+    /// Computes `MD` and `NM` for the source record against `reference` (starting at 0-based
+    /// `reference_start`) and stages them as `MD` and `NM` auxiliary edits.
+    ///
+    /// Because `MD` and `NM` are derived directly from the unedited source alignment, this method
+    /// cannot be combined in the same [`RecordEditor`] with alignment-mutating edits
+    /// ([`clip_alignment_start`](Self::clip_alignment_start),
+    /// [`clip_alignment_end`](Self::clip_alignment_end),
+    /// [`set_alignment_start`](Self::set_alignment_start), [`set_cigar`](Self::set_cigar),
+    /// [`set_sequence_and_quality_scores`](Self::set_sequence_and_quality_scores), or
+    /// [`slice_sequence`](Self::slice_sequence)). To update `MD`/`NM` after such edits, encode the
+    /// edited record first and call `recompute_md_nm` on the result, or pass precomputed values
+    /// via [`set_md_nm`](Self::set_md_nm).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if alignment-mutating edits have already been
+    /// staged, or under any error condition of [`crate::compute_md_nm`].
+    pub fn recompute_md_nm(mut self, reference: &[u8], reference_start: u32) -> io::Result<Self> {
+        if self.has_alignment_edits() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "recompute_md_nm cannot be combined with alignment-mutating edits; encode first or \
+                 use set_md_nm",
+            ));
+        }
+        let (md, nm) = crate::md_nm::compute_md_nm(self.src, reference, reference_start)?;
+        self.recomputed_md_nm = true;
+        Ok(self.set_md_nm(md, nm))
+    }
+
+    /// Encodes the edited record into a newly allocated owned [`Record`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors listed for [`RecordEditor::encode_body_into`].
+    pub fn build(self) -> io::Result<Record> {
+        let mut buf = Vec::with_capacity(self.src.as_bytes().len());
+        self.encode_body_into(&mut buf)?;
+        Ok(Record(buf))
+    }
+
     /// Appends the edited BAM record to `dst`, including its leading 4-byte `block_size`
     /// prefix, so the output can be passed to [`Writer::write_framed_bytes`] or a BGZF writer as
     /// is.
@@ -307,12 +472,20 @@ impl<'a> RecordEditor<'a> {
     /// range, or if the core-field edits conflict as described on their setters (a CIGAR whose
     /// query length differs from SEQ, clipping combined with a new position, CIGAR or sequence, a
     /// new sequence combined with slicing, a new CIGAR or sequence for a record whose CIGAR is
-    /// stored in a `CG` field, more than 65,535 CIGAR operations). Returns
+    /// stored in a `CG` field, more than 65,535 CIGAR operations, or
+    /// [`recompute_md_nm`](Self::recompute_md_nm) combined with alignment-mutating edits). Returns
     /// [`io::ErrorKind::InvalidData`] if the source CIGAR or auxiliary data is malformed. On
     /// error `dst` is left exactly as it was before the call.
     pub fn encode_body_into(self, dst: &mut Vec<u8>) -> io::Result<()> {
+        let strict = self.strict;
         let start = dst.len();
-        let res = self.encode_body_inner(dst);
+        let res = self.encode_body_inner(dst).and_then(|()| {
+            if strict {
+                let record = RecordRef::from_bytes(&dst[start..])?;
+                validate_strict(record)?;
+            }
+            Ok(())
+        });
         if res.is_err() {
             dst.truncate(start);
         }
@@ -321,6 +494,12 @@ impl<'a> RecordEditor<'a> {
 
     fn encode_body_inner(self, dst: &mut Vec<u8>) -> io::Result<()> {
         let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg.to_owned());
+        if self.recomputed_md_nm && self.has_alignment_edits() {
+            return Err(invalid(
+                "recompute_md_nm cannot be combined with alignment-mutating edits; encode first or \
+                 use set_md_nm",
+            ));
+        }
         let src = self.src;
         let core = &self.core;
         let orig_len = src.sequence_len();
@@ -527,7 +706,7 @@ impl<'a> RecordEditor<'a> {
         dst.push(0);
         match (&clip, &core.cigar) {
             (Some(plan), _) => {
-                for op in &plan.cigar {
+                for &op in plan.cigar.as_slice() {
                     dst.extend_from_slice(&op.to_bam_u32()?.to_le_bytes());
                 }
             },
@@ -574,7 +753,7 @@ impl<'a> RecordEditor<'a> {
         while pos < aux.len() {
             let (tag_bytes, field_end, ty) = scan_field_bounds(aux, pos)?;
             let tag = Tag::from(tag_bytes);
-            if let Some(idx) = self.edits.iter().rposition(|(t, _)| *t == tag) {
+            if let Some(idx) = self.edits.rposition_tag(tag) {
                 dst.extend_from_slice(&aux[run_start..pos]);
                 run_start = field_end;
                 if idx < 64 {
@@ -582,7 +761,7 @@ impl<'a> RecordEditor<'a> {
                 } else {
                     consumed_extra[idx] = true;
                 }
-                match &self.edits[idx].1 {
+                match &self.edits.get(idx).1 {
                     EditOp::Remove => {},
                     EditOp::Set(val) => val.encode_bam(tag, dst)?,
                     EditOp::SliceArray {
@@ -632,11 +811,80 @@ impl<'a> RecordEditor<'a> {
             };
             if !was_consumed
                 && let EditOp::Set(val) = op
-                && !self.edits[idx + 1..].iter().any(|(t, _)| t == tag)
+                && !self.edits.has_later_tag(idx, *tag)
             {
                 val.encode_bam(*tag, dst)?;
             }
         }
         Ok(())
     }
+}
+
+/// Validates strict SAM/BAM invariants on the encoded record produced by [`RecordEditor`].
+fn validate_strict(record: RecordRef<'_>) -> io::Result<()> {
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+
+    if record.raw_reference_id() < -1 {
+        return Err(invalid(format!(
+            "BAM ref_id {} is less than -1",
+            record.raw_reference_id()
+        )));
+    }
+    if record.raw_alignment_start() < -1 {
+        return Err(invalid(format!(
+            "BAM pos {} is less than -1",
+            record.raw_alignment_start()
+        )));
+    }
+    if record.raw_mate_reference_id() < -1 {
+        return Err(invalid(format!(
+            "BAM next_ref_id {} is less than -1",
+            record.raw_mate_reference_id()
+        )));
+    }
+    if record.raw_mate_alignment_start() < -1 {
+        return Err(invalid(format!(
+            "BAM next_pos {} is less than -1",
+            record.raw_mate_alignment_start()
+        )));
+    }
+
+    let l_seq = record.sequence_len();
+    if l_seq > 0
+        && !record.quality_scores_absent()
+        && let Some(&bad_q) = record.quality_scores().iter().find(|&&q| q > 93)
+    {
+        return Err(invalid(format!(
+            "BAM base quality score {bad_q} exceeds 93"
+        )));
+    }
+
+    let cigar = record.cigar()?;
+    let (_, query_len) = cigar.lengths()?;
+    if !record.flags().is_unmapped() && l_seq > 0 && query_len != l_seq {
+        return Err(invalid(format!(
+            "CIGAR query length {query_len} does not match sequence length {l_seq}"
+        )));
+    }
+
+    let mut seen_inline: Vec<Tag> = Vec::new();
+    let mut seen_set: Option<HashSet<Tag>> = None;
+    for field in record.aux_iter() {
+        let field = field?;
+        if let Some(set) = &mut seen_set {
+            if !set.insert(field.tag) {
+                return Err(invalid(format!("duplicate BAM aux tag {}", field.tag)));
+            }
+        } else if seen_inline.contains(&field.tag) {
+            return Err(invalid(format!("duplicate BAM aux tag {}", field.tag)));
+        } else if seen_inline.len() >= 32 {
+            let mut set: HashSet<Tag> = seen_inline.iter().copied().collect();
+            set.insert(field.tag);
+            seen_set = Some(set);
+        } else {
+            seen_inline.push(field.tag);
+        }
+    }
+
+    Ok(())
 }

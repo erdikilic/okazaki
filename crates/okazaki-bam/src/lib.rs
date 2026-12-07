@@ -33,10 +33,14 @@
 //!   implement `okazaki_sam::FormatSam`, so `okazaki_sam::Writer::write_alignment_record` writes
 //!   them as SAM text.
 //! - [`bai::Index`], [`csi::Index`] and [`IndexedReader`]: read, build and write `.bai` and `.csi`
-//!   indexes, query records overlapping a [`Region`] (1-based, inclusive, parsed from
-//!   `chr1:1,000-2,000`), and read the unplaced unmapped records. CSI indexes support references
-//!   longer than `2^29` bases; the CSI type comes from `okazaki-csi`.
-//!   [`WriterBuilder::set_index_format`] builds either index while writing.
+//!   indexes, query records overlapping one [`Region`] ([`IndexedReader::query`]) or the union of
+//!   several regions ([`IndexedReader::query_regions`], [`MultiQuery`]), and read the unplaced
+//!   unmapped records. CSI indexes support references longer than `2^29` bases; the CSI type comes
+//!   from `okazaki-csi`. [`WriterBuilder::set_index_format`] builds either index while writing.
+//! - [`md_nm`] and [`compute_md_nm`]: `MD`/`NM` auxiliary tag computation against a reference.
+//! - [`pileup`], [`Pileup`], and [`per_base_depth`]: streaming coordinate-sorted pileup and
+//!   difference-array per-base coverage calculation.
+//! - [`base_mods`]: SAMtags `MM`/`ML` base modification decoding (re-exported from `okazaki-sam`).
 //! - [`simd`]: 4-bit sequence packing, unpacking, slicing and GC counting.
 //! - `async::Reader`, `async::Writer`, `async::IndexedReader`: asynchronous BAM reading, writing
 //!   and region queries on Tokio (feature `async`).
@@ -432,15 +436,20 @@ pub mod builder;
 pub mod csi;
 mod index;
 mod indexed_reader;
+pub mod md_nm;
+pub mod pileup;
 pub mod reader;
 pub mod record;
 pub mod simd;
 pub mod writer;
 
 pub use builder::{ClipMode, RecordBuilder, RecordEditor};
-pub use indexed_reader::{IndexedReader, Query};
+pub use indexed_reader::{IndexedReader, MultiQuery, Query};
+pub use md_nm::compute_md_nm;
 pub use okazaki_core::Region;
 pub use okazaki_csi::BinningIndex;
+pub use okazaki_sam::base_mods;
+pub use pileup::{Pileup, PileupColumn, PileupConfig, PileupEntry, per_base_depth};
 pub use rayon;
 pub use reader::{
     BatchIter, Reader, ReaderBuilder, RecordBatch, Records, ZeroCopyBatch, read_header,

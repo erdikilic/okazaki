@@ -321,3 +321,46 @@ fn parallel_methods_without_a_pool() {
     assert_eq!(seen.into_inner(), recs.len());
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn parallel_transform_called_from_within_pool() {
+    let header = header();
+    let recs = records(30_000);
+    let path = write_bam("on_pool.bam", &header, &recs);
+
+    let mut expected = Vec::new();
+    okazaki_bam::write_header(&mut expected, &header).unwrap();
+    for r in &recs {
+        edit(r.as_ref(), &mut expected).unwrap();
+    }
+
+    for threads in [1, 2] {
+        let pool = pool(threads);
+        let pool_ref = Arc::clone(&pool);
+        let path_ref = path.clone();
+        let header_ref = header.clone();
+        let out = pool.install(move || {
+            let mut reader = ReaderBuilder::new()
+                .set_rayon_pool(Arc::clone(&pool_ref))
+                .build_from_path(&path_ref)
+                .unwrap();
+            reader.read_header().unwrap();
+            reader
+                .into_par_transform_on_pool(
+                    &pool_ref,
+                    &header_ref,
+                    CompressionLevel::FAST,
+                    Vec::new(),
+                    |batch, out| {
+                        for rec in batch.iter() {
+                            edit(rec, out)?;
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap()
+        });
+        assert!(decompress(&out) == expected, "on_pool threads={threads}");
+    }
+    let _ = std::fs::remove_file(&path);
+}

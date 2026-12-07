@@ -133,22 +133,33 @@ impl<'a> CigarOps<'a> {
     /// Returns [`io::ErrorKind::InvalidData`] if an operation has an invalid operation code or
     /// either accumulated length overflows `usize`.
     pub fn lengths(&self) -> io::Result<(usize, usize)> {
-        let mut ref_span = 0usize;
-        let mut query_len = 0usize;
-        for op in self.iter() {
-            let op = op?;
-            let len = op.len() as usize;
-            if op.kind().consumes_reference() {
-                ref_span = ref_span.checked_add(len).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "CIGAR reference span overflow")
-                })?;
+        // Bitmasks indexed by 4-bit BAM CIGAR op code (0..=8):
+        //   reference-consuming: M(0), D(2), N(3), =(7), X(8) -> 0x18d
+        //   query-consuming:     M(0), I(1), S(4), =(7), X(8) -> 0x193
+        const REF_MASK: u32 = 0x18d;
+        const QUERY_MASK: u32 = 0x193;
+
+        let mut ref_span = 0u64;
+        let mut query_len = 0u64;
+        for &chunk in self.raw_u32_le.as_chunks::<4>().0 {
+            let word = u32::from_le_bytes(chunk);
+            let op = word & 0x0f;
+            if op > 8 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid BAM CIGAR op code {op}"),
+                ));
             }
-            if op.kind().consumes_query() {
-                query_len = query_len.checked_add(len).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "CIGAR query length overflow")
-                })?;
-            }
+            let len = u64::from(word >> 4);
+            ref_span += len * u64::from((REF_MASK >> op) & 1);
+            query_len += len * u64::from((QUERY_MASK >> op) & 1);
         }
+        let ref_span = usize::try_from(ref_span).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "CIGAR reference span overflow")
+        })?;
+        let query_len = usize::try_from(query_len).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "CIGAR query length overflow")
+        })?;
         Ok((ref_span, query_len))
     }
 }
@@ -446,6 +457,334 @@ impl<'a> RecordRef<'a> {
         (i < self.sequence_len()).then(|| base_at(self.raw_sequence(), i))
     }
 
+    /// Returns base `index` (0-based) as uppercase ASCII (`=ACMGRSVTWYHKDBN`) via an O(1)
+    /// 4-bit lookup without allocating, or `None` if `index` is out of bounds.
+    #[inline]
+    pub fn seq_base(&self, index: usize) -> Option<u8> {
+        self.sequence_base(index)
+    }
+
+    /// Returns the 0-based start index of the aligned portion of the query sequence: the total
+    /// length of leading soft clips (`S`), skipping any leading hard clips (`H`).
+    ///
+    /// Returns `Ok(0)` for unmapped records or records without a CIGAR.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if the CIGAR contains an invalid operation code,
+    /// overflows `usize`, or has a malformed `CG` long-CIGAR auxiliary field.
+    pub fn query_alignment_start(&self) -> io::Result<usize> {
+        if self.flags().is_unmapped() {
+            return Ok(0);
+        }
+        let mut start = 0usize;
+        for op in self.cigar()?.iter() {
+            let op = op?;
+            match op.kind() {
+                CigarKind::HardClip => {},
+                CigarKind::SoftClip => {
+                    start = start.checked_add(op.len() as usize).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "CIGAR query alignment start overflow",
+                        )
+                    })?;
+                },
+                _ => break,
+            }
+        }
+        Ok(start)
+    }
+
+    /// Returns the 0-based exclusive end index of the aligned portion of the query sequence
+    /// (excluding trailing soft clips `S` and hard clips `H`).
+    ///
+    /// Returns `Ok(0)` for unmapped records or records without a CIGAR.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if the CIGAR contains an invalid operation code,
+    /// overflows `usize`, or has a malformed `CG` long-CIGAR auxiliary field.
+    pub fn query_alignment_end(&self) -> io::Result<usize> {
+        if self.flags().is_unmapped() {
+            return Ok(0);
+        }
+        let mut qpos = 0usize;
+        let mut end = 0usize;
+        let mut leading = true;
+        for op in self.cigar()?.iter() {
+            let op = op?;
+            let len = op.len() as usize;
+            match op.kind() {
+                CigarKind::HardClip => {},
+                CigarKind::SoftClip => {
+                    qpos = qpos.checked_add(len).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "CIGAR query alignment end overflow",
+                        )
+                    })?;
+                    if leading {
+                        end = qpos;
+                    }
+                },
+                kind => {
+                    leading = false;
+                    if kind.consumes_query() {
+                        qpos = qpos.checked_add(len).ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "CIGAR query alignment end overflow",
+                            )
+                        })?;
+                    }
+                    end = qpos;
+                },
+            }
+        }
+        Ok(end)
+    }
+
+    /// Returns contiguous aligned blocks `(ref_pos_0based, query_pos_0based, len)` for every
+    /// non-empty `M`, `=`, or `X` CIGAR operation.
+    ///
+    /// Returns an empty `Vec` for unmapped records or records without a position.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if the CIGAR contains an invalid operation code,
+    /// coordinates overflow, or a `CG` long-CIGAR auxiliary field is malformed.
+    pub fn aligned_blocks(&self) -> io::Result<Vec<(u32, usize, u32)>> {
+        if self.flags().is_unmapped() {
+            return Ok(Vec::new());
+        }
+        let Some(mut rpos) = self.zero_based_start() else {
+            return Ok(Vec::new());
+        };
+        let cigar = self.cigar()?;
+        let mut blocks = Vec::new();
+        let mut qpos = 0usize;
+        for op in cigar.iter() {
+            let op = op?;
+            let len = op.len();
+            match op.kind() {
+                CigarKind::Match | CigarKind::SequenceMatch | CigarKind::SequenceMismatch => {
+                    if len > 0 {
+                        blocks.push((rpos, qpos, len));
+                    }
+                    rpos = rpos.checked_add(len).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "aligned block reference coordinate overflow",
+                        )
+                    })?;
+                    qpos = qpos.checked_add(len as usize).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "aligned block query coordinate overflow",
+                        )
+                    })?;
+                },
+                CigarKind::Insertion | CigarKind::SoftClip => {
+                    qpos = qpos.checked_add(len as usize).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "aligned block query coordinate overflow",
+                        )
+                    })?;
+                },
+                CigarKind::Deletion | CigarKind::Skip => {
+                    rpos = rpos.checked_add(len).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "aligned block reference coordinate overflow",
+                        )
+                    })?;
+                },
+                CigarKind::HardClip | CigarKind::Pad => {},
+            }
+        }
+        Ok(blocks)
+    }
+
+    /// Returns per-position `(query_pos_0based, ref_pos_0based)` alignment pairs across `M`, `=`,
+    /// `X`, `I`, `S`, `D`, and `N` CIGAR operations.
+    ///
+    /// - `M`, `=`, `X` emit `(Some(query_pos), Some(ref_pos))`.
+    /// - `I`, `S` emit `(Some(query_pos), None)`.
+    /// - `D`, `N` emit `(None, Some(ref_pos))`.
+    /// - `H`, `P` emit no pairs.
+    ///
+    /// Returns an empty `Vec` for unmapped records or records without a position.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if the CIGAR contains an invalid operation code,
+    /// coordinates overflow, or a `CG` long-CIGAR auxiliary field is malformed.
+    pub fn aligned_pairs(&self) -> io::Result<Vec<(Option<usize>, Option<u32>)>> {
+        if self.flags().is_unmapped() {
+            return Ok(Vec::new());
+        }
+        let Some(mut rpos) = self.zero_based_start() else {
+            return Ok(Vec::new());
+        };
+        let cigar = self.cigar()?;
+        let mut pairs = Vec::new();
+        let mut qpos = 0usize;
+        for op in cigar.iter() {
+            let op = op?;
+            let len = op.len();
+            match op.kind() {
+                CigarKind::Match | CigarKind::SequenceMatch | CigarKind::SequenceMismatch => {
+                    let next_r = rpos.checked_add(len).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "aligned pair reference coordinate overflow",
+                        )
+                    })?;
+                    let next_q = qpos.checked_add(len as usize).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "aligned pair query coordinate overflow",
+                        )
+                    })?;
+                    pairs.reserve(len as usize);
+                    for i in 0..len {
+                        pairs.push((Some(qpos + i as usize), Some(rpos + i)));
+                    }
+                    rpos = next_r;
+                    qpos = next_q;
+                },
+                CigarKind::Insertion | CigarKind::SoftClip => {
+                    let next_q = qpos.checked_add(len as usize).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "aligned pair query coordinate overflow",
+                        )
+                    })?;
+                    pairs.reserve(len as usize);
+                    for i in 0..len as usize {
+                        pairs.push((Some(qpos + i), None));
+                    }
+                    qpos = next_q;
+                },
+                CigarKind::Deletion | CigarKind::Skip => {
+                    let next_r = rpos.checked_add(len).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "aligned pair reference coordinate overflow",
+                        )
+                    })?;
+                    pairs.reserve(len as usize);
+                    for i in 0..len {
+                        pairs.push((None, Some(rpos + i)));
+                    }
+                    rpos = next_r;
+                },
+                CigarKind::HardClip | CigarKind::Pad => {},
+            }
+        }
+        Ok(pairs)
+    }
+
+    /// Decodes `MM`/`ML` (or legacy `Mm`/`Ml`) base modification auxiliary tags against this
+    /// record's sequence and strand orientation.
+    ///
+    /// Selects `MM` (or legacy `Mm` when `MM` is absent) and, independently, `ML` (or legacy
+    /// `Ml` when `ML` is absent), as htslib does, so `MM` may pair with `Ml`. Returns an empty
+    /// `Vec` if neither `MM` nor `Mm` is present.
+    ///
+    /// When an `MN` tag is present and `SEQ` is not empty, `MN` must be an integer equal to the
+    /// `SEQ` length; otherwise the `MM` deltas were computed against a different (for example
+    /// unclipped) sequence and the record is rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if auxiliary data is malformed, if `MM`/`Mm` is not
+    /// a `Z` string, if `MN` does not match the `SEQ` length, if `ML`/`Ml` is not a `B:C` array,
+    /// or under any error condition of [`okazaki_sam::base_mods::decode_base_modifications`].
+    pub fn base_modifications(&self) -> io::Result<Vec<sam::base_mods::BaseModification>> {
+        const LEGACY_MM: Tag = Tag::new(b'M', b'm');
+        const LEGACY_ML: Tag = Tag::new(b'M', b'l');
+
+        let mut mm: Option<AuxValue<'a>> = None;
+        let mut legacy_mm: Option<AuxValue<'a>> = None;
+        let mut ml: Option<AuxValue<'a>> = None;
+        let mut legacy_ml: Option<AuxValue<'a>> = None;
+        let mut mn: Option<AuxValue<'a>> = None;
+
+        for field in self.aux_iter() {
+            let field = field?;
+            let slot = match field.tag {
+                Tag::BASE_MODIFICATIONS => &mut mm,
+                LEGACY_MM => &mut legacy_mm,
+                Tag::BASE_MODIFICATION_PROBABILITIES => &mut ml,
+                LEGACY_ML => &mut legacy_ml,
+                Tag::BASE_MODIFICATION_SEQUENCE_LENGTH => &mut mn,
+                _ => continue,
+            };
+            if slot.is_none() {
+                *slot = Some(field.value);
+            }
+        }
+
+        let Some(mm_val) = mm.or(legacy_mm) else {
+            return Ok(Vec::new());
+        };
+        let mm_bytes = mm_val.as_str_bytes().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MM/Mm auxiliary tag must be a Z string",
+            )
+        })?;
+        let seq_len = self.sequence_len();
+        if let Some(mn) = mn
+            && seq_len != 0
+            && mn.as_int() != i64::try_from(seq_len).ok()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MM/MN data length is incompatible with SEQ length",
+            ));
+        }
+        let ml_bytes = match ml.or(legacy_ml) {
+            None => None,
+            Some(val) => {
+                let bytes = val.as_array().and_then(|a| a.as_u8()).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ML/Ml auxiliary tag must be a B:C array",
+                    )
+                })?;
+                Some(bytes)
+            },
+        };
+
+        let seq = self.sequence_to_vec();
+        sam::base_mods::decode_base_modifications(
+            mm_bytes,
+            ml_bytes,
+            &seq,
+            self.flags().is_reverse_complemented(),
+        )
+    }
+
+    /// Computes `(MD, NM)` auxiliary tag values for this record against `reference`, where
+    /// `reference` begins at 0-based coordinate `reference_start`.
+    ///
+    /// Convenience wrapper around [`crate::compute_md_nm`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors listed for [`crate::compute_md_nm`].
+    pub fn compute_md_nm(
+        &self,
+        reference: &[u8],
+        reference_start: u32,
+    ) -> io::Result<(Vec<u8>, u32)> {
+        crate::md_nm::compute_md_nm(*self, reference, reference_start)
+    }
+
     /// Counts `G` and `C` bases on the packed 4-bit sequence without unpacking it (see
     /// [`simd::count_gc_packed`]).
     #[inline]
@@ -591,17 +930,44 @@ fn reference_name(header: &Header, id: Option<usize>) -> io::Result<Option<&[u8]
     }
 }
 
+const DIGIT_PAIRS: [[u8; 2]; 100] = {
+    let mut t = [[0u8; 2]; 100];
+    let mut i = 0;
+    while i < 100 {
+        t[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+        i += 1;
+    }
+    t
+};
+
 #[inline]
-fn push_u32(out: &mut Vec<u8>, mut n: u32) {
+pub(crate) fn push_u32(out: &mut Vec<u8>, mut n: u32) {
+    if n < 10 {
+        out.push(b'0' + n as u8);
+        return;
+    }
+    if n < 100 {
+        out.extend_from_slice(&DIGIT_PAIRS[n as usize]);
+        return;
+    }
     let mut buf = [0u8; 10];
     let mut i = buf.len();
-    loop {
+    while n >= 100 {
+        let rem = (n % 100) as usize;
+        n /= 100;
+        i -= 2;
+        let pair = DIGIT_PAIRS[rem];
+        buf[i] = pair[0];
+        buf[i + 1] = pair[1];
+    }
+    if n >= 10 {
+        let pair = DIGIT_PAIRS[n as usize];
+        i -= 2;
+        buf[i] = pair[0];
+        buf[i + 1] = pair[1];
+    } else {
         i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+        buf[i] = b'0' + n as u8;
     }
     out.extend_from_slice(&buf[i..]);
 }
@@ -620,6 +986,14 @@ impl FormatSam for RecordRef<'_> {
     /// [`sam::Record::format_into`], except that a repeated tag is written rather than
     /// rejected.
     fn format_sam_into(&self, header: &Header, out: &mut Vec<u8>) -> io::Result<()> {
+        let len = self.sequence_len();
+        out.reserve(
+            self.l_read_name()
+                + usize::from(self.n_cigar_op()) * 4
+                + len * 2
+                + self.raw_aux().len() * 2
+                + 64,
+        );
         match self.name() {
             Some(name) if !name.is_empty() => out.extend_from_slice(name),
             _ => out.push(b'*'),
@@ -655,18 +1029,15 @@ impl FormatSam for RecordRef<'_> {
         out.push(b'\t');
         push_i32(out, self.template_length());
         out.push(b'\t');
-        let len = self.sequence_len();
         if len == 0 {
             out.extend_from_slice(b"*\t*");
         } else {
-            let start = out.len();
-            simd::unpack_seq_scalar(self.raw_sequence(), out);
-            out.truncate(start + len);
+            simd::unpack_seq_append(self.raw_sequence(), len, out);
             out.push(b'\t');
             if self.quality_scores_absent() {
                 out.push(b'*');
             } else {
-                out.extend(self.quality_scores().iter().map(|&q| q.min(93) + 33));
+                simd::append_phred_as_ascii(self.quality_scores(), out);
             }
         }
         for field in self.aux_iter() {

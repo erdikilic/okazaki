@@ -125,3 +125,34 @@ fn editor_set_twice_appends_a_missing_tag_once() {
         Some(2)
     );
 }
+
+#[test]
+fn editor_small_edits_inline_and_overflow_semantics() {
+    let source = records()[0].clone();
+    // 1..=4 edits stay inline; >4 spills into overflow; >64 uses consumed_extra.
+    let mut ed = RecordEditor::new(source.as_ref());
+    let mut expected = Vec::new();
+    for i in 0u8..70 {
+        let tag = Tag::new(b'x', b'0' + (i % 10));
+        // Overwrite tags across inline (0..4) and overflow (4..70) slots.
+        let unique = Tag::new(b'a' + (i / 26), b'a' + (i % 26));
+        ed = ed.set_aux(unique, AuxValueBuf::UInt8(i));
+        expected.push((unique, i64::from(i)));
+        if i == 1 {
+            ed = ed.set_aux(tag, AuxValueBuf::UInt8(10));
+        } else if i == 6 {
+            ed = ed.set_aux(tag, AuxValueBuf::UInt8(99));
+        } else if i == 11 {
+            ed = ed.remove_aux(tag);
+        }
+    }
+    let mut dst = Vec::new();
+    ed.encode_body_into(&mut dst).unwrap();
+    let edited = Record::from_bytes(dst).unwrap();
+    let r = edited.as_ref();
+    for (tag, val) in expected {
+        assert_eq!(r.aux_get(tag).unwrap().unwrap().as_int(), Some(val));
+    }
+    // x1 was set at i=1 (inline), overwritten at i=6 (overflow), and removed at i=11 (overflow).
+    assert_eq!(r.aux_get(Tag::new(b'x', b'1')).unwrap(), None);
+}

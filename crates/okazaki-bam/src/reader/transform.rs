@@ -1,24 +1,110 @@
 //! Parallel read-transform-write pipeline over [`ZeroCopyBatch`]es.
 
+use std::cell::Cell;
 use std::io::{self, Read, Write};
-use std::sync::{Condvar, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use okazaki_bgzf::{CompressionLevel, MultithreadedReader as BgzfMtReader};
 use okazaki_sam::Header;
 
 use super::{Reader, ZeroCopyBatch, default_pool};
 
+/// Upper bound on capacity retained in reusable worker framing and block buffers.
+const MAX_REUSABLE_BUF_CAP: usize = 16 << 20;
+
+thread_local! {
+    /// Reusable uncompressed BAM framing scratch buffer for transform workers.
+    static TRANSFORM_FRAMED: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+/// Borrows the thread-local framing buffer using [`Cell::take`] (safe under Rayon work-stealing
+/// re-entrancy) and returns its capacity on drop, including on error or unwind.
+struct TlFramedGuard {
+    buf: Vec<u8>,
+}
+
+impl TlFramedGuard {
+    fn take(hint: usize) -> Self {
+        let mut buf = TRANSFORM_FRAMED.try_with(Cell::take).unwrap_or_default();
+        buf.clear();
+        if buf.capacity() < hint {
+            buf.reserve(hint);
+        }
+        Self { buf }
+    }
+}
+
+impl Drop for TlFramedGuard {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        if buf.capacity() <= MAX_REUSABLE_BUF_CAP {
+            let _ = TRANSFORM_FRAMED.try_with(|cell| {
+                let prev = cell.take();
+                if buf.capacity() > prev.capacity() {
+                    cell.set(buf);
+                } else {
+                    cell.set(prev);
+                }
+            });
+        }
+    }
+}
+
+/// Written batch progress and stop state shared across stages of
+/// [`Reader::into_par_transform_on_pool`].
+struct TransformProgress {
+    written_seq: AtomicU64,
+    stopped: AtomicBool,
+    admit_waiting: AtomicBool,
+    wait: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl TransformProgress {
+    fn new() -> Self {
+        Self {
+            written_seq: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
+            admit_waiting: AtomicBool::new(false),
+            wait: Mutex::new(()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn mark_written(&self, next: u64) {
+        self.written_seq.store(next, Ordering::SeqCst);
+        if self.admit_waiting.load(Ordering::SeqCst) {
+            let _guard = self
+                .wait
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.cvar.notify_all();
+        }
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if self.admit_waiting.load(Ordering::SeqCst) {
+            let _guard = self
+                .wait
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.cvar.notify_all();
+        }
+    }
+}
+
 /// Marks an [`Reader::into_par_transform`] pipeline as stopped when dropped, waking a reader
 /// that waits for room in the in-flight window.
-struct StopOnDrop<'a>(&'a (Mutex<(u64, bool)>, Condvar));
+struct StopOnDrop<'a>(&'a TransformProgress);
 
 impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
-        let (lock, cvar) = self.0;
-        lock.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .1 = true;
-        cvar.notify_all();
+        self.0.stop();
     }
 }
 
@@ -67,8 +153,10 @@ impl<R: Read + Send + 'static> Reader<BgzfMtReader<R>> {
     ///
     /// # Errors
     ///
-    /// Returns the first error from `f`, from reading or validating the input, from compressing,
-    /// or from writing to `out`. Output written before the error is incomplete.
+    /// Returns the first error from `f`, from reading or validating the input (including
+    /// [`io::ErrorKind::InvalidData`] for a `block_size` above `i32::MAX`, the htslib limit),
+    /// from compressing, or from writing to `out`. Output written before the error is
+    /// incomplete.
     ///
     /// [`RecordEditor::write_framed_into`]: crate::RecordEditor::write_framed_into
     /// [`RecordRef::write_framed_into`]: crate::RecordRef::write_framed_into
@@ -91,54 +179,84 @@ impl<R: Read + Send + 'static> Reader<BgzfMtReader<R>> {
         out.write_all(&blocks)?;
 
         let max_in_flight = 4 * pool.current_num_threads().max(1) as u64 + 4;
-        // Batches written so far, and whether the writer has stopped.
-        let progress = (Mutex::new((0u64, false)), Condvar::new());
+        let ring_len = (max_in_flight as usize).next_power_of_two();
+        let ring_mask = ring_len - 1;
+        let on_pool = pool.current_thread_index().is_some();
+        let progress = TransformProgress::new();
+
         std::thread::scope(|scope| {
             // Created inside the scope so that unwinding drops `tx`, which ends the writer.
-            let (tx, rx) = mpsc::channel::<(u64, Vec<u8>)>();
+            let (tx, rx) = crossbeam_channel::unbounded::<(u64, Vec<u8>)>();
+            let (recycle_tx, recycle_rx) =
+                crossbeam_channel::bounded::<Vec<u8>>(max_in_flight as usize + 4);
             let progress = &progress;
             let writer = std::thread::Builder::new()
                 .name("okazaki-bam-wr".into())
                 .spawn_scoped(scope, move || -> io::Result<W> {
-                    let mut pending = std::collections::BTreeMap::new();
+                    let _stop = StopOnDrop(progress);
+                    let mut ring: Vec<Option<Vec<u8>>> = vec![None; ring_len];
                     let mut next = 0u64;
-                    let result = (|| {
-                        for (seq, bytes) in rx {
-                            pending.insert(seq, bytes);
-                            while let Some(bytes) = pending.remove(&next) {
-                                out.write_all(&bytes)?;
-                                next += 1;
-                                let (lock, cvar) = progress;
-                                lock.lock().unwrap().0 = next;
-                                cvar.notify_all();
+                    for (seq, bytes) in rx {
+                        let slot = (seq as usize) & ring_mask;
+                        debug_assert!(ring[slot].is_none());
+                        ring[slot] = Some(bytes);
+                        while let Some(mut bytes) = ring[(next as usize) & ring_mask].take() {
+                            out.write_all(&bytes)?;
+                            bytes.clear();
+                            if bytes.capacity() <= MAX_REUSABLE_BUF_CAP {
+                                let _ = recycle_tx.try_send(bytes);
                             }
+                            next += 1;
+                            progress.mark_written(next);
                         }
-                        Ok(())
-                    })();
-                    let (lock, cvar) = progress;
-                    lock.lock().unwrap().1 = true;
-                    cvar.notify_all();
-                    result.map(|()| out)
+                    }
+                    Ok(out)
                 })
                 .expect("failed to spawn the BAM writer thread");
+
             let read = self.par_batches(
                 pool,
-                |seq| {
-                    let (lock, cvar) = progress;
-                    let mut state = lock.lock().unwrap();
-                    while !state.1 && seq >= state.0 + max_in_flight {
-                        state = cvar.wait(state).unwrap();
+                |seq| loop {
+                    if progress.stopped.load(Ordering::Acquire) {
+                        return false;
                     }
-                    !state.1
+                    if seq < progress.written_seq.load(Ordering::Acquire) + max_in_flight {
+                        return true;
+                    }
+                    if on_pool {
+                        // The coordinator runs on a worker of `pool`: drive pending tasks while
+                        // waiting so a small or single-threaded pool cannot deadlock.
+                        if pool.yield_now() != Some(rayon::Yield::Executed) {
+                            std::thread::sleep(Duration::from_micros(200));
+                        }
+                    } else {
+                        let guard = progress
+                            .wait
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        progress.admit_waiting.store(true, Ordering::SeqCst);
+                        if !progress.stopped.load(Ordering::SeqCst)
+                            && seq >= progress.written_seq.load(Ordering::SeqCst) + max_in_flight
+                        {
+                            let _guard = progress
+                                .cvar
+                                .wait(guard)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        progress.admit_waiting.store(false, Ordering::Release);
+                    }
                 },
                 |seq, batch| {
                     // A batch that fails or panics never reaches the writer, so the writer can
                     // never pass it; mark the pipeline stopped so that `admit` stops waiting.
                     let stop = StopOnDrop(progress);
-                    let mut framed = Vec::with_capacity(batch.raw_len_hint());
-                    f(batch, &mut framed)?;
-                    let mut blocks = Vec::with_capacity(framed.len() / 2 + 64);
-                    okazaki_bgzf::encode_blocks(level, &framed, &mut blocks)?;
+                    let mut framed = TlFramedGuard::take(batch.raw_len_hint());
+                    f(batch, &mut framed.buf)?;
+                    let mut blocks = recycle_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(framed.buf.len() / 2 + 64));
+                    blocks.clear();
+                    okazaki_bgzf::encode_blocks(level, &framed.buf, &mut blocks)?;
                     std::mem::forget(stop);
                     // The writer only disconnects after an error, which is reported below.
                     let _ = tx.send((seq, blocks));

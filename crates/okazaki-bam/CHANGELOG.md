@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0 - 2026-12-07
+
+### Added
+
+  * `RecordRef` helpers: `seq_base`, `query_alignment_start`/`end`, `aligned_blocks`,
+    `aligned_pairs`, `base_modifications`, `compute_md_nm`.
+  * `md_nm` module and `RecordEditor::{set_md_nm, recompute_md_nm, set_strict}`.
+  * `pileup` module and `per_base_depth`.
+  * `IndexedReader::query_regions` (multi-region union, no duplicates).
+
+### Changed
+
+  * MD/NM, pileup `min_mapq` and `per_base_depth` follow `samtools calmd`, `mpileup` and
+    `depth`; SEQ packing maps `U` and `0123` as htslib does.
+
+### Performance
+
+  * More SIMD kernels (including NEON) and a faster `into_par_transform`.
+
 ## 0.1.1 - 2026-12-07
 
 ### Fixed

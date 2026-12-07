@@ -162,7 +162,7 @@ pub(crate) fn append_exact<R: Read>(
 /// Appends `len` bytes from `reader` to `dst`, copying straight from `fill_buf()` without
 /// zero-filling `dst` or using an intermediate buffer.
 #[inline]
-fn append_exact_bufread<R: BufRead>(
+pub(crate) fn append_exact_bufread<R: BufRead>(
     reader: &mut R,
     dst: &mut Vec<u8>,
     mut len: usize,
@@ -191,7 +191,7 @@ fn append_exact_bufread<R: BufRead>(
 /// Reads a 4-byte LE `block_size` from a `BufRead`, directly from its buffer when it holds all
 /// four bytes; returns `Ok(None)` on clean EOF.
 #[inline]
-fn read_block_size_bufread<R: BufRead>(reader: &mut R) -> io::Result<Option<usize>> {
+pub(crate) fn read_block_size_bufread<R: BufRead>(reader: &mut R) -> io::Result<Option<usize>> {
     loop {
         match reader.fill_buf() {
             Ok(avail) if avail.len() >= 4 => {

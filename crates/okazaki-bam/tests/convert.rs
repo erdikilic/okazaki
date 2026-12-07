@@ -37,7 +37,7 @@ fn sam_text_round_trip_is_byte_identical() {
     for record in &records {
         writer.write_alignment_record(&header, record).unwrap();
     }
-    let text = writer.into_inner();
+    let text = writer.into_inner().unwrap();
 
     let mut reader = sam::Reader::new(Cursor::new(text));
     let read_header = reader.read_header().unwrap();

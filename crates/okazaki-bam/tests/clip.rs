@@ -680,3 +680,65 @@ fn random_clips_preserve_the_alignment_of_remaining_bases() {
     }
     assert!(checked > 2_000, "{checked}");
 }
+
+#[test]
+fn clipping_long_cigar_spills_past_inline_stack_capacity() {
+    // 15 ops growing to 17 ops when both ends soft-clip, and 25 ops starting above capacity 16.
+    let mut ops15 = Vec::new();
+    for i in 0..15 {
+        let kind = if i % 2 == 0 {
+            CigarKind::Match
+        } else {
+            CigarKind::Deletion
+        };
+        ops15.push(CigarOp::new(kind, 4));
+    }
+    let text15: String = ops15.iter().map(ToString::to_string).collect();
+    let src15 = record(&text15);
+    let clipped15 = edit(&src15, |e| {
+        e.clip_alignment_start(2, ClipMode::Soft)
+            .clip_alignment_end(2, ClipMode::Soft)
+    })
+    .unwrap();
+    let got15 = parse_cigar(&cigar_string(&clipped15));
+    assert_eq!(got15.len(), 17);
+    assert_eq!(
+        got15.first().copied(),
+        Some(CigarOp::new(CigarKind::SoftClip, 2))
+    );
+    assert_eq!(
+        got15.last().copied(),
+        Some(CigarOp::new(CigarKind::SoftClip, 2))
+    );
+    assert_eq!(clipped15.as_ref().alignment_start(), Some(POS + 3));
+
+    let mut ops25 = Vec::new();
+    for i in 0..25 {
+        let kind = if i % 2 == 0 {
+            CigarKind::Match
+        } else {
+            CigarKind::Insertion
+        };
+        ops25.push(CigarOp::new(kind, 3));
+    }
+    let text25: String = ops25.iter().map(ToString::to_string).collect();
+    let src25 = record(&text25);
+    let clipped25 = edit(&src25, |e| {
+        e.clip_alignment_start(5, ClipMode::Hard)
+            .clip_alignment_end(5, ClipMode::Hard)
+    })
+    .unwrap();
+    let got25 = parse_cigar(&cigar_string(&clipped25));
+    assert_eq!(
+        got25.first().copied(),
+        Some(CigarOp::new(CigarKind::HardClip, 6))
+    );
+    assert_eq!(
+        got25.last().copied(),
+        Some(CigarOp::new(CigarKind::HardClip, 6))
+    );
+    assert_eq!(
+        clipped25.as_ref().sequence_len(),
+        src25.as_ref().sequence_len() - 12
+    );
+}

@@ -8,7 +8,7 @@ use okazaki_core::Region;
 use okazaki_csi::Chunk;
 use okazaki_sam::Header;
 
-use crate::reader::append_exact;
+use crate::reader::{append_exact_bufread, read_block_size_bufread};
 use crate::record::{Record, RecordRef, validate_record_bytes};
 
 /// One record of a coordinate-sorted BAM stream, as seen by an index builder.
@@ -138,28 +138,11 @@ pub(crate) fn walk_sorted_records<R: Read>(
     let mut rec = Record::default();
     loop {
         let start = reader.virtual_position();
-        let mut len_buf = [0u8; 4];
-        let mut got = 0;
-        while got < 4 {
-            let n = match reader.read(&mut len_buf[got..]) {
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            };
-            match n {
-                0 if got == 0 => return Ok(placer.unplaced_unmapped()),
-                0 => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated BAM block_size while indexing",
-                    ));
-                },
-                k => got += k,
-            }
-        }
-        let block_size = u32::from_le_bytes(len_buf) as usize;
+        let Some(block_size) = read_block_size_bufread(reader)? else {
+            return Ok(placer.unplaced_unmapped());
+        };
         rec.0.clear();
-        append_exact(reader, &mut rec.0, block_size)?;
+        append_exact_bufread(reader, &mut rec.0, block_size)?;
         validate_record_bytes(&rec.0)?;
         let end = reader.virtual_position();
         if let Some(placed) = placer.place(rec.as_ref(), start, end)? {
