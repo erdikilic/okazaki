@@ -366,3 +366,49 @@ fn pairs_match_for_bgzf_across_small_and_large_pools() {
     let _ = std::fs::remove_file(a);
     let _ = std::fs::remove_file(b);
 }
+
+/// Pairs of BGZF files without the end-of-file marker are read and reported by default, and are
+/// an `UnexpectedEof` error with `set_require_eof_block(true)`; the quality-line setting reads
+/// back for both files.
+#[test]
+fn paired_reader_reports_or_requires_the_bgzf_eof_block() {
+    let bgzf_cut = |data: &[u8]| {
+        let mut w = okazaki_bgzf::Writer::new(Vec::new());
+        w.write_all(data).unwrap();
+        let full = w.finish().unwrap();
+        full[..full.len() - okazaki_bgzf::EOF_BLOCK.len()].to_vec()
+    };
+    let (t1, t2) = pair_texts(500, true);
+    let (a, b) = (
+        tmp("cut1.fq.bgz", &bgzf_cut(&t1)),
+        tmp("cut2.fq.bgz", &bgzf_cut(&t2)),
+    );
+    let read_all = |reader: &PairedReader| -> std::io::Result<usize> {
+        let mut pairs = reader.pairs()?;
+        let (mut r1, mut r2) = (Record::default(), Record::default());
+        let mut n = 0;
+        while pairs.read_pair(&mut r1, &mut r2)? {
+            n += 1;
+        }
+        Ok(n)
+    };
+
+    let reader = PairedReader::from_paths(&a, &b).unwrap();
+    assert!(reader.scan_quality_lines());
+    assert_eq!(read_all(&reader).unwrap(), 500);
+    assert!(reader.eof_block_missing());
+
+    let reader = PairedReader::from_paths(&a, &b)
+        .unwrap()
+        .set_require_eof_block(true)
+        .set_scan_quality_lines(false);
+    assert!(!reader.scan_quality_lines());
+    let err = read_all(&reader).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof, "{err}");
+    let err = reader
+        .par_for_each_batch_on_pool(&pool(2), |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof, "{err}");
+    std::fs::remove_file(a).unwrap();
+    std::fs::remove_file(b).unwrap();
+}

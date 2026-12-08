@@ -15,12 +15,14 @@ categories = ["science::bioinformatics", "parser-implementations"]
 [features]
 default = ["libdeflate"]
 libdeflate = ["okazaki-bgzf/libdeflate"]
+zlib-rs = ["okazaki-bgzf/zlib-rs"]
 async = ["dep:async-compression", "dep:tokio", "okazaki-bgzf/async"]
 zstd = ["dep:zstd", "async-compression?/zstd"]
 
 [dependencies]
 async-compression = { workspace = true, optional = true, features = ["gzip"] }
-okazaki-bgzf = { path = "../okazaki-bgzf", version = "0.2.0", default-features = false, features = ["parallel-gz"] }
+okazaki-bgzf = { workspace = true, features = ["parallel-gz"] }
+okazaki-core.workspace = true
 okazaki-sam.workspace = true
 crossbeam-channel.workspace = true
 flate2.workspace = true

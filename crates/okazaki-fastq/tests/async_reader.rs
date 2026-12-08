@@ -469,3 +469,38 @@ async fn set_multiline_mid_stream_continues_after_buffered_records() {
     assert_eq!(rec.as_ref().quality_scores(), b"@");
     assert!(!reader.read_record(&mut rec).await.unwrap());
 }
+
+/// BGZF input without the end-of-file marker is read and reported by default, and is an
+/// `UnexpectedEof` error after the records with `set_require_eof_block(true)`.
+#[tokio::test(flavor = "current_thread")]
+async fn missing_bgzf_eof_block_is_reported_or_required() {
+    let text = fastq(2_000);
+    let full = bgzf(&text);
+    let cut = full[..full.len() - okazaki_bgzf::EOF_BLOCK.len()].to_vec();
+    let expected = read_sync(&text);
+
+    let reader = AsyncReader::from_compressed(Cursor::new(cut.clone()))
+        .await
+        .unwrap();
+    let status = reader.eof_block_status();
+    assert_eq!(read_async(reader).await, expected);
+    assert!(status.eof_block_missing());
+
+    let reader = okazaki_fastq::r#async::ReaderBuilder::new()
+        .set_require_eof_block(true)
+        .build_from_reader(Cursor::new(cut))
+        .await
+        .unwrap();
+    let (records, err) = read_async(reader).await;
+    assert_eq!(records, expected.0);
+    assert_eq!(err, Some(io::ErrorKind::UnexpectedEof));
+
+    let reader = okazaki_fastq::r#async::ReaderBuilder::new()
+        .set_require_eof_block(true)
+        .build_from_reader(Cursor::new(full))
+        .await
+        .unwrap();
+    let status = reader.eof_block_status();
+    assert_eq!(read_async(reader).await, expected);
+    assert!(!status.eof_block_missing());
+}

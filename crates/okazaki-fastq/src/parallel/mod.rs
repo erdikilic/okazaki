@@ -3,8 +3,8 @@
 //! [`ParallelReader`] detects plain, BGZF (`.fastq.bgz` or BGZF `.fastq.gz`), plain gzip
 //! (`.fastq.gz`), and Zstandard (`.fastq.zst`, with the `zstd` feature) input from the leading
 //! bytes of a file or stream, and parses records in place inside recycled buffers
-//! ([`OwnedBatch`] for BGZF, 1 MiB slabs for plain and gzip input) on a Rayon pool, without a heap
-//! allocation per record.
+//! ([`OwnedBatch`] for BGZF, per-thread read buffers for plain files, 1 MiB slabs for streams and
+//! compressed input) on a Rayon pool, without a heap allocation per record.
 
 use std::fmt;
 use std::fs::File;
@@ -14,11 +14,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Sender;
-use okazaki_bgzf::OwnedBatch;
 use okazaki_bgzf::parallel_gz::ParallelGzConfig;
+use okazaki_bgzf::{EofBlockStatus, OwnedBatch};
 
 use crate::reader::{Compression, Reader, decoder, detect_compression, read_magic, zstd_decoder};
 use crate::record::{FastqSpan, RecordRef};
+use crate::scan::QualityLines;
 
 mod dispatch;
 mod gzip;
@@ -34,8 +35,9 @@ pub(crate) use pool::{CallbackPanic, default_pool, recv_while_helping};
 const PLAIN_CHUNK_BYTES: usize = 1 << 20;
 
 /// Smallest pool for which plain gzip is inflated in parallel. A speculative decoding thread is
-/// slower than a sequential one, so smaller pools inflate on one dedicated thread instead.
-const PARALLEL_GZ_MIN_THREADS: usize = 3;
+/// slower than a sequential one, but two of them already outrun one sequential decoder; a pool of
+/// one thread inflates on one dedicated thread instead.
+const PARALLEL_GZ_MIN_THREADS: usize = 2;
 
 /// Smallest compressed file inflated in parallel by default: below it, filling the parallel
 /// pipeline costs more than it saves.
@@ -113,7 +115,8 @@ impl BatchBacking {
         }
     }
 
-    /// Spans of the records delivered from scan marks.
+    /// Spans of the records delivered from scan marks. They come from another crate's buffer, so
+    /// they are sliced with bounds checks.
     #[inline]
     fn chain_spans(&self) -> &[[u32; spec::SPAN_WORDS]] {
         match self {
@@ -253,17 +256,40 @@ pub(crate) struct ZeroCopyRangeIter<'a> {
 impl<'a> Iterator for ZeroCopyRangeIter<'a> {
     type Item = RecordRef<'a>;
 
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(s) = self.seam_spans.next() {
-            return Some(s.slice(self.seam_data));
+            // SAFETY: `seam_spans` were produced by scanning exactly `seam_data`.
+            return Some(unsafe { s.slice_unchecked(self.seam_data) });
         }
         if let Some(s) = self.back_spans.next() {
-            return Some(s.slice(self.back_data));
+            // SAFETY: `back_spans` were produced by scanning exactly `back_data`.
+            return Some(unsafe { s.slice_unchecked(self.back_data) });
         }
         self.chain_spans
             .next()
             .map(|w| spec::span_at(w).slice(self.back_data))
+    }
+
+    #[inline]
+    fn fold<B, F>(self, mut acc: B, mut f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        for s in self.seam_spans {
+            // SAFETY: `seam_spans` were produced by scanning exactly `seam_data`.
+            acc = f(acc, unsafe { s.slice_unchecked(self.seam_data) });
+        }
+        for s in self.back_spans {
+            // SAFETY: `back_spans` were produced by scanning exactly `back_data`.
+            acc = f(acc, unsafe { s.slice_unchecked(self.back_data) });
+        }
+        for w in self.chain_spans {
+            // The marks were written by `spec::scan_batch` in `okazaki-bgzf`'s inflate tasks;
+            // they are checked against `back_data` rather than trusted across the crate boundary.
+            acc = f(acc, spec::span_at(w).slice(self.back_data));
+        }
+        acc
     }
 
     #[inline]
@@ -292,11 +318,18 @@ pub struct ParallelReader {
     stream: Mutex<Option<Box<dyn Read + Send>>>,
     parallel_gz_config: ParallelGzConfig,
     require_eof_block: bool,
+    /// End-of-file marker status of the BGZF decoder opened last.
+    eof_status: Mutex<EofBlockStatus>,
+    /// Status given with [`set_eof_block_status`](Self::set_eof_block_status), which every
+    /// BGZF decoder opened reports through.
+    eof_status_out: Option<EofBlockStatus>,
     /// Blocks per batch of the BGZF batch reader; its default if `None`.
     bgzf_blocks_per_batch: Option<usize>,
     /// Whether BGZF record boundaries are located on the inflate threads.
     /// `None`: scan on the inflate threads from [`dispatch::SCAN_MIN_THREADS`] pool threads.
     bgzf_record_scan: Option<bool>,
+    /// How quality lines are parsed.
+    qual: QualityLines,
 }
 
 impl fmt::Debug for ParallelReader {
@@ -312,7 +345,8 @@ impl fmt::Debug for ParallelReader {
 impl ParallelReader {
     /// Opens `path` and detects its compression format from up to the first 64 bytes (see
     /// [`detect_compression`]). BGZF input that does not end with the BGZF end-of-file marker
-    /// block, most likely a truncated file, fails with [`io::ErrorKind::UnexpectedEof`] when read.
+    /// block is read to its end and reported by [`eof_block_missing`](Self::eof_block_missing);
+    /// see [`set_require_eof_block`](Self::set_require_eof_block).
     ///
     /// # Errors
     ///
@@ -331,9 +365,12 @@ impl ParallelReader {
             magic,
             stream: Mutex::new(stream),
             parallel_gz_config: default_parallel_gz_config(),
-            require_eof_block: true,
+            require_eof_block: false,
+            eof_status: Mutex::default(),
+            eof_status_out: None,
             bgzf_blocks_per_batch: None,
             bgzf_record_scan: None,
+            qual: QualityLines::Scan,
         })
     }
 
@@ -355,9 +392,12 @@ impl ParallelReader {
             magic,
             stream: Mutex::new(Some(Box::new(inner))),
             parallel_gz_config: default_parallel_gz_config(),
-            require_eof_block: true,
+            require_eof_block: false,
+            eof_status: Mutex::default(),
+            eof_status_out: None,
             bgzf_blocks_per_batch: None,
             bgzf_record_scan: None,
+            qual: QualityLines::Scan,
         })
     }
 
@@ -383,13 +423,99 @@ impl ParallelReader {
         self
     }
 
-    /// Sets whether BGZF input must end with the BGZF end-of-file marker block (default `true`).
-    /// With `false`, input that ends after any complete block is read to that point, as htslib
-    /// does with a warning; see `okazaki_bgzf::Reader::set_require_eof_block`.
+    /// Sets whether BGZF input must end with the BGZF end-of-file marker block (default `false`).
+    ///
+    /// By default, input that ends right after a complete block is read to that point, as
+    /// htslib does with a warning, and [`eof_block_missing`](Self::eof_block_missing) reports it
+    /// after the pass. With `true` the pass fails with [`io::ErrorKind::UnexpectedEof`] after the
+    /// records before the end. Input cut inside a block is an error either way; see
+    /// `okazaki_bgzf::Reader::set_require_eof_block`.
     #[must_use]
     pub fn set_require_eof_block(mut self, require: bool) -> Self {
         self.require_eof_block = require;
         self
+    }
+
+    /// Returns `true` if the input is BGZF, the last pass over it (or the reader returned by the
+    /// last [`sequential_reader`](Self::sequential_reader) call) has read it to its end, and it
+    /// ended right after a block holding data, without the BGZF end-of-file marker block.
+    ///
+    /// The records read are complete, but the file may have been cut short at a block boundary;
+    /// htslib reads such a file with the warning "EOF marker is absent". Always `false` for
+    /// other input and before the end of the input is reached.
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .eof_block_missing()
+    }
+
+    /// Makes every pass report a missing BGZF end-of-file marker block through `status`, a handle
+    /// the caller already holds (none by default), so that it can be read after a pass that
+    /// consumes or drops this reader.
+    ///
+    /// Each pass over BGZF input sets `status` to not missing when it starts, and
+    /// [`eof_block_missing`](Self::eof_block_missing) reports through it.
+    #[must_use]
+    pub fn set_eof_block_status(mut self, status: EofBlockStatus) -> Self {
+        *self
+            .eof_status
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = status.clone();
+        self.eof_status_out = Some(status);
+        self
+    }
+
+    /// Applies the status given with [`set_eof_block_status`](Self::set_eof_block_status) to a
+    /// BGZF reader builder.
+    pub(crate) fn with_eof_status_out(
+        &self,
+        builder: okazaki_bgzf::ReaderBuilder,
+    ) -> okazaki_bgzf::ReaderBuilder {
+        match &self.eof_status_out {
+            Some(status) => builder.set_eof_block_status(status.clone()),
+            None => builder,
+        }
+    }
+
+    /// Records the end-of-file marker status of a BGZF decoder opened for a pass.
+    pub(crate) fn track_eof_status(&self, status: EofBlockStatus) {
+        *self
+            .eof_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = status;
+    }
+
+    /// Sets whether every quality line is searched for its end (default `true`); `false` is a
+    /// faster mode for trusted input that checks malformed input less. See
+    /// [`Reader::set_scan_quality_lines`] for what it accepts.
+    ///
+    /// The setting applies to every read of this reader, including
+    /// [`sequential_reader`](Self::sequential_reader). With `false`, a pass that returns `Ok` has
+    /// delivered the records that the sequential reader returns in the same mode; on malformed
+    /// input that the sequential reader accepts in this mode, a parallel pass may return an error
+    /// instead, as it may when it reads records from the middle of the input in parallel.
+    #[must_use]
+    pub fn set_scan_quality_lines(mut self, scan: bool) -> Self {
+        self.qual = if scan {
+            QualityLines::Scan
+        } else {
+            QualityLines::Skip
+        };
+        self
+    }
+
+    /// Returns whether every quality line is searched for its end; see
+    /// [`set_scan_quality_lines`](Self::set_scan_quality_lines).
+    #[inline]
+    pub fn scan_quality_lines(&self) -> bool {
+        self.qual == QualityLines::Scan
+    }
+
+    /// How quality lines are parsed.
+    #[inline]
+    pub(crate) fn quality_lines(&self) -> QualityLines {
+        self.qual
     }
 
     /// Sets the number of BGZF blocks per inflated batch. Intended for tests: small batches make
@@ -458,13 +584,16 @@ impl ParallelReader {
     /// - BGZF: a [`okazaki_bgzf::BatchReader`] inflates blocks on `pool` into [`OwnedBatch`]
     ///   buffers, and records are parsed in place. Regular files are read by the inflate tasks with
     ///   positioned reads; non-seekable input is read on a dedicated I/O thread.
-    /// - Plain: regular files of at least 4 MiB on pools of two or more threads are read directly
-    ///   by workers with positioned reads (~2 MiB ranges) and parsed in place; smaller files and
-    ///   non-seekable streams are read on a dedicated I/O thread into recycled 1 MiB slabs.
+    /// - Plain: regular files are read by the pool threads themselves with positioned reads, in
+    ///   partitions of up to 64 MiB (a single partition on a pool of one thread), and parsed in
+    ///   place; the bytes between the records of two partitions are read again and parsed
+    ///   afterwards. On pools of two or more threads this applies to files of at least 4 MiB.
+    ///   Smaller files and non-seekable streams are read on a dedicated I/O thread into recycled 1
+    ///   MiB slabs.
     /// - Gzip (regular files): speculative parallel inflate on `pool`
-    ///   ([`okazaki_bgzf::parallel_gz`]), single- and multi-member. Pools of fewer than three
-    ///   threads, files below 64 MiB, files without a split point near the start, and non-seekable
-    ///   inputs are inflated sequentially on a dedicated thread, with parsing on `pool`.
+    ///   ([`okazaki_bgzf::parallel_gz`]), single- and multi-member. Pools of one thread, files
+    ///   below 64 MiB, files without a split point near the start, and non-seekable inputs are
+    ///   inflated sequentially on a dedicated thread, with parsing on `pool`.
     /// - Zstandard (`zstd` feature): decompressed sequentially on a dedicated thread, with parsing
     ///   on `pool`.
     ///
@@ -479,11 +608,15 @@ impl ParallelReader {
     ///
     /// # Errors
     ///
-    /// Returns the first error from reading, decompression, FASTQ parsing, or `f`, and
-    /// [`io::ErrorKind::Unsupported`] for Zstandard input without the `zstd` feature. Parse errors
-    /// carry a [`ParseError`](crate::ParseError) as described for [`Reader::read_record`]; when
-    /// plain gzip is inflated in parallel, its record and line numbers are not known. Processing
-    /// stops after the first error. If this returns `Err`, every batch delivered so far must be
+    /// Returns the first error recorded from reading, decompression, FASTQ parsing, or `f`, and
+    /// [`io::ErrorKind::Unsupported`] for Zstandard input without the `zstd` feature. Since parts
+    /// of the input are parsed at the same time, the error recorded first is not necessarily the
+    /// one closest to the start of the input. Parse errors carry a
+    /// [`ParseError`](crate::ParseError) as described for [`Reader::read_record`]; its record and
+    /// line numbers are not known when plain gzip is inflated in parallel, nor for a plain file
+    /// read with positioned reads unless the defect lies in its first partition or right after
+    /// it. Processing stops after the first error: every pool thread checks for it before each
+    /// read or batch. If this returns `Err`, every batch delivered so far must be
     /// discarded, since it may come from a stream that later failed its integrity checks. A
     /// non-regular input (pipe, FIFO, `stdin`, or a stream) can be read only once; a second pass
     /// returns an error.
@@ -567,12 +700,15 @@ impl ParallelReader {
                 okazaki_bgzf::parallel_gz::Reader::from_path_with_config(path, pool, &config)?,
             ));
         }
-        decoder(
+        let (stream, status) = decoder(
             self.raw_stream()?,
             self.compression,
             None,
             self.require_eof_block,
-        )
+            self.eof_status_out.as_ref(),
+        )?;
+        self.track_eof_status(status);
+        Ok(stream)
     }
 
     /// Opens a BGZF batch reader inflating and speculatively scanning records on `pool`.
@@ -580,20 +716,24 @@ impl ParallelReader {
         &self,
         pool: &Arc<rayon::ThreadPool>,
     ) -> io::Result<BgzfBatchReader> {
-        let mut builder = okazaki_bgzf::ReaderBuilder::new()
-            .set_rayon_pool(Arc::clone(pool))
-            .set_batch_scanner(Arc::new(spec::scan_batch))
-            .set_require_eof_block(self.require_eof_block);
+        let mut builder = self.with_eof_status_out(
+            okazaki_bgzf::ReaderBuilder::new()
+                .set_rayon_pool(Arc::clone(pool))
+                .set_batch_scanner(spec::batch_scanner(self.qual))
+                .set_require_eof_block(self.require_eof_block),
+        );
         if let Some(blocks) = self.bgzf_blocks_per_batch {
             builder = builder.set_blocks_per_batch(blocks);
         }
         if let (true, Some(path)) = (self.regular, &self.path) {
             let file = File::open(path)?;
-            return Ok(BgzfBatchReader::File(builder.build_batch_reader(file)));
+            let reader = builder.build_batch_reader(file)?;
+            self.track_eof_status(reader.eof_block_status());
+            return Ok(BgzfBatchReader::File(reader));
         }
-        Ok(BgzfBatchReader::Stream(
-            builder.build_batch_reader(self.raw_stream()?),
-        ))
+        let reader = builder.build_batch_reader(self.raw_stream()?)?;
+        self.track_eof_status(reader.eof_block_status());
+        Ok(BgzfBatchReader::Stream(reader))
     }
 
     /// Returns a [`Reader`] that decompresses and parses the input on the calling thread.
@@ -609,13 +749,19 @@ impl ParallelReader {
     /// that has already been read, and [`io::ErrorKind::Unsupported`] for Zstandard input without
     /// the `zstd` feature.
     pub fn sequential_reader(&self) -> io::Result<Reader<Box<dyn Read + Send>>> {
-        let stream = decoder(
+        let (stream, status) = decoder(
             self.raw_stream()?,
             self.compression,
             None,
             self.require_eof_block,
+            self.eof_status_out.as_ref(),
         )?;
-        Ok(Reader::new(stream).with_detected(self.compression))
+        self.track_eof_status(status.clone());
+        let mut reader = Reader::new(stream)
+            .with_detected(self.compression)
+            .with_eof_status(status);
+        reader.set_scan_quality_lines(self.qual == QualityLines::Scan);
+        Ok(reader)
     }
 }
 

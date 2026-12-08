@@ -23,7 +23,7 @@
 use std::ops::Range;
 
 use crate::record::FastqSpan;
-use crate::scan::{ScanError, next_record};
+use crate::scan::{QualityLines, ScanError, next_record};
 
 /// Status mark: no plausible start was found; nothing follows.
 pub(super) const NO_START: u32 = 0;
@@ -69,7 +69,7 @@ struct ConfirmedStart {
 /// Returns the confirmed spans and end offset if [`START_CONFIRM_RECORDS`] valid records follow
 /// each other from `pos`, or at least one does and the chain then reaches the end of `data`
 /// without a complete record.
-fn confirms_start(data: &[u8], pos: usize) -> Option<ConfirmedStart> {
+fn confirms_start(data: &[u8], pos: usize, qual: QualityLines) -> Option<ConfirmedStart> {
     let mut spans = [FastqSpan {
         head_start: 0,
         seq_start: 0,
@@ -78,7 +78,7 @@ fn confirms_start(data: &[u8], pos: usize) -> Option<ConfirmedStart> {
     }; START_CONFIRM_RECORDS];
     let mut p = pos;
     for (i, slot) in spans.iter_mut().enumerate() {
-        match next_record(data, p, false) {
+        match next_record(data, p, false, qual) {
             Ok(Some((span, end))) => {
                 *slot = span;
                 p = end;
@@ -104,11 +104,11 @@ fn confirms_start(data: &[u8], pos: usize) -> Option<ConfirmedStart> {
 /// newline) that begins with `@` and confirms as a record start. A quality line beginning with
 /// `@` almost never confirms: the line after next would have to begin with `+` and the following
 /// lines match in length.
-fn find_start(data: &[u8]) -> Option<ConfirmedStart> {
+fn find_start(data: &[u8], qual: QualityLines) -> Option<ConfirmedStart> {
     let mut p = 0usize;
     loop {
         if data.get(p) == Some(&b'@')
-            && let Some(confirmed) = confirms_start(data, p)
+            && let Some(confirmed) = confirms_start(data, p, qual)
         {
             return Some(confirmed);
         }
@@ -116,12 +116,17 @@ fn find_start(data: &[u8]) -> Option<ConfirmedStart> {
     }
 }
 
+/// The BGZF batch scanner [`scan_batch`] for quality mode `qual`.
+pub(super) fn batch_scanner(qual: QualityLines) -> okazaki_bgzf::BatchScanner {
+    std::sync::Arc::new(move |data: &[u8], marks: &mut Vec<u32>| scan_batch(data, marks, qual))
+}
+
 /// Batch scanner: guesses the first record start of `data` and writes the record chain from it
 /// to `marks` in the layout described in the module documentation.
-pub(super) fn scan_batch(data: &[u8], marks: &mut Vec<u32>) {
+pub(super) fn scan_batch(data: &[u8], marks: &mut Vec<u32>, qual: QualityLines) {
     marks.clear();
     let confirmed = if u32::try_from(data.len()).is_ok() {
-        find_start(data)
+        find_start(data, qual)
     } else {
         None
     };
@@ -136,7 +141,7 @@ pub(super) fn scan_batch(data: &[u8], marks: &mut Vec<u32>) {
     let mut pos = confirmed.end;
     if confirmed.len == START_CONFIRM_RECORDS {
         loop {
-            match next_record(data, pos, false) {
+            match next_record(data, pos, false, qual) {
                 Ok(Some((span, end))) => {
                     push_span(marks, span);
                     pos = end;
@@ -190,18 +195,18 @@ fn record_start(words: &[u32; SPAN_WORDS]) -> usize {
 }
 
 /// Finds the complete records of `data` from the true record start `start`, using the marks
-/// [`scan_batch`] wrote for `data`.
+/// [`scan_batch`] wrote for `data` with the same `qual`.
 ///
-/// `marks` must be empty or written by [`scan_batch`] for `data`, possibly cut short: the records
-/// between the meeting point and the end of the chain are taken as they are, without scanning
-/// them.
+/// `marks` must be empty or written by [`scan_batch`] for `data` and `qual`, possibly cut short:
+/// the records between the meeting point and the end of the chain are taken as they are, without
+/// scanning them.
 ///
 /// Records walked before meeting the marked chain are pushed to `prefix`; the records from the
 /// meeting point on are returned as a range of the chain. The records, their order, the tail, and
 /// any error are those of scanning `data[start..]` with
-/// [`scan_fastq_chunk`](crate::scan::scan_fastq_chunk) without `eof`, with offsets relative to
-/// `data`: the walk meets the chain only where both stand at the same offset, and the chain from
-/// an offset is determined by `data`.
+/// [`scan_fastq_chunk`](crate::scan::scan_fastq_chunk) without `eof` and with `qual`, with
+/// offsets relative to `data`: the walk meets the chain only where both stand at the same offset,
+/// and the chain from an offset is determined by `data` and `qual`.
 ///
 /// # Errors
 ///
@@ -212,6 +217,7 @@ pub(super) fn locate(
     marks: &[u32],
     start: usize,
     prefix: &mut Vec<FastqSpan>,
+    qual: QualityLines,
 ) -> Result<Located, ScanError> {
     let first = prefix.len();
     let (mut spans, mut end) = chain(marks);
@@ -228,7 +234,7 @@ pub(super) fn locate(
             // A complete chain written by `scan_batch` stops where no complete record follows
             // or at an invalid record. A chain cut short stops before a valid record: it is then
             // walked record by record like the rest.
-            match next_record(data, stop, false) {
+            match next_record(data, stop, false, qual) {
                 Ok(None) => {
                     return Ok(Located {
                         chain: k..n,
@@ -244,7 +250,7 @@ pub(super) fn locate(
                 },
             }
         }
-        match next_record(data, pos, false) {
+        match next_record(data, pos, false, qual) {
             Ok(Some((span, next))) => {
                 prefix.push(span);
                 pos = next;

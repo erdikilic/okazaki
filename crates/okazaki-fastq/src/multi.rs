@@ -235,7 +235,26 @@ impl MultiReader {
         self
     }
 
-    /// Sets whether BGZF streams must end with the BGZF end-of-file marker block (default `true`).
+    /// Sets for every stream whether every quality line is searched for its end (default `true`);
+    /// see [`ParallelReader::set_scan_quality_lines`].
+    #[must_use]
+    pub fn set_scan_quality_lines(mut self, scan: bool) -> Self {
+        self.readers = self
+            .readers
+            .into_iter()
+            .map(|r| r.set_scan_quality_lines(scan))
+            .collect();
+        self
+    }
+
+    /// Returns `true` if every quality line of every stream is searched for its end; see
+    /// [`set_scan_quality_lines`](Self::set_scan_quality_lines).
+    pub fn scan_quality_lines(&self) -> bool {
+        self.readers.iter().all(ParallelReader::scan_quality_lines)
+    }
+
+    /// Sets whether BGZF streams must end with the BGZF end-of-file marker block (default
+    /// `false`); see [`ParallelReader::set_require_eof_block`].
     #[must_use]
     pub fn set_require_eof_block(mut self, require: bool) -> Self {
         self.readers = self
@@ -244,6 +263,16 @@ impl MultiReader {
             .map(|r| r.set_require_eof_block(require))
             .collect();
         self
+    }
+
+    /// Returns `true` if any of the streams is BGZF that ended without the BGZF end-of-file
+    /// marker block; see [`ParallelReader::eof_block_missing`]. It reflects reading with
+    /// [`read_tuple`](Self::read_tuple): [`records`](Self::records) and the
+    /// `par_for_each_batch` methods consume the reader, so set
+    /// [`set_require_eof_block(true)`](Self::set_require_eof_block) to have a missing marker
+    /// returned as an error there.
+    pub fn eof_block_missing(&self) -> bool {
+        self.readers.iter().any(ParallelReader::eof_block_missing)
     }
 
     /// Number of synchronized FASTQ streams.

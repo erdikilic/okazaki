@@ -514,3 +514,55 @@ fn parallel_gzip_seam_error_is_preserved_across_windows() {
         "unexpected error: {err:?}"
     );
 }
+
+/// Plain gzip decoded in parallel on a two-thread pool, called from a thread of that same pool,
+/// finishes: the coordinator then runs on one of the two threads, so the decoder has one thread
+/// left. Every delivery mode, and the ordered stream of `sequential_reader`'s parallel decoder,
+/// are run under a timeout.
+#[test]
+fn parallel_gzip_on_a_two_thread_pool_finishes_when_called_from_the_pool() {
+    use okazaki_bgzf::parallel_gz::{DeliveryMode, ParallelGzStats};
+
+    let raw = gen_fastq(0x0574_7a11, 12 << 20, false);
+    let expected = raw.iter().filter(|&&b| b == b'\n').count() / 4;
+    let path = tmp("two_thread_pool.fq.gz");
+    std::fs::write(&path, gz(&raw, 1)).unwrap();
+    for mode in [
+        DeliveryMode::Auto,
+        DeliveryMode::Resolve,
+        DeliveryMode::Redecode,
+    ] {
+        for nested in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let p = path.clone();
+            let stats = Arc::new(ParallelGzStats::default());
+            let config = small_gz_config()
+                .set_delivery_mode(mode)
+                .set_stats(Arc::clone(&stats));
+            std::thread::spawn(move || {
+                let pool = pool(2);
+                let reader = ParallelReader::from_path(&p)
+                    .unwrap()
+                    .set_parallel_gz_config(config);
+                let count = AtomicUsize::new(0);
+                let run = || {
+                    reader.par_for_each_batch_on_pool(&pool, |b| {
+                        count.fetch_add(b.len(), Ordering::Relaxed);
+                        Ok(())
+                    })
+                };
+                let res = if nested { pool.install(run) } else { run() };
+                let _ = tx.send(res.map(|()| count.into_inner()));
+            });
+            let got = rx
+                .recv_timeout(Duration::from_secs(120))
+                .unwrap_or_else(|_| panic!("{mode:?}, nested {nested}: no result in 120 s"));
+            assert_eq!(got.unwrap(), expected, "{mode:?}, nested {nested}");
+            assert!(
+                stats.chunks_confirmed.load(Ordering::Relaxed) > 0,
+                "{mode:?}, nested {nested}: not decoded in parallel"
+            );
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+}

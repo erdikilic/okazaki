@@ -302,7 +302,7 @@ fn writer_compression_follows_the_extension() {
     let text = fastq(200);
     for (name, compression) in [
         ("w.fq", Compression::Plain),
-        ("w.fq.gz", Compression::Gzip),
+        ("w.fq.gz", Compression::Bgzf),
         ("w.fq.bgz", Compression::Bgzf),
     ] {
         let path =

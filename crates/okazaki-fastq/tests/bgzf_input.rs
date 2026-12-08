@@ -1,6 +1,6 @@
-//! BGZF input: a missing end-of-file block (unless not required) and plain gzip members after
-//! BGZF are errors, and regular files, streams, and record scanning on the inflate threads yield
-//! the same records.
+//! BGZF input: a missing end-of-file block is read and reported (an error when required), plain
+//! gzip members after BGZF are errors, and regular files, streams, and record scanning on the
+//! inflate threads yield the same records.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -24,9 +24,14 @@ fn tmp(name: &str, bytes: &[u8]) -> PathBuf {
     p
 }
 
-/// Reads `path` sequentially and in parallel; returns both outcomes as record counts.
-fn read_both(path: &PathBuf) -> (io::Result<usize>, io::Result<usize>) {
-    let reader = ParallelReader::from_path(path).unwrap();
+/// Outcome of a read: the record count and `eof_block_missing()` after it, or the error.
+type Outcome = io::Result<(usize, bool)>;
+
+/// Reads `path` sequentially and in parallel, with the end-of-file block required or not.
+fn read_both(path: &PathBuf, require: bool) -> (Outcome, Outcome) {
+    let reader = ParallelReader::from_path(path)
+        .unwrap()
+        .set_require_eof_block(require);
     let sequential = (|| {
         let mut r = reader.sequential_reader()?;
         let mut rec = Record::default();
@@ -34,7 +39,8 @@ fn read_both(path: &PathBuf) -> (io::Result<usize>, io::Result<usize>) {
         while r.read_record(&mut rec)? {
             n += 1;
         }
-        Ok(n)
+        assert_eq!(r.eof_block_missing(), reader.eof_block_missing());
+        Ok((n, r.eof_block_missing()))
     })();
     let pool = Arc::new(
         rayon::ThreadPoolBuilder::new()
@@ -48,7 +54,7 @@ fn read_both(path: &PathBuf) -> (io::Result<usize>, io::Result<usize>) {
             count.fetch_add(b.len(), Ordering::Relaxed);
             Ok(())
         })
-        .map(|()| count.into_inner());
+        .map(|()| (count.into_inner(), reader.eof_block_missing()));
     // The same pass on a pool created for the call.
     let count = AtomicUsize::new(0);
     let default_pool = reader
@@ -56,7 +62,7 @@ fn read_both(path: &PathBuf) -> (io::Result<usize>, io::Result<usize>) {
             count.fetch_add(b.len(), Ordering::Relaxed);
             Ok(())
         })
-        .map(|()| count.into_inner());
+        .map(|()| (count.into_inner(), reader.eof_block_missing()));
     assert_eq!(
         default_pool.as_ref().ok(),
         parallel.as_ref().ok(),
@@ -65,8 +71,11 @@ fn read_both(path: &PathBuf) -> (io::Result<usize>, io::Result<usize>) {
     (sequential, parallel)
 }
 
+/// BGZF that ends at a block boundary without the end-of-file block, as some sequencers write
+/// it, is read to that point and reported, as htslib reads it with a warning; with the block
+/// required it is an error. Input cut inside a block is an error either way.
 #[test]
-fn bgzf_without_eof_block_is_an_error() {
+fn bgzf_without_eof_block_is_read_and_reported() {
     // One block per 1,000 records, so every block ends on a record boundary.
     let text = fastq(10_000);
     let mut blocks = Vec::new();
@@ -83,16 +92,29 @@ fn bgzf_without_eof_block_is_an_error() {
     }
     assert!(start == text.len() && block_ends.len() == 10);
     let complete = tmp("complete.fq.gz", &[blocks.as_slice(), &EOF_BLOCK].concat());
-    let (s, p) = read_both(&complete);
-    assert_eq!((s.unwrap(), p.unwrap()), (10_000, 10_000));
+    for require in [false, true] {
+        let (s, p) = read_both(&complete, require);
+        assert_eq!((s.unwrap(), p.unwrap()), ((10_000, false), (10_000, false)));
+    }
 
     // Drop the EOF block and the last data block: the records left are all complete.
     let truncated = tmp("truncated.fq.gz", &blocks[..block_ends[8]]);
-    let (s, p) = read_both(&truncated);
+    let (s, p) = read_both(&truncated, false);
+    assert_eq!((s.unwrap(), p.unwrap()), ((9_000, true), (9_000, true)));
+    let (s, p) = read_both(&truncated, true);
     assert_eq!(s.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     assert_eq!(p.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
-    let _ = std::fs::remove_file(&complete);
-    let _ = std::fs::remove_file(&truncated);
+
+    // Cut inside the ninth block.
+    let torn = tmp("torn.fq.gz", &blocks[..block_ends[8] - 5]);
+    for require in [false, true] {
+        let (s, p) = read_both(&torn, require);
+        assert_eq!(s.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(p.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+    for path in [complete, truncated, torn] {
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 #[test]
@@ -105,49 +127,63 @@ fn bgzf_followed_by_plain_gzip_is_an_error() {
     gz.write_all(&text).unwrap();
     mixed.extend_from_slice(&gz.finish().unwrap());
     let path = tmp("mixed.fq.gz", &mixed);
-    let (s, p) = read_both(&path);
+    let (s, p) = read_both(&path, false);
     assert_eq!(s.unwrap_err().kind(), io::ErrorKind::InvalidData);
     assert_eq!(p.unwrap_err().kind(), io::ErrorKind::InvalidData);
     let _ = std::fs::remove_file(&path);
 }
 
-/// With the end-of-file block not required, BGZF input that ends at a block boundary is read to
-/// that point by every reader.
+/// BGZF input that ends at a block boundary is read to that point by every reader, which then
+/// reports the missing end-of-file block; requiring the block makes it an error.
 #[test]
-fn missing_eof_block_is_accepted_when_not_required() {
+fn missing_eof_block_is_read_and_reported_by_every_reader() {
     let text = fastq(5_000);
     let mut blocks = Vec::new();
     encode_blocks(CompressionLevel::FAST, &text, &mut blocks).unwrap();
     let path = tmp("no_eof_lenient.fq.gz", &blocks);
+    let complete = tmp(
+        "eof_lenient.fq.gz",
+        &[blocks.as_slice(), &EOF_BLOCK].concat(),
+    );
 
-    let mut reader = okazaki_fastq::ReaderBuilder::new()
-        .set_require_eof_block(false)
-        .build_from_path(&path)
-        .unwrap();
+    let mut reader = okazaki_fastq::Reader::from_path(&path).unwrap();
     let mut rec = Record::default();
     let mut n = 0;
     while reader.read_record(&mut rec).unwrap() {
+        assert!(!reader.eof_block_missing());
         n += 1;
     }
     assert_eq!(n, 5_000);
+    assert!(reader.eof_block_missing());
+    let status = reader.eof_block_status();
+    drop(reader.into_inner());
+    assert!(status.eof_block_missing());
 
-    let mut threaded = okazaki_fastq::ReaderBuilder::new()
-        .set_require_eof_block(false)
+    let mut threaded = okazaki_fastq::ReaderBuilder::default()
         .set_worker_count(std::num::NonZeroUsize::new(2).unwrap())
         .build_from_path(&path)
         .unwrap();
     assert_eq!(threaded.records().count(), 5_000);
+    assert!(threaded.eof_block_missing());
 
-    let strict = okazaki_fastq::ReaderBuilder::new()
-        .build_from_path(&path)
-        .unwrap()
-        .records()
-        .collect::<io::Result<Vec<_>>>();
-    assert_eq!(strict.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    for workers in [None, std::num::NonZeroUsize::new(2)] {
+        let mut builder = okazaki_fastq::ReaderBuilder::new().set_require_eof_block(true);
+        if let Some(w) = workers {
+            builder = builder.set_worker_count(w);
+        }
+        let strict = builder
+            .build_from_path(&path)
+            .unwrap()
+            .records()
+            .collect::<io::Result<Vec<_>>>();
+        assert_eq!(strict.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
 
-    let parallel = ParallelReader::from_path(&path)
-        .unwrap()
-        .set_require_eof_block(false);
+    let mut plain = okazaki_fastq::Reader::from_path(&complete).unwrap();
+    assert_eq!(plain.records().count(), 5_000);
+    assert!(!plain.eof_block_missing());
+
+    let parallel = ParallelReader::from_path(&path).unwrap();
     let count = AtomicUsize::new(0);
     parallel
         .par_for_each_batch(|b| {
@@ -156,13 +192,42 @@ fn missing_eof_block_is_accepted_when_not_required() {
         })
         .unwrap();
     assert_eq!(count.into_inner(), 5_000);
+    assert!(parallel.eof_block_missing());
     let mut seq = parallel.sequential_reader().unwrap();
+    assert!(!parallel.eof_block_missing());
     let mut n = 0;
     while seq.read_record(&mut rec).unwrap() {
         n += 1;
     }
     assert_eq!(n, 5_000);
-    let _ = std::fs::remove_file(&path);
+    assert!(seq.eof_block_missing() && parallel.eof_block_missing());
+
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap(),
+    );
+    for pool in [None, Some(&pool)] {
+        let paired = okazaki_fastq::PairedReader::from_paths(&complete, &path).unwrap();
+        match pool {
+            Some(pool) => paired.par_for_each_batch_on_pool(pool, |_| Ok(())).unwrap(),
+            None => assert_eq!(paired.pairs().unwrap().count(), 5_000),
+        }
+        assert!(paired.eof_block_missing());
+    }
+    for (second, missing) in [(&complete, false), (&path, true)] {
+        let mut multi = okazaki_fastq::MultiReader::from_paths(&[&complete, second]).unwrap();
+        let mut tuple = vec![Record::default(), Record::default()];
+        let mut n = 0;
+        while multi.read_tuple(&mut tuple).unwrap() {
+            n += 1;
+        }
+        assert_eq!((n, multi.eof_block_missing()), (5_000, missing));
+    }
+    for p in [path, complete] {
+        let _ = std::fs::remove_file(&p);
+    }
 }
 
 /// A record as `(head, sequence, quality)`.

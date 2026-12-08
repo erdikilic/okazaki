@@ -17,6 +17,7 @@ use crate::parallel::{
 };
 use crate::reader::{Compression, Reader, RecordBatch};
 use crate::record::{FastqSpan, Record, RecordRef};
+use crate::scan::QualityLines;
 
 /// Bytes of decompressed input per batch read from one file.
 const BATCH_BYTES: usize = 1 << 20;
@@ -273,10 +274,7 @@ impl<'a> Iterator for PairedIter<'a> {
 
 /// Read identifier without a trailing `/1` or `/2` mate suffix.
 pub(crate) fn pair_id(id: &[u8]) -> &[u8] {
-    match id {
-        [rest @ .., b'/', b'1' | b'2'] => rest,
-        _ => id,
-    }
+    okazaki_core::seq::strip_mate_suffix(id)
 }
 
 /// The error for mates whose names differ; `pair` is 1-based.
@@ -383,6 +381,36 @@ impl PairedReader {
     pub fn check_names(mut self, check: bool) -> Self {
         self.check_names = check;
         self
+    }
+
+    /// Sets for both files whether BGZF input must end with the BGZF end-of-file marker block
+    /// (default `false`); see [`ParallelReader::set_require_eof_block`].
+    #[must_use]
+    pub fn set_require_eof_block(mut self, require: bool) -> Self {
+        self.r1 = self.r1.set_require_eof_block(require);
+        self.r2 = self.r2.set_require_eof_block(require);
+        self
+    }
+
+    /// Returns `true` if either file is BGZF that ended without the BGZF end-of-file marker
+    /// block; see [`ParallelReader::eof_block_missing`].
+    pub fn eof_block_missing(&self) -> bool {
+        self.r1.eof_block_missing() || self.r2.eof_block_missing()
+    }
+
+    /// Sets for both files whether every quality line is searched for its end (default `true`);
+    /// see [`ParallelReader::set_scan_quality_lines`].
+    #[must_use]
+    pub fn set_scan_quality_lines(mut self, scan: bool) -> Self {
+        self.r1 = self.r1.set_scan_quality_lines(scan);
+        self.r2 = self.r2.set_scan_quality_lines(scan);
+        self
+    }
+
+    /// Returns `true` if every quality line of both files is searched for its end; see
+    /// [`set_scan_quality_lines`](Self::set_scan_quality_lines).
+    pub fn scan_quality_lines(&self) -> bool {
+        self.r1.scan_quality_lines() && self.r2.scan_quality_lines()
     }
 
     /// Returns an iterator over the read pairs that reads, decompresses and parses both files on
@@ -667,18 +695,24 @@ impl Scanners {
             && pool.current_num_threads() >= PARALLEL_BGZF_THREADS
         {
             let bgzf = reader.bgzf_batch_reader_on_pool(pool)?;
-            let (rx, handle) = spawn_bgzf_scanner(bgzf, Arc::clone(&self.stop))?;
+            let qual = reader.quality_lines();
+            let (rx, handle) = spawn_bgzf_scanner(bgzf, qual, Arc::clone(&self.stop))?;
             self.handles.push(handle);
             return Ok(rx);
         }
         let parallel_gz = pool.current_num_threads() >= PARALLEL_GZ_THREADS;
         let stream = reader.decoded_stream(pool, parallel_gz, streams)?;
-        self.spawn(stream, recycle_cap)
+        self.spawn(stream, reader.quality_lines(), recycle_cap)
     }
 
     /// Scans `stream` into batches on a dedicated thread.
-    fn spawn(&mut self, stream: Box<dyn Read + Send>, recycle_cap: usize) -> io::Result<BatchRx> {
-        let (rx, handle) = spawn_scanner(stream, Arc::clone(&self.stop), recycle_cap)?;
+    fn spawn(
+        &mut self,
+        stream: Box<dyn Read + Send>,
+        qual: QualityLines,
+        recycle_cap: usize,
+    ) -> io::Result<BatchRx> {
+        let (rx, handle) = spawn_scanner(stream, qual, Arc::clone(&self.stop), recycle_cap)?;
         self.handles.push(handle);
         Ok(rx)
     }
@@ -706,13 +740,14 @@ impl Drop for Scanners {
 /// [`ZeroCopyBatch`]es on a dedicated coordinator thread.
 fn spawn_bgzf_scanner(
     mut bgzf: BgzfBatchReader,
+    qual: QualityLines,
     stop: Arc<AtomicBool>,
 ) -> io::Result<(BatchRx, thread::JoinHandle<()>)> {
     let (tx, rx) = crossbeam_channel::bounded(BATCHES_AHEAD);
     let handle = thread::Builder::new()
         .name("okazaki-fq-bgzf".into())
         .spawn(move || {
-            let mut splitter = Splitter::new(true);
+            let mut splitter = Splitter::new(true, qual);
             loop {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -760,6 +795,7 @@ fn spawn_bgzf_scanner(
 /// Scans `stream` into batches on a dedicated thread, reusing returned [`RecordBatch`] buffers.
 fn spawn_scanner(
     stream: Box<dyn Read + Send>,
+    qual: QualityLines,
     stop: Arc<AtomicBool>,
     recycle_cap: usize,
 ) -> io::Result<(BatchRx, thread::JoinHandle<()>)> {
@@ -769,6 +805,7 @@ fn spawn_scanner(
         .name("okazaki-fq-mate".into())
         .spawn(move || {
             let mut reader = Reader::with_capacity(stream, BATCH_BYTES);
+            reader.set_scan_quality_lines(qual == QualityLines::Scan);
             loop {
                 if stop.load(Ordering::Relaxed) {
                     break;

@@ -36,7 +36,7 @@
 //! - [`ParallelReader::par_for_each_batch`] and [`ParallelReader::par_transform`] decompress, parse
 //!   and process on a pool with one thread per available CPU created for the call; their `_on_pool`
 //!   forms take a shared `&Arc<ThreadPool>` instead. BGZF is inflated on the pool, and plain gzip
-//!   files of at least 64 MiB are inflated in parallel on pools of three or more threads.
+//!   files of at least 64 MiB are inflated in parallel on pools of two or more threads.
 //! - [`PairedReader::par_for_each_batch`] and its `_on_pool` form read both files of a pair on
 //!   their own threads and process the pairs on the pool.
 //! - [`Reader`] parses on the calling thread; [`ReaderBuilder::set_worker_count`] moves
@@ -102,7 +102,7 @@
 //! use okazaki_fastq::{CompressionLevel, ParallelReader, RecordRef, WriterBuilder};
 //!
 //! let path = std::env::temp_dir().join(format!("okazaki-fastq-doc-{}.fq.gz", std::process::id()));
-//! // Gzip from the `.gz` extension.
+//! // BGZF, which is valid gzip, from the `.gz` extension.
 //! let mut writer = WriterBuilder::new()
 //!     .set_compression_level(CompressionLevel::FAST)
 //!     .build_from_path(&path)?;
@@ -285,19 +285,27 @@
 //! [`ParseError`] naming the record, line and read; corrupt compressed data is reported with kind
 //! `InvalidData` or `UnexpectedEof` by the decoder.
 //!
+//! Every reader has a faster mode for trusted input, `set_scan_quality_lines(false)`, which takes
+//! each quality as the sequence-length bytes after the `+` line. It reads valid input into the
+//! same records and accepts some malformed input; see [`Reader::set_scan_quality_lines`].
+//!
 //! # Feature flags
 //!
-//! - `libdeflate` (default): BGZF compression and decompression with libdeflate. Without it, the
-//!   pure-Rust `zlib-rs` codec of `okazaki-bgzf` is used, so `--no-default-features` builds without
-//!   C code.
+//! - `libdeflate` (default): BGZF compression and decompression with the libdeflate C library
+//!   (compression levels 0 to 12).
+//! - `zlib-rs`: BGZF compression and decompression with the pure-Rust `zlib-rs` codec (levels 0 to
+//!   9), used when `libdeflate` is disabled. With `default-features = false`, enable `libdeflate`
+//!   or `zlib-rs`; without either the build fails with an error naming both.
 //! - `async`: enables the `async` module, an asynchronous FASTQ reader and writer on Tokio for
-//!   plain, BGZF, gzip and (with `zstd`) Zstandard input.
+//!   plain, BGZF, gzip and (with `zstd`) Zstandard input. Not supported on `wasm32`.
 //! - `zstd`: reads and writes Zstandard-compressed FASTQ (`.fastq.zst`) through the `zstd` crate.
 //!   Zstandard input is detected with or without this feature; without it, reading or writing it
 //!   fails with [`std::io::ErrorKind::Unsupported`].
 //!
 //! The parallel gzip decoder (`okazaki_bgzf::parallel_gz`, feature `parallel-gz` of
-//! `okazaki-bgzf`) is always enabled.
+//! `okazaki-bgzf`) is always enabled and runs on Rayon. Plain gzip is decoded in pure Rust
+//! whichever BGZF codec is selected: in parallel by that decoder, and on one thread (small pools,
+//! small files and streams) by `okazaki_bgzf::gz::Reader`, which uses the `sirocco` inflater.
 
 #[cfg(feature = "async")]
 pub mod r#async;
@@ -313,7 +321,7 @@ mod writer;
 
 pub use error::{ParseError, ParseErrorKind};
 pub use multi::{MultiBatch, MultiReader, MultiRecords};
-pub use okazaki_bgzf::CompressionLevel;
+pub use okazaki_bgzf::{CompressionLevel, EofBlockStatus};
 pub use paired::{PairedBatch, PairedReader, Pairs};
 pub use parallel::{ParallelReader, ZeroCopyBatch};
 pub use rayon;

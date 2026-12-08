@@ -13,7 +13,7 @@ use super::{BatchBacking, BorrowedSlice, PARALLEL_GZ_MIN_THREADS, ParallelReader
 use crate::error::{ParseError, ParseErrorKind};
 use crate::reader::COMPRESSED_INPUT_BUF;
 use crate::record::FastqSpan;
-use crate::scan::{FastqSyncScanner, is_blank_tail, scan_fastq_chunk};
+use crate::scan::{FastqSyncScanner, QualityLines, is_blank_tail, scan_fastq_chunk};
 
 /// Maximum bytes kept from the start of an aligned chunk to diagnose malformed seams.
 pub(super) const SYNC_HEAD_PREVIEW: usize = 4096;
@@ -29,6 +29,7 @@ pub(super) enum SeamJob {
         buf: Vec<u8>,
         is_eof: bool,
         next_head: Vec<u8>,
+        qual: QualityLines,
     },
     /// Pre-scanned complete records drained from an unaligned carry buffer.
     Parsed {
@@ -47,7 +48,8 @@ impl SeamJob {
                 buf,
                 is_eof,
                 next_head,
-            } => parse_seam(buf, is_eof, &next_head, f),
+                qual,
+            } => parse_seam(buf, is_eof, &next_head, qual, f),
             Self::Parsed { data, spans } => {
                 if spans.is_empty() {
                     return Ok(());
@@ -74,13 +76,14 @@ pub(super) fn drain_carry_prefix(
     carry: &mut Vec<u8>,
     out: &mut Vec<SeamJob>,
     threshold: usize,
+    qual: QualityLines,
 ) -> io::Result<()> {
     let threshold = threshold.max(1);
     while carry.len() >= threshold {
         let limit = carry.len().min(u32::MAX as usize);
         let mut spans = Vec::with_capacity(256);
         let consumed =
-            scan_fastq_chunk(&carry[..limit], &mut spans, false).map_err(|e| e.at(None))?;
+            scan_fastq_chunk(&carry[..limit], &mut spans, false, qual).map_err(|e| e.at(None))?;
         if consumed == 0 {
             if carry.len() > u32::MAX as usize {
                 return Err(
@@ -115,6 +118,7 @@ struct GzFastqChunkState {
 struct GzFastqSink<'a, F> {
     f: &'a F,
     max_record_bytes: usize,
+    qual: QualityLines,
 }
 
 impl<F> okazaki_bgzf::parallel_gz::ParallelGzSink<GzFastqChunkState> for GzFastqSink<'_, F>
@@ -166,8 +170,8 @@ where
         }
 
         if !st.carry.is_empty() {
-            match complete_seam_record(&mut st.carry, slice) {
-                Some(used) => {
+            match complete_seam_record(&mut st.carry, slice, self.qual) {
+                Some((used, seam_qual)) => {
                     start_in_slab = used;
                     // Swap with the cleared reusable seam buffer so `st.carry` retains capacity.
                     std::mem::swap(&mut st.carry, &mut st.seam_buf);
@@ -180,8 +184,13 @@ where
                         )
                         .into());
                     }
-                    let c = scan_fastq_chunk(&st.seam_buf, &mut st.seam_spans_scratch, false)
-                        .map_err(|e| e.at(None))?;
+                    let c = scan_fastq_chunk(
+                        &st.seam_buf,
+                        &mut st.seam_spans_scratch,
+                        false,
+                        seam_qual,
+                    )
+                    .map_err(|e| e.at(None))?;
                     if c < st.seam_buf.len() {
                         st.carry.extend_from_slice(&st.seam_buf[c..]);
                     }
@@ -204,8 +213,8 @@ where
 
         st.spans_scratch.clear();
         let sub = &slice[start_in_slab..];
-        let consumed =
-            scan_fastq_chunk(sub, &mut st.spans_scratch, false).map_err(|e| e.at(None))?;
+        let consumed = scan_fastq_chunk(sub, &mut st.spans_scratch, false, self.qual)
+            .map_err(|e| e.at(None))?;
         let tail_start = start_in_slab + consumed;
         if tail_start < slice.len() {
             let tail = &slice[tail_start..];
@@ -290,9 +299,11 @@ impl ParallelReader {
     where
         F: Fn(&ZeroCopyBatch) -> io::Result<()> + Sync,
     {
+        let qual = self.qual;
         let sink = GzFastqSink {
             f,
             max_record_bytes: u32::MAX as usize,
+            qual,
         };
         let mut prev_trailing_carry: Vec<u8> = Vec::new();
         // Seam records are parsed and handed to `f` on `pool` without blocking the decoder's
@@ -326,6 +337,7 @@ impl ParallelReader {
                                     buf: combined,
                                     is_eof: false,
                                     next_head: state.sync_head,
+                                    qual,
                                 });
                             }
                             prev_trailing_carry = state.carry;
@@ -338,6 +350,7 @@ impl ParallelReader {
                                 &mut prev_trailing_carry,
                                 &mut seam_batches,
                                 SEAM_DRAIN_THRESHOLD,
+                                qual,
                             )?;
                         }
                     }
@@ -346,6 +359,7 @@ impl ParallelReader {
                             buf: std::mem::take(&mut prev_trailing_carry),
                             is_eof: true,
                             next_head: Vec::new(),
+                            qual,
                         });
                     }
 
@@ -392,6 +406,7 @@ pub(super) fn parse_seam<F>(
     mut seam_buf: Vec<u8>,
     is_eof: bool,
     next_head: &[u8],
+    qual: QualityLines,
     f: &F,
 ) -> io::Result<()>
 where
@@ -399,7 +414,7 @@ where
 {
     while seam_buf.len() > u32::MAX as usize {
         let mut spans = Vec::with_capacity(256);
-        let consumed = scan_fastq_chunk(&seam_buf[..u32::MAX as usize], &mut spans, false)
+        let consumed = scan_fastq_chunk(&seam_buf[..u32::MAX as usize], &mut spans, false, qual)
             .map_err(|e| e.at(None))?;
         if consumed == 0 {
             return Err(ParseError::new(ParseErrorKind::RecordTooLarge, None, None, None).into());
@@ -417,7 +432,7 @@ where
         }
     }
     let mut spans = Vec::with_capacity(256);
-    let consumed = scan_fastq_chunk(&seam_buf, &mut spans, is_eof).map_err(|e| e.at(None))?;
+    let consumed = scan_fastq_chunk(&seam_buf, &mut spans, is_eof, qual).map_err(|e| e.at(None))?;
     if consumed != seam_buf.len() {
         let tail = &seam_buf[consumed..];
         if is_blank_tail(tail) {
@@ -434,7 +449,7 @@ where
         probe.extend_from_slice(tail);
         probe.extend_from_slice(suffix);
         let mut probe_spans = Vec::new();
-        scan_fastq_chunk(&probe, &mut probe_spans, true).map_err(|e| e.at(None))?;
+        scan_fastq_chunk(&probe, &mut probe_spans, true, qual).map_err(|e| e.at(None))?;
         return Err(ParseError::new(ParseErrorKind::Truncated, None, None, None).into());
     }
     if spans.is_empty() {
@@ -461,6 +476,7 @@ mod tests {
         let sink = GzFastqSink {
             f: &cb,
             max_record_bytes: 32,
+            qual: QualityLines::Scan,
         };
         let mut st = sink.init_chunk(0, true);
         sink.on_slab(&mut st, b"@r1\nAAAAAAAAAAAAAAAA").unwrap();
@@ -487,6 +503,7 @@ mod tests {
             b"@r1\nACGT\n+\nIIII\n\n".to_vec(),
             false,
             b"@r2\nACGT\n+\nIIII\n",
+            QualityLines::Scan,
             &noop,
         )
         .unwrap_err();
@@ -498,6 +515,7 @@ mod tests {
             b"@r1\nACGT\n+\nIIII\n@r2\nACGT\n".to_vec(),
             false,
             b"@r3\nACGT\n+\nIIII\n",
+            QualityLines::Scan,
             &noop,
         )
         .unwrap_err();
@@ -510,6 +528,7 @@ mod tests {
             b"@r1\nACGT\n+\nIII".to_vec(),
             false,
             b"@r2\nACGT\n+\nIIII\n",
+            QualityLines::Scan,
             &noop,
         )
         .unwrap_err();
@@ -549,7 +568,13 @@ mod tests {
             carry.extend_from_slice(chunk);
             let triggered_drain = carry.len() >= SEAM_DRAIN_THRESHOLD;
             let mut jobs = Vec::new();
-            drain_carry_prefix(&mut carry, &mut jobs, SEAM_DRAIN_THRESHOLD).unwrap();
+            drain_carry_prefix(
+                &mut carry,
+                &mut jobs,
+                SEAM_DRAIN_THRESHOLD,
+                QualityLines::Scan,
+            )
+            .unwrap();
             if triggered_drain {
                 assert!(
                     carry.len() < rec_len,
@@ -571,7 +596,7 @@ mod tests {
             }
         }
         if !carry.is_empty() {
-            parse_seam(carry, true, &[], &|batch| {
+            parse_seam(carry, true, &[], QualityLines::Scan, &|batch| {
                 let mut guard = ids.lock().unwrap();
                 for rec in batch.iter() {
                     guard.push(rec.id().to_vec());

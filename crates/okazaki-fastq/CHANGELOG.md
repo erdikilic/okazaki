@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.3.0 - 2026-12-08
+
+### Added
+
+  * `set_scan_quality_lines(false)`: a faster mode for trusted input; valid input gives the same
+    records, the default is unchanged.
+  * AVX2 record scanner with a scalar fallback; positioned parallel reading of plain files.
+  * `eof_block_missing()` on every reader; `r#async::ReaderBuilder`.
+
+### Changed
+
+  * Breaking: BGZF input without the end-of-file marker block is read by default;
+    `set_require_eof_block(true)` restores the error.
+  * Breaking: with `default-features = false`, enable `libdeflate` or `zlib-rs`; no longer enables
+    `okazaki-sam/rayon`.
+  * Breaking: `.gz` output names are written as BGZF (valid gzip), as `fastx::create` does; set
+    `Compression::Gzip` for single-member gzip.
+  * Output extensions are matched case-insensitively (`.GZ`, `.BGZ`, `.ZST`).
+  * Parallel gzip from 2 pool threads (was 3); single-thread gzip about 25% faster.
+
+### Fixed
+
+  * The plain parallel reader stops promptly after an error or panic and keeps memory bounded on
+    input it cannot synchronise on; callbacks always run on the pool.
+
 ## 0.2.0 - 2026-12-07
 
 ### Added

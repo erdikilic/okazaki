@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use okazaki_bgzf::{CompressionLevel, EOF_BLOCK, ReaderBuilder, encode_block};
 
-use super::{BatchBacking, Splitter, ZeroCopyBatch, scan_batch};
+use super::{BatchBacking, QualityLines, Splitter, ZeroCopyBatch, batch_scanner};
 use crate::{Compression, Reader, Record, WriterBuilder};
 
 /// A record as `(head, sequence, quality)`.
@@ -87,10 +87,10 @@ fn split_all<R: Read + Send + 'static>(
         builder = builder.set_range_bytes(bytes);
     }
     if marks {
-        builder = builder.set_batch_scanner(Arc::new(scan_batch));
+        builder = builder.set_batch_scanner(batch_scanner(QualityLines::Scan));
     }
-    let mut reader = builder.build_batch_reader(input);
-    let mut splitter = Splitter::new(marks);
+    let mut reader = builder.build_batch_reader(input).unwrap();
+    let mut splitter = Splitter::new(marks, QualityLines::Scan);
 
     let mut batches = Vec::new();
     let mut chained = 0;
@@ -399,7 +399,7 @@ fn splitter_rejects_oversized_carried_records() {
     use crate::{ParseError, ParseErrorKind};
 
     // Accumulation across buffers exceeds the record size limit.
-    let mut s = Splitter::with_max_record_bytes(false, 40);
+    let mut s = Splitter::with_max_record_bytes(false, QualityLines::Scan, 40);
     assert!(
         s.split(BatchBacking::BorrowedCopy(
             b"@r1\nAAAAAAAAAAAAAAAAAAAA".to_vec()
@@ -417,7 +417,7 @@ fn splitter_rejects_oversized_carried_records() {
     assert_eq!(pe.record(), Some(1));
 
     // Seam record completes past the record size limit.
-    let mut s = Splitter::with_max_record_bytes(false, 30);
+    let mut s = Splitter::with_max_record_bytes(false, QualityLines::Scan, 30);
     assert!(
         s.split(BatchBacking::BorrowedCopy(
             b"@r1\nAAAAAAAAAAAA\n+\n".to_vec()
@@ -434,9 +434,76 @@ fn splitter_rejects_oversized_carried_records() {
     assert_eq!(pe.kind(), ParseErrorKind::RecordTooLarge);
 
     // Carry exceeding the limit at finish.
-    let mut s = Splitter::with_max_record_bytes(false, 30);
+    let mut s = Splitter::with_max_record_bytes(false, QualityLines::Scan, 30);
     s.carry = b"@r1\nAAAAAAAAAAAA\n+\nIIIIIIIIIIII".to_vec();
     let err = s.finish().unwrap_err();
     let pe = ParseError::from_io_error(&err).expect("ParseError payload");
     assert_eq!(pe.kind(), ParseErrorKind::RecordTooLarge);
+}
+
+/// With qualities taken by length, a record split across buffers is completed up to the line end
+/// after its sequence-length bytes, also when they hold a line break, and with every split point.
+#[test]
+fn splitter_completes_seam_records_by_quality_length() {
+    let text = b"@r\nACGTA\n+\nII\nII\n@s\r\nACG\r\n+\r\nI\rI\r\n@t\nG\n+t\nI\n";
+    let expected: Vec<Fields> = vec![
+        (b"r".to_vec(), b"ACGTA".to_vec(), b"II\nII".to_vec()),
+        (b"s".to_vec(), b"ACG".to_vec(), b"I\rI".to_vec()),
+        (b"t".to_vec(), b"G".to_vec(), b"I".to_vec()),
+    ];
+    for a in 0..=text.len() {
+        for b in a..=text.len() {
+            let mut s = Splitter::new(false, QualityLines::Skip);
+            let mut got = Vec::new();
+            for part in [&text[..a], &text[a..b], &text[b..]] {
+                if let Some(batch) = s.split(BatchBacking::BorrowedCopy(part.to_vec())).unwrap() {
+                    got.extend(fields(&batch));
+                }
+            }
+            if let Some(batch) = s.finish().unwrap() {
+                got.extend(fields(&batch));
+            }
+            assert_eq!(got, expected, "split at {a} and {b}");
+
+            let mut s = Splitter::new(false, QualityLines::Scan);
+            let failed = [&text[..a], &text[a..b], &text[b..]]
+                .into_iter()
+                .any(|part| s.split(BatchBacking::BorrowedCopy(part.to_vec())).is_err())
+                || s.finish().is_err();
+            assert!(failed, "split at {a} and {b}");
+        }
+    }
+}
+
+/// With qualities taken by length, a short quality in a record split across buffers is reported
+/// at that record, before any later record is returned, wherever the buffers are cut.
+#[test]
+fn splitter_reports_short_seam_quality_at_its_record() {
+    use crate::ParseError;
+
+    let text = b"@r\nACGTA\n+\nII\n@r2\nAC\n+\nII\n";
+    for a in 0..=text.len() {
+        for b in a..=text.len() {
+            let mut s = Splitter::new(false, QualityLines::Skip);
+            let mut got = Vec::new();
+            let mut err = None;
+            for part in [&text[..a], &text[a..b], &text[b..]] {
+                match s.split(BatchBacking::BorrowedCopy(part.to_vec())) {
+                    Ok(Some(batch)) => got.extend(fields(&batch)),
+                    Ok(None) => {},
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    },
+                }
+            }
+            let err = match err {
+                Some(e) => e,
+                None => s.finish().expect_err("the short quality is an error"),
+            };
+            assert!(got.is_empty(), "split at {a} and {b}: {got:?}");
+            let pe = ParseError::from_io_error(&err).expect("ParseError payload");
+            assert_eq!(pe.record(), Some(1), "split at {a} and {b}: {pe}");
+        }
+    }
 }

@@ -7,9 +7,11 @@ use std::io::{self, BufReader, Cursor, Read};
 use std::num::NonZeroUsize;
 use std::path::Path;
 
+use okazaki_bgzf::EofBlockStatus;
+
 use crate::error::{ParseError, ParseErrorKind};
 use crate::record::{FastqSpan, Record, RecordRef};
-use crate::scan::scan_fastq_chunk_partial;
+use crate::scan::{QualityLines, scan_fastq_chunk_partial};
 
 /// Default capacity of a [`RecordBatch`].
 const BATCH_BYTES: usize = 1 << 20;
@@ -67,9 +69,11 @@ pub(crate) fn zstd_decoder<R: Read + Send + 'static>(
 /// stream.
 ///
 /// The format of the first member applies to the whole input. BGZF input must consist of BGZF
-/// blocks throughout and end with the BGZF end-of-file marker block: a BGZF file followed by
-/// plain gzip members (`cat a.fq.bgz b.fq.gz`), although valid gzip, fails at the first plain
-/// member, as with htslib. Gzip input may contain BGZF members, since BGZF is a subset of gzip.
+/// blocks throughout: a BGZF file followed by plain gzip members (`cat a.fq.bgz b.fq.gz`),
+/// although valid gzip, fails at the first plain member, as with htslib. BGZF input without the
+/// BGZF end-of-file marker block is read by default and reported via `eof_block_missing()`
+/// (`set_require_eof_block(true)` makes it an error). Gzip input may contain BGZF members, since
+/// BGZF is a subset of gzip.
 pub fn detect_compression(magic: &[u8]) -> Compression {
     if let Some(m) = magic.get(..4)
         && (m == [0x28, 0xb5, 0x2f, 0xfd] || (m[0] & 0xf0 == 0x50 && m[1..] == [0x2a, 0x4d, 0x18]))
@@ -138,6 +142,21 @@ impl RecordBatch {
         self.spans.len()
     }
 
+    /// Bytes of record data the batch can hold before reallocating.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    /// Removes all records and frees record data storage beyond `byte_cap` bytes, as after a
+    /// batch that held one very long record.
+    pub fn clear_and_shrink_to(&mut self, byte_cap: usize) {
+        self.clear();
+        if self.data.capacity() > byte_cap {
+            self.data = Vec::with_capacity(byte_cap);
+        }
+    }
+
     /// Returns `true` if the batch holds no records.
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -185,6 +204,8 @@ pub struct Reader<R> {
     compression: Option<Compression>,
     /// Multi-line parser, used when multi-line mode is enabled.
     ml: Multiline,
+    /// Whether BGZF input ended without the end-of-file marker block.
+    eof_status: EofBlockStatus,
 }
 
 impl<R> fmt::Debug for Reader<R> {
@@ -224,6 +245,8 @@ pub(crate) struct ScanState {
     partial_scanned: usize,
     /// Newlines seen within `buf[..partial_scanned]` while awaiting a complete record.
     partial_nls: u8,
+    /// How quality lines are parsed.
+    qual: QualityLines,
 }
 
 /// Terminal error of a [`ScanState`], kept to be returned again by every later call.
@@ -264,7 +287,18 @@ impl ScanState {
             scan_error: false,
             partial_scanned: 0,
             partial_nls: 0,
+            qual: QualityLines::Scan,
         }
+    }
+
+    /// Sets how quality lines are parsed from the next scan on.
+    pub(crate) fn set_quality_lines(&mut self, qual: QualityLines) {
+        self.qual = qual;
+    }
+
+    /// Returns how quality lines are parsed.
+    pub(crate) fn quality_lines(&self) -> QualityLines {
+        self.qual
     }
 
     /// Returns `true` if a scanned record has not been handed out yet.
@@ -287,8 +321,12 @@ impl ScanState {
     pub(crate) fn fail_io(&mut self, e: io::Error) -> io::Result<bool> {
         let err = self.fail(e);
         if self.filled > self.pos {
-            let (consumed, parse_err) =
-                scan_fastq_chunk_partial(&self.buf[..self.filled], &mut self.spans, false);
+            let (consumed, parse_err) = scan_fastq_chunk_partial(
+                &self.buf[..self.filled],
+                &mut self.spans,
+                false,
+                self.qual,
+            );
             self.pos = consumed;
             if let Some(pe) = parse_err {
                 let pe_io = self.fail_parse(pe.at(Some(self.records_scanned)));
@@ -325,8 +363,12 @@ impl ScanState {
     fn scan_buffered(&mut self) -> io::Result<()> {
         self.partial_scanned = 0;
         self.partial_nls = 0;
-        let (consumed, err) =
-            scan_fastq_chunk_partial(&self.buf[..self.filled], &mut self.spans, self.eof);
+        let (consumed, err) = scan_fastq_chunk_partial(
+            &self.buf[..self.filled],
+            &mut self.spans,
+            self.eof,
+            self.qual,
+        );
         self.pos = consumed;
         if let Some(e) = err {
             let e = self.fail_parse(e.at(Some(self.records_scanned)));
@@ -948,6 +990,7 @@ impl<R: Read> Reader<R> {
             state: ScanState::with_capacity(cap),
             compression: None,
             ml: Multiline::new(),
+            eof_status: EofBlockStatus::default(),
         }
     }
 
@@ -976,6 +1019,49 @@ impl<R: Read> Reader<R> {
         self.ml.enabled()
     }
 
+    /// Sets whether every quality line is searched for its end (default `true`). Set it to
+    /// `false` only for trusted input, before reading: records already buffered keep the mode
+    /// they were parsed in.
+    ///
+    /// With `false`, the quality of a record is taken as the sequence-length bytes after its `+`
+    /// line, and only the line end right after them is checked: `\n` or `\r\n`, or the end of
+    /// the input. Long qualities are then skipped by length rather than searched, which makes
+    /// long reads faster to parse. The AVX2 scanner still searches qualities that end within
+    /// about 512 bytes, so short-read data parses at about the same speed in both modes.
+    ///
+    /// Every input that is valid with `true` is parsed into the same records with `false`.
+    /// Malformed input is checked less:
+    ///
+    /// - A quality that contains line breaks is accepted when the sequence-length bytes are
+    ///   followed by a line end. For example, a 5-base record whose quality is split into the lines
+    ///   `II` and `II` is returned with the quality `II\nII`.
+    /// - So a record whose quality line is cut short or missing can take in the lines that follow,
+    ///   even whole records, when their bytes (line ends included) add up to the sequence length.
+    ///   The records taken in are not returned.
+    /// - Header, sequence and `+` lines are checked as in the default mode. For the quality, an
+    ///   error is reported only when the sequence-length bytes are not followed by a line end, with
+    ///   the kind the default mode reports for that record. Since earlier records may have taken in
+    ///   lines, an error can lie later in the input than in the default mode, and its record and
+    ///   line numbers count four lines per record read.
+    ///
+    /// Neither mode checks that quality bytes are Phred+33 characters; see
+    /// [`simd::validate_phred33`](crate::simd::validate_phred33). Multi-line mode
+    /// ([`set_multiline`](Self::set_multiline)) ignores this setting.
+    pub fn set_scan_quality_lines(&mut self, scan: bool) {
+        self.state.set_quality_lines(if scan {
+            QualityLines::Scan
+        } else {
+            QualityLines::Skip
+        });
+    }
+
+    /// Returns whether every quality line is searched for its end; see
+    /// [`set_scan_quality_lines`](Self::set_scan_quality_lines).
+    #[inline]
+    pub fn scan_quality_lines(&self) -> bool {
+        self.state.quality_lines() == QualityLines::Scan
+    }
+
     /// Returns the inner reader. Data already read into the internal buffer is discarded.
     pub fn into_inner(self) -> R {
         self.inner
@@ -985,6 +1071,29 @@ impl<R: Read> Reader<R> {
     pub(crate) fn with_detected(mut self, compression: Compression) -> Self {
         self.compression = Some(compression);
         self
+    }
+
+    /// Records the end-of-file marker status of the BGZF decoder of the input.
+    pub(crate) fn with_eof_status(mut self, status: EofBlockStatus) -> Self {
+        self.eof_status = status;
+        self
+    }
+
+    /// Returns `true` if the input is BGZF, has been read to its end, and ended right after a
+    /// block holding data, without the BGZF end-of-file marker block.
+    ///
+    /// The records read are complete, but the file may have been cut short at a block boundary;
+    /// htslib reads such a file with the warning "EOF marker is absent". Such input is read by
+    /// default; [`ReaderBuilder::set_require_eof_block`] makes it an error instead. Always
+    /// `false` for other input and for a reader created with [`new`](Self::new).
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof_status.eof_block_missing()
+    }
+
+    /// Returns a handle that reports what [`eof_block_missing`](Self::eof_block_missing) does,
+    /// and stays valid after [`into_inner`](Self::into_inner).
+    pub fn eof_block_status(&self) -> EofBlockStatus {
+        self.eof_status.clone()
     }
 
     /// Returns the compression of the input for a reader built by [`ReaderBuilder`],
@@ -1168,16 +1277,19 @@ pub(crate) fn read_magic<R: Read>(inner: &mut R) -> io::Result<Vec<u8>> {
 }
 
 /// Wraps `stream`, compressed as `compression`, in a sequential decoder. With `workers`, BGZF
-/// blocks are inflated on that many threads and gzip on one dedicated thread.
+/// blocks are inflated on that many threads and gzip on one dedicated thread. Also returns the
+/// end-of-file marker status of a BGZF decoder, which never reports a missing marker for other
+/// input.
 pub(crate) fn decoder(
     stream: Box<dyn Read + Send>,
     compression: Compression,
     workers: Option<NonZeroUsize>,
     require_eof_block: bool,
-) -> io::Result<Box<dyn Read + Send>> {
+    eof_status: Option<&EofBlockStatus>,
+) -> io::Result<(Box<dyn Read + Send>, EofBlockStatus)> {
     let buffered = match compression {
-        Compression::Plain => return Ok(stream),
-        Compression::Zstd => return zstd_decoder(stream),
+        Compression::Plain => return Ok((stream, EofBlockStatus::default())),
+        Compression::Zstd => return Ok((zstd_decoder(stream)?, EofBlockStatus::default())),
         Compression::Bgzf | Compression::Gzip => {
             BufReader::with_capacity(COMPRESSED_INPUT_BUF, stream)
         },
@@ -1186,16 +1298,31 @@ pub(crate) fn decoder(
         (Compression::Bgzf, None) => {
             let mut reader = okazaki_bgzf::Reader::new(buffered);
             reader.set_require_eof_block(require_eof_block);
-            Box::new(reader)
+            if let Some(status) = eof_status {
+                reader.set_eof_block_status(status.clone());
+            }
+            let status = reader.eof_block_status();
+            (Box::new(reader), status)
         },
-        (Compression::Bgzf, Some(n)) => Box::new(
-            okazaki_bgzf::ReaderBuilder::new()
+        (Compression::Bgzf, Some(n)) => {
+            let mut builder = okazaki_bgzf::ReaderBuilder::new()
                 .set_worker_count(n)
-                .set_require_eof_block(require_eof_block)
-                .build_from_reader(buffered),
+                .set_require_eof_block(require_eof_block);
+            if let Some(status) = eof_status {
+                builder = builder.set_eof_block_status(status.clone());
+            }
+            let reader = builder.build_from_reader(buffered)?;
+            let status = reader.eof_block_status();
+            (Box::new(reader), status)
+        },
+        (_, None) => (
+            Box::new(okazaki_bgzf::gz::Reader::new(buffered)),
+            EofBlockStatus::default(),
         ),
-        (_, None) => Box::new(okazaki_bgzf::gz::Reader::new(buffered)),
-        (_, Some(_)) => Box::new(okazaki_bgzf::gz::ThreadedReader::new(buffered)?),
+        (_, Some(_)) => (
+            Box::new(okazaki_bgzf::gz::ThreadedReader::new(buffered)?),
+            EofBlockStatus::default(),
+        ),
     })
 }
 
@@ -1235,8 +1362,9 @@ impl Reader<Box<dyn Read + Send>> {
 /// parser. Plain and Zstandard input are always read on the calling thread.
 ///
 /// Gzip input may consist of several members, plain gzip or BGZF; zero padding after the last
-/// member is accepted. BGZF input must end with the BGZF end-of-file marker block unless
-/// [`set_require_eof_block`](Self::set_require_eof_block) is set to `false`.
+/// member is accepted. BGZF input that ends without the BGZF end-of-file marker block is read to
+/// its end and reported by [`Reader::eof_block_missing`], as htslib reads it with a warning;
+/// [`set_require_eof_block(true)`](Self::set_require_eof_block) makes it an error.
 ///
 /// ```
 /// use std::io::Write;
@@ -1260,8 +1388,10 @@ impl Reader<Box<dyn Read + Send>> {
 pub struct ReaderBuilder {
     compression: Option<Compression>,
     worker_count: Option<NonZeroUsize>,
-    allow_missing_eof_block: bool,
+    require_eof_block: bool,
+    eof_status: Option<EofBlockStatus>,
     multiline: bool,
+    skip_quality_lines: bool,
 }
 
 impl ReaderBuilder {
@@ -1286,12 +1416,28 @@ impl ReaderBuilder {
         self
     }
 
-    /// Sets whether BGZF input must end with the BGZF end-of-file marker block (default `true`).
-    /// With `false`, input that ends after any complete block is read to that point, as htslib
-    /// does with a warning; see `okazaki_bgzf::Reader::set_require_eof_block`.
+    /// Sets whether BGZF input must end with the BGZF end-of-file marker block (default `false`).
+    ///
+    /// By default, input that ends right after a complete block is read to that point, as
+    /// htslib does with a warning, and [`Reader::eof_block_missing`] reports it. With `true` it
+    /// fails with [`io::ErrorKind::UnexpectedEof`] after the records before the end. Input cut
+    /// inside a block is an error either way; see `okazaki_bgzf::Reader::set_require_eof_block`.
     #[must_use]
     pub fn set_require_eof_block(mut self, require: bool) -> Self {
-        self.allow_missing_eof_block = !require;
+        self.require_eof_block = require;
+        self
+    }
+
+    /// Makes the built reader report a missing BGZF end-of-file marker block through `status`, a
+    /// handle the caller already holds, instead of through a new one (none by default).
+    ///
+    /// [`Reader::eof_block_status`] then returns a clone of `status`, and `status` keeps
+    /// reporting after the reader is consumed. Building a reader over BGZF input sets `status` to
+    /// not missing; for other input `status` is left as it is. Clones of this builder share
+    /// `status`.
+    #[must_use]
+    pub fn set_eof_block_status(mut self, status: EofBlockStatus) -> Self {
+        self.eof_status = Some(status);
         self
     }
 
@@ -1300,6 +1446,15 @@ impl ReaderBuilder {
     #[must_use]
     pub fn set_multiline(mut self, enabled: bool) -> Self {
         self.multiline = enabled;
+        self
+    }
+
+    /// Sets whether every quality line is searched for its end (default `true`); `false` is a
+    /// faster mode for trusted input that checks malformed input less. See
+    /// [`Reader::set_scan_quality_lines`].
+    #[must_use]
+    pub fn set_scan_quality_lines(mut self, scan: bool) -> Self {
+        self.skip_quality_lines = !scan;
         self
     }
 
@@ -1337,14 +1492,18 @@ impl ReaderBuilder {
                 )
             },
         };
-        let mut reader = Reader::new(decoder(
+        let (stream, eof_status) = decoder(
             stream,
             compression,
             self.worker_count,
-            !self.allow_missing_eof_block,
-        )?)
-        .with_detected(compression);
+            self.require_eof_block,
+            self.eof_status.as_ref(),
+        )?;
+        let mut reader = Reader::new(stream)
+            .with_detected(compression)
+            .with_eof_status(eof_status);
         reader.set_multiline(self.multiline);
+        reader.set_scan_quality_lines(!self.skip_quality_lines);
         Ok(reader)
     }
 }

@@ -519,8 +519,10 @@ impl WriterBuilder {
     /// builds a writer over it.
     ///
     /// Unless set with [`set_compression`](Self::set_compression), the compression follows the
-    /// extension: `.gz` is gzip, `.bgz` and `.bgzf` are BGZF, `.zst` is Zstandard, and anything
-    /// else is plain text.
+    /// extension: `.gz`, `.bgz` and `.bgzf` are BGZF, which is valid gzip that readers can
+    /// decode in parallel and index, as `bgzip` and `okazaki::fastx::create` write it; `.zst` is
+    /// Zstandard, and anything else is plain text. Set [`Compression::Gzip`] for single-member
+    /// gzip.
     ///
     /// # Errors
     ///
@@ -557,7 +559,7 @@ impl WriterBuilder {
                 let sink = okazaki_bgzf::WriterBuilder::new()
                     .set_worker_count(workers)
                     .set_compression_level(level)
-                    .build_from_writer(inner);
+                    .build_from_writer(inner)?;
                 Ok(Writer::from_sink(
                     Sink::MultithreadedBgzf(sink),
                     Compression::Bgzf,
@@ -572,9 +574,14 @@ impl WriterBuilder {
 /// The compression a FASTQ file name asks for.
 fn compression_from_extension(path: &Path) -> Compression {
     match path.extension().and_then(|e| e.to_str()) {
-        Some("gz") => Compression::Gzip,
-        Some("bgz" | "bgzf") => Compression::Bgzf,
-        Some("zst") => Compression::Zstd,
+        Some(ext)
+            if ext.eq_ignore_ascii_case("gz")
+                || ext.eq_ignore_ascii_case("bgz")
+                || ext.eq_ignore_ascii_case("bgzf") =>
+        {
+            Compression::Bgzf
+        },
+        Some(ext) if ext.eq_ignore_ascii_case("zst") => Compression::Zstd,
         _ => Compression::Plain,
     }
 }

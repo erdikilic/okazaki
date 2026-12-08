@@ -38,6 +38,37 @@ impl FastqSpan {
         self.qual_start as usize + self.seq_len as usize
     }
 
+    /// Returns a borrowed record view of the bytes this span describes in `buf` without bounds
+    /// checks.
+    ///
+    /// # Safety
+    ///
+    /// `self` must have been returned by the record scanner (`next_record` or
+    /// `scan_fastq_chunk`) over exactly `buf`, or over a buffer holding the same bytes up to
+    /// `qual_end()`. Such a span has `seq_start >= 2`, `head_start` at most the end of the header
+    /// without its `\r`, and its sequence and quality within `buf`, which is what the unchecked
+    /// slicing relies on.
+    #[inline(always)]
+    pub(crate) unsafe fn slice_unchecked<'a>(self, buf: &'a [u8]) -> RecordRef<'a> {
+        let seq_start = self.seq_start as usize;
+        let seq_len = self.seq_len as usize;
+        let qual_start = self.qual_start as usize;
+        let head_start = self.head_start as usize;
+        debug_assert!(seq_start >= 2);
+        debug_assert!(seq_start + seq_len <= buf.len());
+        debug_assert!(qual_start + seq_len <= buf.len());
+        // SAFETY: Caller guarantees `seq_start >= 2` and all span ranges lie within `buf`.
+        unsafe {
+            let head_end = seq_start - 1 - usize::from(*buf.get_unchecked(seq_start - 2) == b'\r');
+            debug_assert!(head_start <= head_end);
+            RecordRef {
+                head: buf.get_unchecked(head_start..head_end),
+                sequence: buf.get_unchecked(seq_start..seq_start + seq_len),
+                quality_scores: buf.get_unchecked(qual_start..qual_start + seq_len),
+            }
+        }
+    }
+
     /// Returns a borrowed record view of the bytes this span describes in `buf`.
     ///
     /// # Panics
@@ -263,7 +294,7 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scan::next_record;
+    use crate::scan::{QualityLines, next_record};
 
     #[test]
     fn compact_span_slices_empty_and_crlf_headers() {
@@ -274,12 +305,14 @@ mod tests {
             (b"@\r\n\r\n+\r\n\r\n", b"", b"", b""),
             (b"@r1 d\r\nACG\r\n+\r\n!~I\r\n", b"r1 d", b"ACG", b"!~I"),
         ] {
-            let (span, end) = next_record(buf, 0, true).unwrap().unwrap();
-            assert_eq!(end, buf.len());
-            let rec = span.slice(buf);
-            assert_eq!(rec.head(), want_head);
-            assert_eq!(rec.sequence(), want_seq);
-            assert_eq!(rec.quality_scores(), want_qual);
+            for qual in [QualityLines::Scan, QualityLines::Skip] {
+                let (span, end) = next_record(buf, 0, true, qual).unwrap().unwrap();
+                assert_eq!(end, buf.len());
+                let rec = span.slice(buf);
+                assert_eq!(rec.head(), want_head);
+                assert_eq!(rec.sequence(), want_seq);
+                assert_eq!(rec.quality_scores(), want_qual);
+            }
         }
     }
 

@@ -9,13 +9,13 @@ use std::thread;
 
 use okazaki_bgzf::ReaderBuilder as BgzfReaderBuilder;
 
-use super::spec::{locate, scan_batch};
+use super::spec::{batch_scanner, locate};
 
 /// Smallest pool on which BGZF record boundaries are located on the inflate threads.
 pub(super) const SCAN_MIN_THREADS: usize = 4;
 use super::{BatchBacking, PLAIN_CHUNK_BYTES, ParallelReader, ZeroCopyBatch, recv_while_helping};
 use crate::error::{ParseError, ParseErrorKind};
-use crate::scan::{is_blank_tail, scan_fastq_chunk};
+use crate::scan::{QualityEnd, QualityLines, is_blank_tail, quality_end_by, scan_fastq_chunk};
 
 impl ParallelReader {
     pub(super) fn par_for_each_bgzf<F, A>(
@@ -50,9 +50,11 @@ impl ParallelReader {
         F: Fn(u64, &ZeroCopyBatch) -> io::Result<()> + Sync,
         A: FnMut(u64) -> bool,
     {
-        let mut builder = BgzfReaderBuilder::new()
-            .set_rayon_pool(Arc::clone(pool))
-            .set_require_eof_block(self.require_eof_block);
+        let mut builder = self.with_eof_status_out(
+            BgzfReaderBuilder::new()
+                .set_rayon_pool(Arc::clone(pool))
+                .set_require_eof_block(self.require_eof_block),
+        );
         if let Some(blocks) = self.bgzf_blocks_per_batch {
             builder = builder.set_blocks_per_batch(blocks);
         }
@@ -62,13 +64,14 @@ impl ParallelReader {
             .bgzf_record_scan
             .unwrap_or(pool.current_num_threads() >= SCAN_MIN_THREADS);
         if scan {
-            builder = builder.set_batch_scanner(Arc::new(scan_batch));
+            builder = builder.set_batch_scanner(batch_scanner(self.qual));
         }
-        let mut bgzf = builder.build_batch_reader(input);
+        let mut bgzf = builder.build_batch_reader(input)?;
+        self.track_eof_status(bgzf.eof_block_status());
 
         let aborted = AtomicBool::new(false);
         let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
-        let splitter = Splitter::new(scan);
+        let splitter = Splitter::new(scan, self.qual);
         let mut d = Dispatcher::new(&f, admit, &aborted, &first_err, splitter);
 
         pool.in_place_scope(|s| {
@@ -162,7 +165,8 @@ impl ParallelReader {
 
         let aborted = AtomicBool::new(false);
         let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
-        let mut d = Dispatcher::new(&f, admit, &aborted, &first_err, Splitter::new(false));
+        let splitter = Splitter::new(false, self.qual);
+        let mut d = Dispatcher::new(&f, admit, &aborted, &first_err, splitter);
 
         let on_pool = pool.current_thread_index().is_some();
         pool.in_place_scope(|s| {
@@ -215,42 +219,79 @@ fn record_err(aborted: &AtomicBool, first_err: &Mutex<Option<io::Error>>, e: io:
     }
 }
 
-/// Returns the number of bytes from the start of `data` needed to complete the 4-line FASTQ
-/// record already begun in `carry` (0 if `carry` already holds four lines), or `None` if `data`
-/// does not contain enough newlines.
-fn seam_record_take_len(carry: &[u8], data: &[u8]) -> Option<usize> {
-    let mut existing_nls = 0usize;
-    let mut p = 0;
-    while let Some(rel) = memchr::memchr(b'\n', &carry[p..]) {
-        existing_nls += 1;
-        p += rel + 1;
-        if existing_nls >= 4 {
-            return Some(0);
-        }
+/// Offsets of the first `N` newlines of `carry` followed by `data`, in their concatenation, or
+/// `None` if they hold fewer.
+fn first_newlines<const N: usize>(carry: &[u8], data: &[u8]) -> Option<[usize; N]> {
+    let mut nls = [0usize; N];
+    let mut found = 0usize;
+    let newlines = memchr::memchr_iter(b'\n', carry)
+        .chain(memchr::memchr_iter(b'\n', data).map(|p| carry.len() + p));
+    for (slot, nl) in nls.iter_mut().zip(newlines) {
+        *slot = nl;
+        found += 1;
     }
-    let need_nls = 4 - existing_nls;
-    let mut dpos = 0usize;
-    for _ in 0..need_nls {
-        let rel = memchr::memchr(b'\n', &data[dpos..])?;
-        dpos += rel + 1;
-    }
-    Some(dpos)
+    (found == N).then_some(nls)
 }
 
-/// Completes the partial FASTQ record in `carry` with the lines it lacks from the start of `data`
-/// and returns the number of bytes of `data` taken (0 if `carry` already holds four lines), or
-/// `None`, leaving `carry` unchanged, if `data` does not contain enough newlines.
-pub(super) fn complete_seam_record(carry: &mut Vec<u8>, data: &[u8]) -> Option<usize> {
-    let dpos = seam_record_take_len(carry, data)?;
+/// Returns the number of bytes from the start of `data` needed to complete the FASTQ record
+/// already begun in `carry` (0 if `carry` already holds it), with the mode to scan that record
+/// in, or `None` if `data` does not hold the rest of it.
+///
+/// With [`QualityLines::Scan`] the record is four lines. With [`QualityLines::Skip`] it ends at
+/// the line end after the sequence-length bytes that follow the separator line, as the scanner
+/// finds it, so that the seam record is the record the scanner takes; where no line end follows
+/// them, or without a `+` line, the record is invalid. It is then taken as four lines and scanned
+/// with [`QualityLines::Scan`], which reports its defect at that record, as the sequential reader
+/// does: in `Skip` mode the scanner would wait for more input after it.
+fn seam_record_take_len(
+    carry: &[u8],
+    data: &[u8],
+    qual: QualityLines,
+) -> Option<(usize, QualityLines)> {
+    if qual == QualityLines::Skip {
+        let [nl1, nl2, nl3] = first_newlines::<3>(carry, data)?;
+        let byte = |i: usize| {
+            if i < carry.len() {
+                carry.get(i).copied()
+            } else {
+                data.get(i - carry.len()).copied()
+            }
+        };
+        if byte(nl2 + 1) == Some(b'+') {
+            let seq_end = nl2 - usize::from(byte(nl2 - 1) == Some(b'\r'));
+            let qual_end = nl3 + 1 + (seq_end - (nl1 + 1));
+            match quality_end_by(byte, qual_end, false) {
+                QualityEnd::Next(end) => {
+                    return Some((end.saturating_sub(carry.len()), QualityLines::Skip));
+                },
+                QualityEnd::Incomplete => return None,
+                QualityEnd::Invalid => {},
+            }
+        }
+    }
+    let [.., nl4] = first_newlines::<4>(carry, data)?;
+    Some(((nl4 + 1).saturating_sub(carry.len()), QualityLines::Scan))
+}
+
+/// Completes the partial FASTQ record in `carry` with the bytes it lacks from the start of `data`
+/// (see [`seam_record_take_len`]) and returns the number of bytes of `data` taken (0 if `carry`
+/// already holds the record) with the mode to scan the record in, or `None`, leaving `carry`
+/// unchanged, if `data` does not hold the rest of the record.
+pub(super) fn complete_seam_record(
+    carry: &mut Vec<u8>,
+    data: &[u8],
+    qual: QualityLines,
+) -> Option<(usize, QualityLines)> {
+    let (dpos, seam_qual) = seam_record_take_len(carry, data, qual)?;
     carry.extend_from_slice(&data[..dpos]);
-    Some(dpos)
+    Some((dpos, seam_qual))
 }
 
 /// Cuts consecutive buffers of FASTQ text into [`ZeroCopyBatch`]es of complete records.
 ///
 /// A record that straddles two buffers is completed in the seam buffer; the records after it are
-/// located in place with [`locate`], from the marks of [`scan_batch`] on BGZF batches when
-/// `use_marks` is set.
+/// located in place with [`locate`], from the marks of [`scan_batch`](super::spec::scan_batch)
+/// on BGZF batches when `use_marks` is set.
 pub(crate) struct Splitter {
     /// Bytes of the record, or the blank lines, that straddle into the next buffer.
     carry: Vec<u8>,
@@ -260,25 +301,28 @@ pub(crate) struct Splitter {
     records: u64,
     /// Capacity for the next buffer's walked span table.
     spans_capacity: usize,
-    /// Whether BGZF batches carry marks written by [`scan_batch`].
+    /// Whether BGZF batches carry marks written by [`scan_batch`](super::spec::scan_batch).
     use_marks: bool,
+    /// How quality lines are parsed.
+    qual: QualityLines,
 }
 
 impl Splitter {
     /// Creates a splitter at the start of the input. `use_marks` must only be set if the marks
     /// of every BGZF batch passed to [`split`](Self::split) are empty or written by
-    /// [`scan_batch`] for the batch.
-    pub(crate) fn new(use_marks: bool) -> Self {
-        Self::with_max_record_bytes(use_marks, u32::MAX as usize)
+    /// [`scan_batch`](super::spec::scan_batch) for the batch with the same `qual`.
+    pub(crate) fn new(use_marks: bool, qual: QualityLines) -> Self {
+        Self::with_max_record_bytes(use_marks, qual, u32::MAX as usize)
     }
 
-    fn with_max_record_bytes(use_marks: bool, max_record_bytes: usize) -> Self {
+    fn with_max_record_bytes(use_marks: bool, qual: QualityLines, max_record_bytes: usize) -> Self {
         Self {
             carry: Vec::with_capacity(64 * 1024),
             max_record_bytes,
             records: 0,
             spans_capacity: 64,
             use_marks,
+            qual,
         }
     }
 
@@ -321,7 +365,7 @@ impl Splitter {
         }
 
         if !self.carry.is_empty() {
-            let Some(used) = seam_record_take_len(&self.carry, data) else {
+            let Some((used, seam_qual)) = seam_record_take_len(&self.carry, data, self.qual) else {
                 // A single record spans the entire buffer; accumulate it and continue.
                 if self.carry.len().saturating_add(data.len()) > self.max_record_bytes {
                     return Err(self.record_too_large().into());
@@ -346,11 +390,10 @@ impl Splitter {
                 seam_data.extend_from_slice(&data[..used]);
                 self.carry.clear();
             }
-            let consumed = scan_fastq_chunk(&seam_data, &mut seam_spans, false)
+            let consumed = scan_fastq_chunk(&seam_data, &mut seam_spans, false, seam_qual)
                 .map_err(|e| e.at(Some(self.records)))?;
             if consumed < seam_data.len() {
-                // Only trailing blank lines can remain; they are checked against the following
-                // data on the next call.
+                // Bytes the scanner did not take are carried to the next call.
                 self.carry.extend_from_slice(&seam_data[consumed..]);
             }
             self.records += seam_spans.len() as u64;
@@ -366,7 +409,7 @@ impl Splitter {
         } else {
             Vec::with_capacity(self.spans_capacity)
         };
-        let located = locate(data, marks, start_in_backing, &mut backing_spans)
+        let located = locate(data, marks, start_in_backing, &mut backing_spans, self.qual)
             .map_err(|e| e.at(Some(self.records)))?;
         let records = backing_spans.len() + located.chain.len();
         self.records += records as u64;
@@ -413,7 +456,7 @@ impl Splitter {
             return Err(self.record_too_large().into());
         }
         let mut seam_spans = Vec::new();
-        let consumed = scan_fastq_chunk(&seam_data, &mut seam_spans, true)
+        let consumed = scan_fastq_chunk(&seam_data, &mut seam_spans, true, self.qual)
             .map_err(|e| e.at(Some(self.records)))?;
         if consumed != seam_data.len() || seam_spans.is_empty() {
             return Ok(None);

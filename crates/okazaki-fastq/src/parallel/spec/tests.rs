@@ -8,9 +8,9 @@ use crate::scan::scan_fastq_chunk;
 type Walk = Result<(Vec<FastqSpan>, usize), String>;
 
 /// Reference: the plain scanner over `data[start..]`, with offsets relative to `data`.
-fn cold(data: &[u8], start: usize) -> Walk {
+fn cold(data: &[u8], start: usize, qual: QualityLines) -> Walk {
     let mut spans = Vec::new();
-    let consumed = scan_fastq_chunk(&data[start..], &mut spans, false)
+    let consumed = scan_fastq_chunk(&data[start..], &mut spans, false, qual)
         .map_err(|e| e.at(Some(0)).to_string())?;
     let off = start as u32;
     for s in &mut spans {
@@ -23,9 +23,9 @@ fn cold(data: &[u8], start: usize) -> Walk {
 
 /// Runs `locate` and expands its result into spans; also returns the number of records walked
 /// before meeting the marks.
-fn located(data: &[u8], marks: &[u32], start: usize) -> (Walk, usize) {
+fn located(data: &[u8], marks: &[u32], start: usize, qual: QualityLines) -> (Walk, usize) {
     let mut spans = Vec::new();
-    match locate(data, marks, start, &mut spans) {
+    match locate(data, marks, start, &mut spans, qual) {
         Ok(loc) => {
             let walked = spans.len();
             let chained = chain_records(marks, loc.chain.clone());
@@ -39,11 +39,16 @@ fn located(data: &[u8], marks: &[u32], start: usize) -> (Walk, usize) {
 
 /// Asserts `locate` agrees with the plain scanner and returns the number of records it walked.
 fn check(data: &[u8], marks: &[u32], start: usize) -> usize {
-    let (got, walked) = located(data, marks, start);
+    check_with(data, marks, start, QualityLines::Scan)
+}
+
+/// [`check`] in quality mode `qual`.
+fn check_with(data: &[u8], marks: &[u32], start: usize, qual: QualityLines) -> usize {
+    let (got, walked) = located(data, marks, start, qual);
     assert_eq!(
         got,
-        cold(data, start),
-        "start {start}, data {:?}",
+        cold(data, start, qual),
+        "start {start}, {qual:?}, data {:?}",
         String::from_utf8_lossy(data)
     );
     walked
@@ -74,7 +79,9 @@ fn records(n: usize) -> (Vec<u8>, Vec<usize>) {
 fn marks_from(data: &[u8], starts: &[usize], end: usize) -> Vec<u32> {
     let mut marks = vec![TAIL, end as u32];
     for &s in starts {
-        let (span, _) = next_record(data, s, false).unwrap().unwrap();
+        let (span, _) = next_record(data, s, false, QualityLines::Scan)
+            .unwrap()
+            .unwrap();
         push_span(&mut marks, span);
     }
     marks
@@ -86,7 +93,7 @@ fn scan_batch_marks_every_record_of_an_aligned_batch() {
     let full = data.len();
     data.extend_from_slice(&record("cut", 40)[..17]);
     let mut marks = Vec::new();
-    scan_batch(&data, &mut marks);
+    scan_batch(&data, &mut marks, QualityLines::Scan);
     assert_eq!(marks, marks_from(&data, &starts, full));
     assert_eq!(check(&data, &marks, 0), 0);
 }
@@ -101,7 +108,7 @@ fn scan_batch_skips_the_tail_of_a_straddling_record() {
         let off = data.len();
         data.extend_from_slice(&records_data);
         let mut marks = Vec::new();
-        scan_batch(&data, &mut marks);
+        scan_batch(&data, &mut marks, QualityLines::Scan);
         let (spans, end) = chain(&marks);
         assert_eq!(spans[0][0] as usize, off + starts[0] + 1, "cut {cut}");
         assert_eq!(end, Some(data.len()));
@@ -129,7 +136,7 @@ fn quality_lines_starting_with_at_or_plus_never_change_results() {
             recs[0].len() + recs[1].len() - cut
         };
         let mut marks = Vec::new();
-        scan_batch(data, &mut marks);
+        scan_batch(data, &mut marks, QualityLines::Scan);
         check(data, &marks, true_start);
         // The guess lands on a record start: no walking.
         assert_eq!(check(data, &marks, true_start), 0, "cut {cut}");
@@ -140,12 +147,12 @@ fn quality_lines_starting_with_at_or_plus_never_change_results() {
     // record that ends the batch, so the guess is false.
     let data = b"@II\n@ab\n+CG\n+xy\n";
     let mut marks = Vec::new();
-    scan_batch(data, &mut marks);
+    scan_batch(data, &mut marks, QualityLines::Scan);
     assert_eq!(chain(&marks), (&[[1, 4, 12, 3]][..], Some(data.len())));
     assert_eq!(check(data, &marks, 4), 0);
     let mut data = data.to_vec();
     data.extend_from_slice(b"III\n@c\nA\n+\nI\n");
-    scan_batch(&data, &mut marks);
+    scan_batch(&data, &mut marks, QualityLines::Scan);
     assert_eq!(check(&data, &marks, 4), 0);
 }
 
@@ -161,7 +168,7 @@ fn crlf_records_are_marked_like_lf_records() {
     for cut in 0..starts[2] {
         let batch = &data[cut..];
         let mut marks = Vec::new();
-        scan_batch(batch, &mut marks);
+        scan_batch(batch, &mut marks, QualityLines::Scan);
         let true_start = starts.iter().find(|&&s| s >= cut).unwrap() - cut;
         assert_eq!(check(batch, &marks, true_start), 0, "cut {cut}");
     }
@@ -174,18 +181,18 @@ fn scan_batch_reports_invalid_and_no_start() {
     data.extend_from_slice(b"@bad\nACGT\n+\nIII\n");
     data.extend(records(3).0);
     let mut marks = Vec::new();
-    scan_batch(&data, &mut marks);
+    scan_batch(&data, &mut marks, QualityLines::Scan);
     assert_eq!(marks[0], INVALID);
     assert_eq!(chain(&marks).1, Some(bad_at));
-    let (got, _) = located(&data, &marks, 0);
-    assert_eq!(got, cold(&data, 0));
+    let (got, _) = located(&data, &marks, 0, QualityLines::Scan);
+    assert_eq!(got, cold(&data, 0, QualityLines::Scan));
     assert_eq!(
         got.unwrap_err(),
         "FASTQ record 6 (line 24, read bad): sequence length (4) differs from quality length (3)"
     );
 
     for junk in [&b"no records here\nat all\n"[..], b"", b"@only a header"] {
-        scan_batch(junk, &mut marks);
+        scan_batch(junk, &mut marks, QualityLines::Scan);
         assert_eq!(marks, [NO_START]);
         check(junk, &marks, 0);
     }
@@ -198,7 +205,7 @@ fn blank_lines_are_scanned_as_without_marks() {
     let mut data = recs.clone();
     data.extend_from_slice(b"\n\r\n\n");
     let mut marks = Vec::new();
-    scan_batch(&data, &mut marks);
+    scan_batch(&data, &mut marks, QualityLines::Scan);
     assert_eq!(marks[0], TAIL);
     assert_eq!(chain(&marks).1, Some(recs.len()));
     assert_eq!(check(&data, &marks, 0), 0);
@@ -206,12 +213,12 @@ fn blank_lines_are_scanned_as_without_marks() {
     let mut data = recs.clone();
     data.push(b'\n');
     data.extend_from_slice(&recs);
-    scan_batch(&data, &mut marks);
+    scan_batch(&data, &mut marks, QualityLines::Scan);
     assert_eq!(marks[0], INVALID);
     check(&data, &marks, 0);
     check(&data, &marks, starts[3]);
     // A batch of blank lines only.
-    scan_batch(b"\n\n\r\n", &mut marks);
+    scan_batch(b"\n\n\r\n", &mut marks, QualityLines::Scan);
     assert_eq!(marks, [NO_START]);
     check(b"\n\n\r\n", &marks, 0);
 }
@@ -265,16 +272,17 @@ fn record_larger_than_the_batch_leaves_it_unmarked() {
     for cut in [1, 2, 5, 100, 5010, rec.len() - 1] {
         let data = &rec[..cut];
         let mut marks = Vec::new();
-        scan_batch(data, &mut marks);
+        scan_batch(data, &mut marks, QualityLines::Scan);
         assert_eq!(marks, [NO_START], "cut {cut}");
         check(data, &marks, 0);
     }
     // Inside the record, no line start confirms.
     let mut marks = Vec::new();
-    scan_batch(&rec[3..], &mut marks);
+    scan_batch(&rec[3..], &mut marks, QualityLines::Scan);
     assert_eq!(marks, [NO_START]);
 }
 
+/// In both quality modes, `scan_batch` and `locate` find the records of the plain scanner.
 #[test]
 fn locate_matches_the_plain_scanner_on_random_batches() {
     let mut x = 0x1234_5678_9abc_def0_u64;
@@ -314,13 +322,18 @@ fn locate_matches_the_plain_scanner_on_random_batches() {
             .iter()
             .find(|&&s| s >= a)
             .map_or(batch.len(), |&s| (s - a).min(batch.len()));
+        let qual = if round % 2 == 0 {
+            QualityLines::Scan
+        } else {
+            QualityLines::Skip
+        };
         let mut marks = Vec::new();
-        scan_batch(batch, &mut marks);
-        check(batch, &marks, true_start);
+        scan_batch(batch, &mut marks, qual);
+        check_with(batch, &marks, true_start, qual);
         // Any line start, as after a seam record of other lengths.
         let r = rand(batch.len() + 1);
         let line_start = memchr::memchr(b'\n', &batch[r..]).map_or(batch.len(), |p| r + p + 1);
-        check(batch, &marks, line_start);
+        check_with(batch, &marks, line_start, qual);
         // A chain cut short.
         if marks.len() > 2 {
             let records = (marks.len() - 2) / SPAN_WORDS;
@@ -329,7 +342,7 @@ fn locate_matches_the_plain_scanner_on_random_batches() {
             if keep < records {
                 cut[1] = marks[2 + keep * SPAN_WORDS] - 1;
             }
-            check(batch, &cut, true_start);
+            check_with(batch, &cut, true_start, qual);
         }
     }
 }

@@ -211,6 +211,7 @@ fn plain_bgzf_and_gzip_parallel_readers_match_reference_including_mega_read_and_
     }
     {
         let mut out = okazaki_fastq::WriterBuilder::new()
+            .set_compression(Compression::Gzip)
             .set_compression_level(CompressionLevel::FAST)
             .build_from_path(&gz_path)
             .unwrap();

@@ -9,8 +9,8 @@
 //! [`WriterBuilder`].
 //!
 //! Compressed input is decoded by a streaming asynchronous decoder placed in front of the
-//! parser, chosen from the leading bytes of the input by [`Reader::from_path`] and
-//! [`Reader::from_compressed`]:
+//! parser, chosen from the leading bytes of the input by [`ReaderBuilder`],
+//! [`Reader::from_path`] and [`Reader::from_compressed`]:
 //!
 //! - BGZF: [`okazaki_bgzf::r#async::Reader`](BgzfReader), which checks the CRC-32 of every block.
 //! - Other gzip: `async-compression`'s gzip decoder, accepting concatenated members. Unlike the
@@ -48,6 +48,7 @@ use std::path::Path;
 use std::pin::Pin;
 
 use async_compression::tokio::bufread::GzipDecoder;
+use okazaki_bgzf::EofBlockStatus;
 use okazaki_bgzf::r#async::Reader as BgzfReader;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
@@ -55,6 +56,7 @@ use crate::reader::{
     Compression, MAGIC_LEN, Multiline, RecordBatch, ScanState, detect_compression,
 };
 use crate::record::{Record, RecordRef};
+use crate::scan::QualityLines;
 use crate::writer::{append_fastq_ascii, append_fastq_phred};
 
 /// Decoded input of [`Reader::from_path`] and [`Reader::from_compressed`].
@@ -75,6 +77,8 @@ pub struct Reader<R> {
     state: ScanState,
     /// Multi-line parser, used when multi-line mode is enabled.
     ml: Multiline,
+    /// Whether BGZF input ended without the end-of-file marker block.
+    eof_status: EofBlockStatus,
 }
 
 impl<R> fmt::Debug for Reader<R> {
@@ -98,7 +102,22 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             inner,
             state: ScanState::with_capacity(cap),
             ml: Multiline::new(),
+            eof_status: EofBlockStatus::default(),
         }
+    }
+
+    /// Returns `true` if the input is BGZF, has been read to its end, and ended right after a
+    /// block holding data, without the BGZF end-of-file marker block, as for the blocking
+    /// [`Reader::eof_block_missing`](crate::Reader::eof_block_missing). Such input is read to
+    /// its end. Always `false` for a reader created with [`new`](Self::new).
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof_status.eof_block_missing()
+    }
+
+    /// Returns a handle that reports what [`eof_block_missing`](Self::eof_block_missing) does,
+    /// and stays valid after [`into_inner`](Self::into_inner).
+    pub fn eof_block_status(&self) -> EofBlockStatus {
+        self.eof_status.clone()
     }
 
     /// Enables or disables multi-line FASTQ parsing (default `false`), as
@@ -117,6 +136,25 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     #[inline]
     pub fn multiline(&self) -> bool {
         self.ml.enabled()
+    }
+
+    /// Sets whether every quality line is searched for its end (default `true`); `false` is a
+    /// faster mode for trusted input that checks malformed input less. See
+    /// [`Reader::set_scan_quality_lines`](crate::Reader::set_scan_quality_lines) for what it
+    /// accepts.
+    pub fn set_scan_quality_lines(&mut self, scan: bool) {
+        self.state.set_quality_lines(if scan {
+            QualityLines::Scan
+        } else {
+            QualityLines::Skip
+        });
+    }
+
+    /// Returns whether every quality line is searched for its end; see
+    /// [`set_scan_quality_lines`](Self::set_scan_quality_lines).
+    #[inline]
+    pub fn scan_quality_lines(&self) -> bool {
+        self.state.quality_lines() == QualityLines::Scan
     }
 
     /// Returns the inner reader. Data already read into the internal buffer is discarded.
@@ -242,37 +280,124 @@ impl<R: AsyncRead + Unpin> Reader<R> {
 
 impl Reader<Decompressed> {
     /// Opens a FASTQ file, detecting plain, BGZF, gzip and Zstandard input from its first
-    /// bytes (see [`from_compressed`](Self::from_compressed)).
+    /// bytes; see [`ReaderBuilder::build_from_path`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`ReaderBuilder::build_from_path`].
+    pub async fn from_path(path: impl AsRef<Path>) -> io::Result<Self> {
+        ReaderBuilder::new().build_from_path(path).await
+    }
+
+    /// Creates a reader over possibly compressed FASTQ `inner`, detecting the format from its
+    /// first bytes; see [`ReaderBuilder::build_from_reader`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`ReaderBuilder::build_from_reader`].
+    pub async fn from_compressed<R>(inner: R) -> io::Result<Self>
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+    {
+        ReaderBuilder::new().build_from_reader(inner).await
+    }
+}
+
+/// Builder for an asynchronous [`Reader`] over compressed input, as
+/// [`ReaderBuilder`](crate::ReaderBuilder) is for the blocking reader.
+///
+/// The compression is detected from the first bytes of the input (see [`detect_compression`]).
+/// BGZF input that ends without the BGZF end-of-file marker block is read to its end and
+/// reported by [`Reader::eof_block_missing`], as htslib reads it with a warning;
+/// [`set_require_eof_block(true)`](Self::set_require_eof_block) makes it an error.
+///
+/// ```
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> std::io::Result<()> {
+/// use okazaki_fastq::r#async::ReaderBuilder;
+///
+/// let mut reader = ReaderBuilder::new()
+///     .set_require_eof_block(true)
+///     .build_from_reader(&b"@r1\nACGT\n+\nIIII\n"[..])
+///     .await?;
+/// let mut record = okazaki_fastq::Record::default();
+/// assert!(reader.read_record(&mut record).await?);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct ReaderBuilder {
+    require_eof_block: bool,
+    multiline: bool,
+}
+
+impl ReaderBuilder {
+    /// Creates a builder that detects the compression and reads BGZF input without the
+    /// end-of-file marker block.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets whether BGZF input must end with the BGZF end-of-file marker block (default
+    /// `false`).
+    ///
+    /// By default, input that ends right after a complete block is read to that point, and
+    /// [`Reader::eof_block_missing`] reports it. With `true` it fails with
+    /// [`io::ErrorKind::UnexpectedEof`] after the records before the end. Input cut inside a
+    /// block is an error either way.
+    #[must_use]
+    pub fn set_require_eof_block(mut self, require: bool) -> Self {
+        self.require_eof_block = require;
+        self
+    }
+
+    /// Enables or disables multi-line FASTQ parsing (default `false`); see
+    /// [`Reader::set_multiline`].
+    #[must_use]
+    pub fn set_multiline(mut self, enabled: bool) -> Self {
+        self.multiline = enabled;
+        self
+    }
+
+    /// Opens the file at `path` and builds a reader over it.
     ///
     /// # Errors
     ///
     /// Returns an error if the file cannot be opened or read, and the errors listed for
-    /// [`from_compressed`](Self::from_compressed).
-    pub async fn from_path(path: impl AsRef<Path>) -> io::Result<Self> {
+    /// [`build_from_reader`](Self::build_from_reader).
+    pub async fn build_from_path(self, path: impl AsRef<Path>) -> io::Result<Reader<Decompressed>> {
         let file = tokio::fs::File::open(path).await?;
-        Self::from_compressed(file).await
+        self.build_from_reader(file).await
     }
 
-    /// Creates a reader over possibly compressed FASTQ `inner`, detecting the format from its
-    /// first bytes (see [`detect_compression`]).
+    /// Builds a reader over `inner`, detecting its compression from the first bytes, which are
+    /// passed on to the decoder.
     ///
     /// # Errors
     ///
     /// Returns any error from reading the first bytes of `inner`, and
     /// [`io::ErrorKind::Unsupported`] for Zstandard input without the `zstd` feature. Errors in the
     /// compressed data are returned by the reader as it reads.
-    pub async fn from_compressed<R>(inner: R) -> io::Result<Self>
+    pub async fn build_from_reader<R>(self, inner: R) -> io::Result<Reader<Decompressed>>
     where
         R: AsyncRead + Send + Unpin + 'static,
     {
-        let stream = decompress(inner).await?;
-        Ok(Self::new(stream))
+        let (stream, eof_status) = decompress(inner, self.require_eof_block).await?;
+        let mut reader = Reader::new(stream);
+        reader.eof_status = eof_status;
+        reader.set_multiline(self.multiline);
+        Ok(reader)
     }
 }
 
 /// Detects the compression of `inner` from its first bytes and returns a stream of the
-/// decompressed data.
-async fn decompress<R>(mut inner: R) -> io::Result<Decompressed>
+/// decompressed data, with the end-of-file marker status of a BGZF decoder.
+async fn decompress<R>(
+    mut inner: R,
+    require_eof_block: bool,
+) -> io::Result<(Decompressed, EofBlockStatus)>
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
@@ -287,9 +412,15 @@ where
     }
     let compression = detect_compression(&magic);
     let stream = Cursor::new(magic).chain(inner);
+    let mut eof_status = EofBlockStatus::default();
     let decoded: Decoder = match compression {
         Compression::Plain => Box::pin(stream),
-        Compression::Bgzf => Box::pin(BgzfReader::new(stream)),
+        Compression::Bgzf => {
+            let mut reader = BgzfReader::new(stream);
+            reader.set_require_eof_block(require_eof_block);
+            eof_status = reader.eof_block_status();
+            Box::pin(reader)
+        },
         Compression::Gzip => {
             let mut decoder = GzipDecoder::new(BufReader::new(stream));
             decoder.multiple_members(true);
@@ -297,7 +428,7 @@ where
         },
         Compression::Zstd => zstd_decoder(stream)?,
     };
-    Ok(BufReader::new(decoded))
+    Ok((BufReader::new(decoded), eof_status))
 }
 
 /// Opens an asynchronous Zstandard decoder accepting concatenated frames.
