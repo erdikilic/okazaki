@@ -14,7 +14,12 @@ categories = ["science::bioinformatics", "parser-implementations", "compression"
 
 [features]
 default = ["libdeflate", "rayon"]
-libdeflate = ["dep:libdeflater"]
+libdeflate = [
+    "dep:libdeflater",
+    "okazaki-bam/libdeflate",
+    "okazaki-fasta/libdeflate",
+]
+zlib-rs = ["okazaki-bam/zlib-rs", "okazaki-fasta/zlib-rs"]
 rayon = ["dep:rayon", "dep:crossbeam-channel"]
 async = ["dep:tokio"]
 

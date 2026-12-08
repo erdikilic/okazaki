@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::Arc;
 
-#[cfg(feature = "rayon")]
 use okazaki_sam::{AuxValueBuf, CigarKind, Header, Tag};
 
 use super::blocks::BlockHint;

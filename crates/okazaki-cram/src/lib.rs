@@ -150,11 +150,16 @@
 //!
 //! # Feature flags
 //!
-//! - `libdeflate` (default): uses `libdeflater` for faster gzip block compression and
-//!   decompression, falling back to `flate2` / `zlib-rs` when disabled.
+//! - `libdeflate` (default): uses libdeflate for the gzip blocks of CRAM and as the BGZF codec of
+//!   the `okazaki-bam` and `okazaki-fasta` dependencies (compression levels 0 to 12). Without it,
+//!   CRAM gzip blocks use `flate2` and `zlib-rs`.
+//! - `zlib-rs`: the pure-Rust BGZF codec of `okazaki-bam` and `okazaki-fasta` (levels 0 to 9), used
+//!   when `libdeflate` is disabled. With `default-features = false`, enable `libdeflate` or
+//!   `zlib-rs`; without either the build fails with an error naming both.
 //! - `rayon` (default): enables `MultithreadedReader` and `MultithreadedWriter` backed by `rayon`
 //!   and `crossbeam-channel`.
-//! - `async`: enables the `async` module, an asynchronous CRAM reader on Tokio.
+//! - `async`: enables the `async` module, an asynchronous CRAM reader on Tokio. Not supported on
+//!   `wasm32`.
 
 #[cfg(feature = "async")]
 pub mod r#async;

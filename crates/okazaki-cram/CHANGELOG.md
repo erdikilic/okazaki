@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 - 2026-12-08
+
+### Changed
+
+  * Breaking: with `default-features = false`, enable `libdeflate` or `zlib-rs`.
+
+### Fixed
+
+  * Builds without the `rayon` feature.
+
 ## 0.2.0 - 2026-12-07
 
 ### Added
