@@ -32,10 +32,10 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::Reader;
 use crate::format::{BGZF_MAX_BLOCK_SIZE, parse_trailer};
 use crate::mt_reader::framer::{Frame, frame_block, truncated_block};
 use crate::virtual_position::VirtualPosition;
+use crate::{EofBlockStatus, Reader};
 
 /// Upper bound on entries reserved up front from the count field of an untrusted file.
 const MAX_PREALLOC_ENTRIES: usize = 1 << 16;
@@ -402,9 +402,23 @@ impl<R> IndexedReader<R> {
         self.reader.set_verify_crc(verify);
     }
 
-    /// Sets whether the input must end with an empty block (enabled by default).
+    /// Sets whether the input must end with an empty block (default `false`); see
+    /// [`Reader::set_require_eof_block`](crate::Reader::set_require_eof_block).
     pub fn set_require_eof_block(&mut self, require: bool) {
         self.reader.set_require_eof_block(require);
+    }
+
+    /// Returns `true` if sequential reading has reached the end of the input and the input ended
+    /// right after a block holding data, without the end-of-file marker block; see
+    /// [`Reader::eof_block_missing`](crate::Reader::eof_block_missing).
+    pub fn eof_block_missing(&self) -> bool {
+        self.reader.eof_block_missing()
+    }
+
+    /// Returns a handle that reports what [`eof_block_missing`](Self::eof_block_missing) does,
+    /// and stays valid after this reader is moved or consumed.
+    pub fn eof_block_status(&self) -> EofBlockStatus {
+        self.reader.eof_block_status()
     }
 
     /// Returns a shared reference to the underlying stream.
@@ -902,18 +916,20 @@ mod tests {
     }
 
     #[test]
-    fn indexed_reader_enforces_require_eof_block_at_sequential_eof() {
+    fn indexed_reader_reports_or_rejects_a_missing_eof_block() {
         let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 199) as u8).collect();
         let bgzf = compress(&payload);
         assert!(bgzf.ends_with(&crate::EOF_BLOCK));
         let no_eof = bgzf[..bgzf.len() - crate::EOF_BLOCK.len()].to_vec();
         let index = Index::build(no_eof.as_slice()).unwrap();
 
-        // Default require_eof_block(true) fails with UnexpectedEof at sequential EOF.
+        // require_eof_block(true) fails with UnexpectedEof at sequential EOF.
         let mut reader = IndexedReader::new(Cursor::new(no_eof.clone()), index.clone()).unwrap();
+        reader.set_require_eof_block(true);
         let mut out = Vec::new();
         let err = reader.read_to_end(&mut out).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(!reader.eof_block_missing());
 
         // Seeking past EOF still returns clean EOF (0 bytes).
         let mut reader = IndexedReader::new(Cursor::new(no_eof.clone()), index.clone()).unwrap();
@@ -922,11 +938,17 @@ mod tests {
         let mut buf = [0u8; 4];
         assert_eq!(reader.read(&mut buf).unwrap(), 0);
 
-        // With require_eof_block(false), sequential reading succeeds cleanly.
-        let mut reader = IndexedReader::new(Cursor::new(no_eof), index).unwrap();
-        reader.set_require_eof_block(false);
+        // By default, sequential reading succeeds and reports the missing marker.
+        let mut reader = IndexedReader::new(Cursor::new(no_eof), index.clone()).unwrap();
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
         assert_eq!(out, payload);
+        assert!(reader.eof_block_missing());
+
+        let mut reader = IndexedReader::new(Cursor::new(bgzf), index).unwrap();
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload);
+        assert!(!reader.eof_block_missing());
     }
 }

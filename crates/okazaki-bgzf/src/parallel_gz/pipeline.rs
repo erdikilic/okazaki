@@ -414,11 +414,13 @@ where
     Sink: ParallelGzSink<S>,
     SeamFn: FnMut(Vec<S>, bool) -> io::Result<()>,
 {
-    let t_run = Instant::now();
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Ok(false);
     }
+    // After the metadata check: `Instant::now` panics on targets without a clock, which have no
+    // files either.
+    let t_run = Instant::now();
     let file_len = meta.len();
     let threads = pool.current_num_threads().max(1);
 

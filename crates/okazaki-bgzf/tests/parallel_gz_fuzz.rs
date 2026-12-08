@@ -1,7 +1,8 @@
 //! Seeded differential fuzz tests for the speculative parallel plain-gzip decoder.
 //!
 //! Every case is compared against a member-by-member `flate2` reference decoder, in every
-//! [`DeliveryMode`]; the modes must also agree with each other. Small [`ParallelGzConfig`]
+//! [`DeliveryMode`]; the modes must also agree with each other. The sequential `gz::Reader` is
+//! checked against the same reference on every case. Small [`ParallelGzConfig`]
 //! values make a few hundred KiB span many chunks.
 //!
 //! Environment:
@@ -715,6 +716,7 @@ fn check_case(
     cfg: &ParallelGzConfig,
     api: Api,
 ) {
+    check_sequential(stats, desc, bytes, expected);
     let path = tmp_path("case");
     std::fs::write(&path, bytes).unwrap();
     let mut outcomes = Vec::new();
@@ -740,6 +742,35 @@ fn check_case(
         stats.failures.push(format!(
             "delivery modes disagree ({outcomes:?}): {desc} threads={threads} api={api:?}"
         ));
+    }
+}
+
+/// Decodes `bytes` with the sequential `gz::Reader`, through an input buffer whose size depends
+/// on the case so that members end at every position of a read, and checks it against the
+/// reference outcome. Empty input is an empty stream for `gz::Reader` and an error for the
+/// reference.
+fn check_sequential(stats: &mut Stats, desc: &str, bytes: &[u8], expected: &io::Result<Vec<u8>>) {
+    let cap = 1 + bytes.len() % 4093;
+    let mut out = Vec::new();
+    let run = catch_unwind(AssertUnwindSafe(|| {
+        okazaki_bgzf::gz::Reader::new(io::BufReader::with_capacity(cap, bytes))
+            .read_to_end(&mut out)
+    }));
+    let desc = format!("{desc} gz::Reader input_buffer={cap} len={}", bytes.len());
+    match (run, expected) {
+        (Err(_), _) => stats.failures.push(format!("PANIC: {desc}")),
+        (Ok(Ok(_)), Ok(exp)) if out != *exp => stats.failures.push(format!(
+            "gz::Reader wrong output (got {} bytes, expected {}): {desc}",
+            out.len(),
+            exp.len()
+        )),
+        (Ok(Ok(_)), Err(_)) if !bytes.is_empty() => stats
+            .failures
+            .push(format!("gz::Reader accepted rejected input: {desc}")),
+        (Ok(Err(e)), Ok(_)) => stats
+            .failures
+            .push(format!("gz::Reader rejected valid input ({e}): {desc}")),
+        _ => {},
     }
 }
 

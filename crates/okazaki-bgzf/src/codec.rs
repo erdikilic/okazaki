@@ -4,11 +4,27 @@ use std::io;
 
 #[cfg(not(any(feature = "libdeflate", feature = "zlib-rs")))]
 compile_error!(
-    "okazaki-bgzf needs a DEFLATE codec: enable the `libdeflate` feature (default) or the \
-     pure-Rust `zlib-rs` feature, for example `--no-default-features --features zlib-rs`"
+    "okazaki: no BGZF DEFLATE codec is selected. Add the feature `libdeflate` (C, the default, \
+     levels 0-12) or `zlib-rs` (pure Rust, levels 0-9) to the okazaki crate you depend on with \
+     `default-features = false`, for example `okazaki-bam = { version = \"0.3\", \
+     default-features = false, features = [\"zlib-rs\"] }`. The crates okazaki, okazaki-bgzf, \
+     okazaki-csi, okazaki-bam, okazaki-vcf, okazaki-cram, okazaki-fasta and okazaki-fastq all \
+     have both features."
 );
 
 /// BGZF DEFLATE compression level.
+///
+/// The valid range depends on the codec selected by the crate features:
+///
+/// | Codec | Feature | Levels |
+/// |---|---|---|
+/// | libdeflate | `libdeflate` (default) | 0 to 12 |
+/// | zlib-rs | `zlib-rs` without `libdeflate` | 0 to 9 |
+///
+/// Level 0 writes stored (uncompressed) DEFLATE blocks. When both features are enabled, for
+/// example through Cargo feature unification, libdeflate is used and levels up to 12 are valid.
+/// [`CompressionLevel::new`] returns `None` and `TryFrom<u8>` returns an error naming the codec
+/// for a level above [`CompressionLevel::MAX`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CompressionLevel(u8);
 
@@ -17,16 +33,17 @@ impl CompressionLevel {
     pub const DEFAULT: Self = Self(6);
     /// Fastest compression level.
     pub const FAST: Self = Self(1);
-    /// Maximum compression level supported by the active backend.
+    /// Maximum compression level of the selected codec: 12 with libdeflate, 9 with zlib-rs.
     #[cfg(feature = "libdeflate")]
     pub const MAX: Self = Self(12);
-    /// Maximum compression level supported by the active backend.
+    /// Maximum compression level of the selected codec: 12 with libdeflate, 9 with zlib-rs.
     #[cfg(not(feature = "libdeflate"))]
     pub const MAX: Self = Self(9);
     /// Stored (uncompressed) DEFLATE blocks.
     pub const NONE: Self = Self(0);
 
-    /// Creates a compression level if it is within the active backend's valid range.
+    /// Creates a compression level if it is at most [`MAX`](Self::MAX) for the selected codec;
+    /// returns `None` otherwise, for example for levels 10 to 12 with zlib-rs.
     pub const fn new(level: u8) -> Option<Self> {
         if level <= Self::MAX.0 {
             Some(Self(level))
@@ -51,15 +68,19 @@ impl Default for CompressionLevel {
 impl TryFrom<u8> for CompressionLevel {
     type Error = io::Error;
 
+    /// Converts a level, returning [`io::ErrorKind::InvalidInput`] for a level above
+    /// [`MAX`](Self::MAX) with a message naming the codec's range.
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         Self::new(value).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
+            let message = if cfg!(feature = "libdeflate") {
+                format!("invalid BGZF compression level {value}: libdeflate supports 0 to 12")
+            } else {
                 format!(
-                    "invalid BGZF compression level {value} (expected 0..={})",
-                    Self::MAX.0
-                ),
-            )
+                    "invalid BGZF compression level {value}: the zlib-rs codec supports 0 to 9; \
+                     levels 10 to 12 need the `libdeflate` feature"
+                )
+            };
+            io::Error::new(io::ErrorKind::InvalidInput, message)
         })
     }
 }
@@ -400,3 +421,27 @@ impl Encoder {
 }
 
 pub(crate) use imp::{Decoder, crc32};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn levels_above_the_codec_maximum_are_rejected() {
+        let max = CompressionLevel::MAX.get();
+        assert!(CompressionLevel::new(max).is_some());
+        assert!(CompressionLevel::new(max + 1).is_none());
+        let err = CompressionLevel::try_from(max + 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        #[cfg(feature = "libdeflate")]
+        assert_eq!(max, 12);
+        #[cfg(not(feature = "libdeflate"))]
+        {
+            assert_eq!(max, 9);
+            for level in 10..=12 {
+                let err = CompressionLevel::try_from(level).unwrap_err();
+                assert!(err.to_string().contains("`libdeflate` feature"), "{err}");
+            }
+        }
+    }
+}

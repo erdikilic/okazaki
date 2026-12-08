@@ -27,68 +27,39 @@
 //! ```
 
 use std::io::{self, BufRead, Read};
+use std::ops::Range;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::{fmt, thread};
 
-use flate2::bufread::GzDecoder;
+use sirocco::Format;
+use sirocco::inflate::Decoder;
 
-/// Holds the underlying reader inside a persistent [`GzDecoder`] so `reset` can reuse the
-/// inflater state across members without allocating. The flag records whether the underlying
-/// reader has failed, so that its errors are told apart from the decoder's.
-struct Slot<R>(Option<R>, bool);
-
-impl<R: Read> Read for Slot<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let r = self
-            .0
-            .as_mut()
-            .expect("a gzip reader holds its input")
-            .read(buf);
-        if r.as_ref()
-            .is_err_and(|e| e.kind() != io::ErrorKind::Interrupted)
-        {
-            self.1 = true;
-        }
-        r
-    }
-}
-
-impl<R: BufRead> BufRead for Slot<R> {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        let inner = self.0.as_mut().expect("a gzip reader holds its input");
-        match inner.fill_buf() {
-            Ok(b) => Ok(b),
-            Err(e) => {
-                if e.kind() != io::ErrorKind::Interrupted {
-                    self.1 = true;
-                }
-                Err(e)
-            },
-        }
-    }
-
-    fn consume(&mut self, amt: usize) {
-        self.0
-            .as_mut()
-            .expect("a gzip reader holds its input")
-            .consume(amt);
-    }
-}
+/// Size of the buffer a [`Reader`] inflates into. It holds the 32 KiB of history a DEFLATE
+/// stream refers back to, and the decoded bytes not yet read.
+const OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Decoder over a stream of concatenated gzip members. See the [module documentation](self).
 ///
+/// Members are inflated by the pure-Rust `sirocco` decoder, which checks the gzip header
+/// (including its optional header CRC), and each member's CRC-32 and ISIZE.
+///
 /// Empty input reads as an empty stream; input that ends inside a member fails with
 /// [`io::ErrorKind::UnexpectedEof`]. Corrupt data, a CRC-32 or ISIZE mismatch, and trailing bytes
-/// other than zero padding fail with [`io::ErrorKind::InvalidData`]. After an error, every later
-/// read returns the same error.
+/// other than zero padding fail with [`io::ErrorKind::InvalidData`]. Errors of the underlying
+/// reader are returned with their own kind. After an error, every later read returns the same
+/// error.
 pub struct Reader<R> {
-    /// Persistent member decoder reused across members via [`GzDecoder::reset`]; `None` until the
-    /// first member starts.
-    member: Option<GzDecoder<Slot<R>>>,
-    /// Whether `member` is currently decoding a member (`false` at a member boundary).
+    inner: R,
+    decoder: Box<Decoder>,
+    /// Output buffer: the history of the current member, then its decoded bytes. Allocated when
+    /// the first member starts.
+    buf: Vec<u8>,
+    /// Decoded bytes in `buf` not yet returned.
+    pending: Range<usize>,
+    /// Whether `buf` is full, so that room must be made before the next decode.
+    full: bool,
+    /// Whether a member is being decoded (`false` at a member boundary).
     in_member: bool,
-    /// The input before the first member starts; moved into `member` once created.
-    inner: Option<R>,
     /// Whether at least one gzip member has been decoded.
     saw_member: bool,
     /// Whether trailing zero padding has started after the last member.
@@ -112,9 +83,12 @@ impl<R: BufRead> Reader<R> {
     /// Creates a decoder over `inner`.
     pub fn new(inner: R) -> Self {
         Self {
-            member: None,
+            inner,
+            decoder: Box::new(Decoder::new(Format::Gzip)),
+            buf: Vec::new(),
+            pending: 0..0,
+            full: false,
             in_member: false,
-            inner: Some(inner),
             saw_member: false,
             padded: false,
             done: false,
@@ -124,151 +98,155 @@ impl<R: BufRead> Reader<R> {
 
     /// Returns a shared reference to the underlying reader.
     pub fn get_ref(&self) -> &R {
-        match (&self.member, &self.inner) {
-            (Some(m), _) => m
-                .get_ref()
-                .0
-                .as_ref()
-                .expect("a gzip reader always holds its input"),
-            (None, Some(r)) => r,
-            (None, None) => unreachable!("a gzip reader always holds its input"),
-        }
+        &self.inner
     }
 
     /// Returns a mutable reference to the underlying reader. Reading from it while a member is
     /// being decoded corrupts the decoded stream.
     pub fn get_mut(&mut self) -> &mut R {
-        match (&mut self.member, &mut self.inner) {
-            (Some(m), _) => m
-                .get_mut()
-                .0
-                .as_mut()
-                .expect("a gzip reader always holds its input"),
-            (None, Some(r)) => r,
-            (None, None) => unreachable!("a gzip reader always holds its input"),
-        }
+        &mut self.inner
     }
 
-    /// Returns the underlying reader. Input already buffered by the member decoder is lost.
+    /// Returns the underlying reader, positioned after the input consumed so far. Bytes decoded
+    /// but not yet read are lost.
     pub fn into_inner(self) -> R {
-        match (self.member, self.inner) {
-            (Some(m), _) => m
-                .into_inner()
-                .0
-                .expect("a gzip reader always holds its input"),
-            (None, Some(r)) => r,
-            (None, None) => unreachable!("a gzip reader always holds its input"),
-        }
+        self.inner
     }
 
-    fn read_members(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    /// Decodes the buffered input of the current member into `buf`, which may yield no output
+    /// when the input holds only header bytes.
+    fn inflate(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            self.buf = vec![0; OUTPUT_BYTES];
+        }
+        if self.full {
+            self.decoder.make_room(&mut self.buf);
+            self.full = false;
+        }
+        let base = self.buf.as_ptr().addr();
+        let (consumed, output, done, full) = loop {
+            match self.inner.fill_buf() {
+                Ok(input) => {
+                    let p = self
+                        .decoder
+                        .decompress(input, &mut self.buf, input.is_empty())
+                        .map_err(|e| {
+                            io::Error::new(io::Error::from(e).kind(), format!("gzip member: {e}"))
+                        })?;
+                    let start = p.output.as_ptr().addr() - base;
+                    break (p.consumed, start..start + p.output.len(), p.done, p.full);
+                },
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+                Err(e) => return Err(e),
+            }
+        };
+        self.pending = output;
+        self.inner.consume(consumed);
+        if done {
+            // The member's trailer has been verified.
+            self.in_member = false;
+            self.saw_member = true;
+        } else {
+            self.full = full;
+        }
+        Ok(())
+    }
+
+    /// Skips zero padding after the last member. Returns `false` at the end of the input and
+    /// `true` where the next member starts.
+    fn next_member(&mut self) -> io::Result<bool> {
+        // Once a zero byte has been seen after a member, only zeros may follow, however the
+        // input is split into reads.
         loop {
-            if self.done {
-                return Ok(0);
-            }
-            if self.in_member {
-                let member = self
-                    .member
-                    .as_mut()
-                    .expect("a gzip reader in a member holds its decoder");
-                let n = loop {
-                    match member.read(buf) {
-                        Ok(n) => break n,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
-                        // `flate2` reports corrupt data, a bad header and a CRC-32 or ISIZE
-                        // mismatch as `InvalidInput`.
-                        Err(e)
-                            if e.kind() == io::ErrorKind::InvalidInput && !member.get_ref().1 =>
-                        {
-                            return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
-                        },
-                        Err(e) => return Err(e),
-                    }
-                };
-                if n > 0 {
-                    return Ok(n);
+            let (len, first_zero, zeros) = loop {
+                match self.inner.fill_buf() {
+                    Ok(avail) => {
+                        let zeros = avail.iter().take_while(|&&b| b == 0).count();
+                        break (avail.len(), avail.first() == Some(&0), zeros);
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+                    Err(e) => return Err(e),
                 }
-                // The member's trailer has been verified.
-                self.saw_member = true;
-                self.in_member = false;
-                continue;
-            }
-            let inner = match (&mut self.member, &mut self.inner) {
-                (Some(m), _) => m
-                    .get_mut()
-                    .0
-                    .as_mut()
-                    .expect("a gzip reader always holds its input"),
-                (None, Some(r)) => r,
-                (None, None) => unreachable!("a gzip reader always holds its input"),
             };
-            // Once a zero byte has been seen after a member, only zeros may follow, however the
-            // input is split into reads.
-            loop {
-                let (len, first_zero, zeros) = loop {
-                    match inner.fill_buf() {
-                        Ok(avail) => {
-                            let zeros = avail.iter().take_while(|&&b| b == 0).count();
-                            break (avail.len(), avail.first() == Some(&0), zeros);
-                        },
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
-                        Err(e) => return Err(e),
-                    }
-                };
-                if len == 0 {
-                    self.done = true;
-                    return Ok(0);
-                }
-                if !self.saw_member {
-                    if first_zero {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "invalid gzip header",
-                        ));
-                    }
-                    break;
-                }
-                if zeros < len && (self.padded || zeros > 0) {
+            if len == 0 {
+                return Ok(false);
+            }
+            if !self.saw_member {
+                if first_zero {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "trailing bytes after the last gzip member",
+                        "invalid gzip header",
                     ));
                 }
-                if zeros == 0 {
-                    break;
-                }
-                self.padded = true;
-                inner.consume(zeros);
+                return Ok(true);
             }
-            if let Some(member) = self.member.as_mut() {
-                let r = member
-                    .get_mut()
-                    .0
-                    .take()
-                    .expect("a gzip reader holds its input");
-                let _ = member.reset(Slot(Some(r), false));
-            } else {
-                let r = self.inner.take().expect("a gzip reader holds its input");
-                self.member = Some(GzDecoder::new(Slot(Some(r), false)));
+            if zeros < len && (self.padded || zeros > 0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "trailing bytes after the last gzip member",
+                ));
             }
-            self.in_member = true;
+            if zeros == 0 {
+                return Ok(true);
+            }
+            self.padded = true;
+            self.inner.consume(zeros);
         }
+    }
+
+    /// Decodes until `pending` holds bytes or the input has ended.
+    fn fill_pending(&mut self) -> io::Result<()> {
+        while self.pending.is_empty() && !self.done {
+            if self.in_member {
+                self.inflate()?;
+            } else if self.next_member()? {
+                self.in_member = true;
+            } else {
+                self.done = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs [`fill_pending`](Self::fill_pending), keeping the first error for later calls.
+    fn fill_checked(&mut self) -> io::Result<()> {
+        if let Some((kind, msg)) = &self.failed {
+            return Err(io::Error::new(*kind, msg.clone()));
+        }
+        self.fill_pending().inspect_err(|e| {
+            if e.kind() != io::ErrorKind::Interrupted {
+                self.failed = Some((e.kind(), e.to_string()));
+            }
+        })
     }
 }
 
 impl<R: BufRead> Read for Reader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some((kind, msg)) = &self.failed {
-            return Err(io::Error::new(*kind, msg.clone()));
-        }
         if buf.is_empty() {
-            return Ok(0);
+            return match &self.failed {
+                Some((kind, msg)) => Err(io::Error::new(*kind, msg.clone())),
+                None => Ok(0),
+            };
         }
-        self.read_members(buf).inspect_err(|e| {
-            if e.kind() != io::ErrorKind::Interrupted {
-                self.failed = Some((e.kind(), e.to_string()));
-            }
-        })
+        self.fill_checked()?;
+        let n = self.pending.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.buf[self.pending.start..self.pending.start + n]);
+        self.pending.start += n;
+        Ok(n)
+    }
+}
+
+/// Lends the decoded bytes held in the decoder's own buffer, so wrapping a [`Reader`] in a
+/// [`BufReader`](std::io::BufReader) is not needed.
+impl<R: BufRead> BufRead for Reader<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.fill_checked()?;
+        Ok(&self.buf[self.pending.clone()])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pending.start += amt.min(self.pending.len());
     }
 }
 
@@ -459,9 +437,8 @@ mod tests {
         }
     }
 
-    /// Corrupt data, a CRC-32 mismatch and trailing bytes are `InvalidData`, as documented,
-    /// although `flate2` reports them as `InvalidInput`; an `InvalidInput` error of the
-    /// underlying reader is returned unchanged.
+    /// Corrupt data, a CRC-32 mismatch and trailing bytes are `InvalidData`, as documented; an
+    /// `InvalidInput` error of the underlying reader is returned unchanged.
     #[test]
     fn corrupt_input_is_invalid_data() {
         let member = gzip(b"ACGTACGTACGTACGT");
@@ -488,11 +465,123 @@ mod tests {
             }
         }
         let mut out = Vec::new();
-        // The underlying reader fails inside the member, while `flate2` reads it.
+        // The underlying reader fails inside the member.
         let err = Reader::new(io::BufReader::new(member[..12].chain(Failing)))
             .read_to_end(&mut out)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    }
+
+    /// The CRC-32, the ISIZE and an optional header CRC are each checked; input cut anywhere
+    /// inside a member, its header and trailer included, is `UnexpectedEof`.
+    #[test]
+    fn trailer_header_crc_and_truncation_are_checked() {
+        let member = gzip(b"ACGTACGTACGTACGT\n");
+        let n = member.len();
+        let mut bad_isize = member.clone();
+        bad_isize[n - 4] ^= 1;
+        assert_eq!(
+            decode(&bad_isize).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // FHCRC: the low half of the CRC-32 of the 10-byte header follows it.
+        let mut with_hcrc = member[..10].to_vec();
+        with_hcrc[3] |= 0x02;
+        let hcrc = (crc32(&with_hcrc) as u16).to_le_bytes();
+        with_hcrc.extend_from_slice(&hcrc);
+        with_hcrc.extend_from_slice(&member[10..]);
+        assert_eq!(decode(&with_hcrc).unwrap(), b"ACGTACGTACGTACGT\n");
+        with_hcrc[10] ^= 1;
+        assert_eq!(
+            decode(&with_hcrc).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let two = [member.as_slice(), member.as_slice()].concat();
+        for cut in (1..n).chain(n + 1..2 * n) {
+            let err = decode(&two[..cut]).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::UnexpectedEof,
+                "cut at {cut}: {err}"
+            );
+        }
+    }
+
+    /// CRC-32 (IEEE) of `data`, bit by bit.
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// Members longer than the output buffer, read through one-byte input and small and large
+    /// output reads, decode exactly.
+    #[test]
+    fn members_longer_than_the_output_buffer_decode() {
+        let mut state = 0x9e37_79b9_u32;
+        let text: Vec<u8> = (0..3 * OUTPUT_BYTES + 777)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                b"ACGT\n"[(state % 5) as usize]
+            })
+            .collect();
+        let split = OUTPUT_BYTES + 5;
+        let data = [gzip(&text[..split]), gzip(&text[split..])].concat();
+        assert_eq!(decode(&data).unwrap(), text);
+
+        let mut out = Vec::new();
+        Reader::new(Trickle(&data)).read_to_end(&mut out).unwrap();
+        assert_eq!(out, text);
+
+        let mut reader = Reader::new(&data[..]);
+        let mut out = Vec::new();
+        let mut small = [0u8; 7];
+        loop {
+            let k = reader.read(&mut small).unwrap();
+            if k == 0 {
+                break;
+            }
+            out.extend_from_slice(&small[..k]);
+        }
+        assert_eq!(out, text);
+    }
+
+    /// `BufRead` lends the decoded bytes across members longer than the output buffer, and
+    /// repeats the first error.
+    #[test]
+    fn buf_read_matches_read() {
+        let text: Vec<u8> = (0..60_000u32)
+            .flat_map(|i| format!("@r{i}\nACGT\n+\nIIII\n").into_bytes())
+            .collect();
+        let data = [gzip(&text[..400_000]), gzip(&text[400_000..])].concat();
+        let mut reader = Reader::new(Trickle(&data));
+        let mut lines = Vec::new();
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line).unwrap() > 0 {
+            lines.extend_from_slice(&line);
+            line.clear();
+        }
+        assert_eq!(lines, text);
+        assert!(reader.fill_buf().unwrap().is_empty());
+
+        let mut reader = Reader::new(&data[..data.len() - 3]);
+        let mut out = Vec::new();
+        let err = reader.read_to_end(&mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(reader.fill_buf().unwrap_err().kind(), err.kind());
     }
 
     #[test]

@@ -80,14 +80,15 @@
 //! let mut writer = WriterBuilder::new()
 //!     .set_worker_count(threads)
 //!     .set_compression_level(CompressionLevel::FAST)
-//!     .build_from_writer(Vec::new());
+//!     .build_from_writer(Vec::new())?;
 //! for i in 0..100_000 {
 //!     writeln!(writer, "line {i}")?;
 //! }
 //! // Waits for the workers, writes the end-of-file marker and returns the inner writer.
 //! let compressed = writer.finish()?;
 //!
-//! let reader = MultithreadedReader::with_worker_count(threads, std::io::Cursor::new(compressed));
+//! let input = std::io::Cursor::new(compressed);
+//! let reader = MultithreadedReader::with_worker_count(threads, input)?;
 //! let mut lines = 0;
 //! for line in reader.lines() {
 //!     line?;
@@ -121,7 +122,7 @@
 //!     .map_err(std::io::Error::other)?;
 //! let mut reader = ReaderBuilder::new()
 //!     .set_rayon_pool(Arc::new(pool))
-//!     .build_from_reader(std::io::Cursor::new(compressed));
+//!     .build_from_reader(std::io::Cursor::new(compressed))?;
 //! let mut data = Vec::new();
 //! reader.read_to_end(&mut data)?;
 //! assert_eq!(data.len(), 1 << 20);
@@ -149,7 +150,7 @@
 //!
 //! let mut reader = ReaderBuilder::new()
 //!     .set_worker_count(NonZeroUsize::new(2).unwrap())
-//!     .build_batch_reader(std::io::Cursor::new(compressed));
+//!     .build_batch_reader(std::io::Cursor::new(compressed))?;
 //! let (mut bytes, mut blocks) = (0, 0);
 //! while let Some(batch) = reader.next_batch()? {
 //!     bytes += batch.data().len();
@@ -222,6 +223,47 @@
 //! # fn main() {}
 //! ```
 //!
+//! # The end-of-file marker block
+//!
+//! Writers end a BGZF stream with an empty block, the end-of-file marker ([`EOF_BLOCK`]). The
+//! readers follow htslib when it is missing:
+//!
+//! - Input that ends right after a complete block holding data is read to its end, and
+//!   `eof_block_missing()` on the reader ([`Reader::eof_block_missing`],
+//!   [`MultithreadedReader::eof_block_missing`], [`BatchReader::eof_block_missing`],
+//!   [`IndexedReader::eof_block_missing`], and the asynchronous reader) returns `true` once the end
+//!   has been reached. The data is complete up to that block, but the file may have been cut short
+//!   at a block boundary: htslib reads such a file and warns "EOF marker is absent", and a caller
+//!   can do the same by checking `eof_block_missing()`. Some tools write BGZF without the marker,
+//!   for example some sequencers writing `.fq.gz`.
+//! - `set_require_eof_block(true)` turns the missing marker into an
+//!   [`UnexpectedEof`](std::io::ErrorKind::UnexpectedEof) error, returned after the data before it.
+//! - Input cut inside a block, and a block that fails to inflate or whose CRC-32 or size does not
+//!   match its trailer, are errors in either mode. Empty input is an empty stream.
+//!
+//! ```
+//! use std::io::{Read, Write};
+//!
+//! use okazaki_bgzf::{EOF_BLOCK, Reader, Writer};
+//!
+//! let mut writer = Writer::new(Vec::new());
+//! writer.write_all(b"ACGT\n")?;
+//! let mut data = writer.finish()?;
+//! data.truncate(data.len() - EOF_BLOCK.len());
+//!
+//! let mut reader = Reader::new(&data[..]);
+//! let mut text = String::new();
+//! reader.read_to_string(&mut text)?;
+//! assert_eq!(text, "ACGT\n");
+//! assert!(reader.eof_block_missing());
+//!
+//! let mut strict = Reader::new(&data[..]);
+//! strict.set_require_eof_block(true);
+//! let err = strict.read_to_string(&mut String::new()).unwrap_err();
+//! assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+//! # Ok::<(), std::io::Error>(())
+//! ```
+//!
 //! # Errors
 //!
 //! Fallible functions return [`std::io::Error`], and its kind tells the cause:
@@ -236,15 +278,17 @@
 //! # Feature flags
 //!
 //! - `libdeflate` (default): DEFLATE codec backed by libdeflate. Takes precedence over `zlib-rs`
-//!   when both are enabled, and allows compression levels up to 12.
-//! - `zlib-rs`: pure-Rust DEFLATE codec, used when `libdeflate` is disabled (levels up to 9). At
-//!   least one of `libdeflate` and `zlib-rs` must be enabled; `--no-default-features --features
-//!   zlib-rs` builds the crate without C code.
+//!   when both are enabled, and allows compression levels 0 to 12.
+//! - `zlib-rs`: pure-Rust DEFLATE codec, used when `libdeflate` is disabled (levels 0 to 9; see
+//!   [`CompressionLevel`]). At least one of `libdeflate` and `zlib-rs` must be enabled; without
+//!   either the build fails with an error naming both. `--no-default-features --features zlib-rs`
+//!   builds the crate without C code.
 //! - `rayon` (default): enables [`ReaderBuilder::set_rayon_pool`] to inflate on a shared Rayon
 //!   pool, and re-exports `rayon`.
-//! - `gz`: enables the `gz` module, gzip stream decoding through `flate2` with its pure-Rust
-//!   `zlib-rs` backend.
-//! - `parallel-gz`: enables the `parallel_gz` module; implies `gz`, `zlib-rs` and `rayon`.
+//! - `gz`: enables the `gz` module, gzip stream decoding with the pure-Rust `sirocco` inflater (no
+//!   C code; builds for `wasm32-unknown-unknown`).
+//! - `parallel-gz`: enables the `parallel_gz` module; implies `gz` and `rayon`. It uses the
+//!   `zlib-rs` crate for gzip, but does not select it as the BGZF codec.
 //! - `async`: enables the `async` module, an asynchronous BGZF reader and writer on Tokio.
 
 mod any_writer;
@@ -277,21 +321,52 @@ pub use mt_reader::{
 pub use mt_writer::{MultithreadedWriter, WriterBuilder};
 #[cfg(feature = "rayon")]
 pub use rayon;
-pub use reader::Reader;
+pub use reader::{EofBlockStatus, Reader};
 pub use virtual_position::VirtualPosition;
 pub use writer::{Writer, encode_block, encode_blocks};
 
-/// Spawns a named library thread, panicking like [`std::thread::spawn`] if the OS refuses.
+#[cfg(test)]
+thread_local! {
+    /// Makes [`try_spawn_named`] on this thread fail once this many more spawns have succeeded,
+    /// for tests of thread-creation errors.
+    pub(crate) static FAIL_SPAWN_AT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Spawns a named library thread, returning any OS thread-creation error with the thread name
+/// added to its message.
 ///
 /// Linux truncates thread names to 15 bytes, so names stay short to remain distinguishable in
 /// `/proc/<pid>/task/*/comm`, `top -H` and profilers.
-pub(crate) fn spawn_named<F, T>(name: String, f: F) -> std::thread::JoinHandle<T>
+pub(crate) fn try_spawn_named<F, T>(
+    name: String,
+    f: F,
+) -> std::io::Result<std::thread::JoinHandle<T>>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    std::thread::Builder::new()
-        .name(name)
-        .spawn(f)
-        .expect("failed to spawn thread")
+    #[cfg(test)]
+    let refused = FAIL_SPAWN_AT.with(|at| match at.get() {
+        Some(0) => true,
+        Some(n) => {
+            at.set(Some(n - 1));
+            false
+        },
+        None => false,
+    });
+    #[cfg(not(test))]
+    let refused = false;
+    let spawned = if refused {
+        drop(f);
+        Err(std::io::Error::other("thread creation refused by test"))
+    } else {
+        std::thread::Builder::new().name(name.clone()).spawn(f)
+    };
+    spawned.map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("failed to spawn BGZF thread `{name}`: {e}"),
+        )
+    })
 }

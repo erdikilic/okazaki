@@ -310,21 +310,28 @@ fn zero_padding_after_last_member_is_accepted() {
 }
 
 /// A member followed by bytes that the file ends in: the parallel decoder reports the same
-/// error kind as the sequential `gz::Reader`, `UnexpectedEof` for fewer bytes than a gzip header
-/// needs (both read the 10-byte fixed header before checking it) or a header cut short inside
-/// an optional field, and `InvalidData` for other bytes.
+/// error kind as the sequential `gz::Reader`, `UnexpectedEof` for the start of a valid gzip
+/// header cut short, including inside an optional field, and `InvalidData` for other bytes,
+/// which both detect as zlib does: the magic bytes once both are read, and the compression
+/// method with the flags once both are read.
 #[test]
 fn bytes_after_last_member_error_like_sequential_reader() {
     let raw = fastq_text(81, 6 << 20);
     let member = gz_member(&raw, 6);
-    let tails: [(&str, &[u8], io::ErrorKind); 6] = [
+    let tails: [(&str, &[u8], io::ErrorKind); 8] = [
         ("magic", &[0x1f], io::ErrorKind::UnexpectedEof),
+        ("method", &[0x1f, 0x8b, 0x07], io::ErrorKind::UnexpectedEof),
         (
             "fixed_header",
             &[0x1f, 0x8b, 0x08, 0, 0],
             io::ErrorKind::UnexpectedEof,
         ),
-        ("short_garbage", &[0x1f, 0x8c], io::ErrorKind::UnexpectedEof),
+        ("short_garbage", &[0x1f, 0x8c], io::ErrorKind::InvalidData),
+        (
+            "short_flags",
+            &[0x1f, 0x8b, 0x08, 0x20],
+            io::ErrorKind::InvalidData,
+        ),
         (
             "name",
             &[0x1f, 0x8b, 0x08, 0x08, 0, 0, 0, 0, 0, 0xff, b'n'],

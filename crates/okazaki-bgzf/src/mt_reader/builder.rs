@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 use std::{fmt, thread};
 
 use super::{BatchReader, BatchScanner, MultithreadedReader};
+use crate::reader::EofBlockStatus;
 
 /// Default number of BGZF blocks grouped into one parallel work batch (8 blocks ≈ 512 KiB).
 const DEFAULT_BLOCKS_PER_BATCH: usize = 8;
@@ -32,7 +33,7 @@ const MAX_BLOCKS_PER_BATCH: usize = 4096;
 ///
 /// let mut reader = ReaderBuilder::new()
 ///     .set_worker_count(NonZeroUsize::new(2).unwrap())
-///     .build_from_reader(std::io::Cursor::new(compressed));
+///     .build_from_reader(std::io::Cursor::new(compressed))?;
 /// let mut text = String::new();
 /// reader.read_to_string(&mut text)?;
 /// assert_eq!(text, "ACGT\n");
@@ -41,7 +42,9 @@ const MAX_BLOCKS_PER_BATCH: usize = 4096;
 ///
 /// Defaults: one inflate worker per available CPU (as reported by
 /// [`std::thread::available_parallelism`], 1 if unknown), 8 blocks per batch, CRC-32 verification
-/// enabled, the end-of-file marker block required, dedicated worker threads, and no batch scanner.
+/// enabled, the end-of-file marker block not required (see
+/// [`set_require_eof_block`](Self::set_require_eof_block)), dedicated worker threads, and no
+/// batch scanner.
 #[derive(Clone)]
 pub struct ReaderBuilder {
     worker_count: NonZeroUsize,
@@ -54,6 +57,7 @@ pub struct ReaderBuilder {
     positioned_reads: bool,
     #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     range_bytes: Option<u64>,
+    eof_status: Option<EofBlockStatus>,
 }
 
 impl fmt::Debug for ReaderBuilder {
@@ -77,12 +81,13 @@ impl Default for ReaderBuilder {
             worker_count: thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
             blocks_per_batch: DEFAULT_BLOCKS_PER_BATCH,
             verify_crc: true,
-            require_eof_block: true,
+            require_eof_block: false,
             #[cfg(feature = "rayon")]
             rayon_pool: None,
             batch_scanner: None,
             positioned_reads: true,
             range_bytes: None,
+            eof_status: None,
         }
     }
 }
@@ -132,15 +137,31 @@ impl ReaderBuilder {
     }
 
     /// Sets whether the input must end with an empty block such as the BGZF end-of-file marker
-    /// (enabled by default).
+    /// (default `false`).
     ///
-    /// When enabled, input that ends right after a block holding data, most likely a stream cut
-    /// short at a block boundary, fails with [`std::io::ErrorKind::UnexpectedEof`] after the
-    /// batches before the end are delivered. Empty input is accepted. Disable it to read streams
-    /// written without the marker.
+    /// By default, as in htslib, input that ends right after a complete block holding data is
+    /// read to its end, and [`BatchReader::eof_block_missing`] and
+    /// [`MultithreadedReader::eof_block_missing`] report it. With `true`, such input, most likely
+    /// a stream cut short at a block boundary, fails with
+    /// [`std::io::ErrorKind::UnexpectedEof`] after the batches before the end are delivered.
+    /// Empty input is accepted in either mode, and input cut inside a block is always an error.
     #[must_use]
     pub fn set_require_eof_block(mut self, require: bool) -> Self {
         self.require_eof_block = require;
+        self
+    }
+
+    /// Makes the built reader report a missing end-of-file marker block through `status`, a
+    /// handle the caller already holds, instead of through a new one (none by default).
+    ///
+    /// The reader's `eof_block_status` then returns a clone of `status`. This lets a caller hand
+    /// out a status before the reader exists, for example to report on a pass that builds the
+    /// reader and consumes it. Building a reader sets `status` to not missing. Clones of this
+    /// builder share `status`: every reader built from any of them reports through the same
+    /// handle, and each build resets it.
+    #[must_use]
+    pub fn set_eof_block_status(mut self, status: EofBlockStatus) -> Self {
+        self.eof_status = Some(status);
         self
     }
 
@@ -236,11 +257,26 @@ impl ReaderBuilder {
     /// A regular [`File`](std::fs::File) is read with positioned reads; see
     /// [`set_positioned_reads`](Self::set_positioned_reads).
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the OS refuses to spawn the background threads.
-    #[must_use]
-    pub fn build_batch_reader<R: Read + Send + 'static>(self, inner: R) -> BatchReader<R> {
+    /// Returns any error from spawning the background threads, with the name of the thread that
+    /// could not be started. The inflate threads start before the thread that reads `inner`, so
+    /// on an error nothing has been read from `inner`; `inner` is dropped and any threads already
+    /// started are stopped and joined before this returns.
+    pub fn build_batch_reader<R: Read + Send + 'static>(
+        mut self,
+        inner: R,
+    ) -> io::Result<BatchReader<R>> {
+        let status = self.eof_status.take();
+        let mut reader = self.start_batch_reader(inner)?;
+        if let Some(status) = status {
+            status.set(false);
+            reader.eof_status = status;
+        }
+        Ok(reader)
+    }
+
+    fn start_batch_reader<R: Read + Send + 'static>(self, inner: R) -> io::Result<BatchReader<R>> {
         let scanner = Arc::new(OnceLock::new());
         if let Some(s) = self.batch_scanner {
             let _ = scanner.set(s);
@@ -283,14 +319,17 @@ impl ReaderBuilder {
     }
 
     /// Spawns the background threads and returns a streaming [`MultithreadedReader`] over
-    /// `reader`. See [`build_batch_reader`](Self::build_batch_reader).
+    /// `reader`.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the OS refuses to spawn the background threads.
-    #[must_use]
-    pub fn build_from_reader<R: Read + Send + 'static>(self, reader: R) -> MultithreadedReader<R> {
-        MultithreadedReader::from_batch_reader(self.build_batch_reader(reader))
+    /// As for [`build_batch_reader`](Self::build_batch_reader).
+    pub fn build_from_reader<R: Read + Send + 'static>(
+        self,
+        reader: R,
+    ) -> io::Result<MultithreadedReader<R>> {
+        self.build_batch_reader(reader)
+            .map(MultithreadedReader::from_batch_reader)
     }
 
     /// Opens the file at `path` and returns a streaming [`MultithreadedReader`] over it; see
@@ -298,13 +337,10 @@ impl ReaderBuilder {
     ///
     /// # Errors
     ///
-    /// Returns any error from opening the file.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the OS refuses to spawn the background threads.
+    /// Returns any error from opening the file or spawning the background threads.
     pub fn build_from_path(self, path: impl AsRef<Path>) -> io::Result<MultithreadedReader<File>> {
-        File::open(path).map(|file| self.build_from_reader(file))
+        let file = File::open(path)?;
+        self.build_from_reader(file)
     }
 
     /// Opens the file at `path` and returns a [`BatchReader`] over it; see
@@ -312,16 +348,13 @@ impl ReaderBuilder {
     ///
     /// # Errors
     ///
-    /// Returns any error from opening the file.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the OS refuses to spawn the background threads.
+    /// Returns any error from opening the file or spawning the background threads.
     pub fn build_batch_reader_from_path(
         self,
         path: impl AsRef<Path>,
     ) -> io::Result<BatchReader<File>> {
-        File::open(path).map(|file| self.build_batch_reader(file))
+        let file = File::open(path)?;
+        self.build_batch_reader(file)
     }
 }
 
@@ -343,5 +376,141 @@ mod tests {
                 .blocks_per_batch,
             MAX_BLOCKS_PER_BATCH
         );
+    }
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Records whether the input was read and dropped; with `block`, every read waits on it.
+    struct Probe {
+        read: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+        block: Option<crossbeam_channel::Receiver<()>>,
+    }
+
+    impl Probe {
+        fn new(
+            block: Option<crossbeam_channel::Receiver<()>>,
+        ) -> (Self, Arc<AtomicBool>, Arc<AtomicBool>) {
+            let read = Arc::new(AtomicBool::new(false));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let probe = Self {
+                read: Arc::clone(&read),
+                dropped: Arc::clone(&dropped),
+                block,
+            };
+            (probe, read, dropped)
+        }
+    }
+
+    impl Read for Probe {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            self.read.store(true, Ordering::Relaxed);
+            if let Some(rx) = &self.block {
+                let _ = rx.recv();
+            }
+            Ok(0)
+        }
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn with_spawn_failure<T>(fail_at: usize, f: impl FnOnce() -> T) -> T {
+        crate::FAIL_SPAWN_AT.with(|at| at.set(Some(fail_at)));
+        let out = f();
+        crate::FAIL_SPAWN_AT.with(|at| at.set(None));
+        out
+    }
+
+    #[test]
+    fn spawn_failure_returns_error_without_reading_input() {
+        // 4 inflate threads then the I/O thread: fail the first, a middle and the last spawn.
+        for fail_at in [0, 2, 4] {
+            let (probe, read, dropped) = Probe::new(None);
+            let res = with_spawn_failure(fail_at, || {
+                ReaderBuilder::new()
+                    .set_worker_count(NonZeroUsize::new(4).unwrap())
+                    .build_batch_reader(probe)
+            });
+            let err = res.expect_err("spawn failure must be returned");
+            assert!(
+                err.to_string().contains("failed to spawn BGZF thread"),
+                "{err}"
+            );
+            assert!(dropped.load(Ordering::Relaxed), "fail_at {fail_at}");
+            assert!(!read.load(Ordering::Relaxed), "fail_at {fail_at}");
+        }
+    }
+
+    #[test]
+    fn spawn_failure_does_not_wait_for_blocked_input() {
+        let (_feed, block) = crossbeam_channel::bounded::<()>(0);
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        thread::spawn(move || {
+            let (probe, _, _) = Probe::new(Some(block));
+            // The last inflate thread fails, after the others have started.
+            let res = with_spawn_failure(3, || {
+                ReaderBuilder::new()
+                    .set_worker_count(NonZeroUsize::new(4).unwrap())
+                    .build_from_reader(probe)
+            });
+            let _ = done_tx.send(res.is_err());
+        });
+        let failed = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the builder waited for input after a spawn failure");
+        assert!(failed);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn spawn_failure_on_rayon_pool_returns_error() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let (probe, read, dropped) = Probe::new(None);
+        let res = with_spawn_failure(0, || {
+            ReaderBuilder::new()
+                .set_rayon_pool(Arc::new(pool))
+                .build_batch_reader(probe)
+        });
+        assert!(res.is_err());
+        assert!(dropped.load(Ordering::Relaxed));
+        assert!(!read.load(Ordering::Relaxed));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn spawn_failure_with_positioned_reads_returns_error() {
+        use std::io::Write;
+
+        let path = std::env::temp_dir().join(format!(
+            "okazaki-bgzf-positioned-spawn-fail-{}.bgz",
+            std::process::id()
+        ));
+        let mut writer = crate::Writer::new(File::create(&path).unwrap());
+        writer.write_all(&[b'A'; 200_000]).unwrap();
+        writer.finish().unwrap();
+        for fail_at in [0, 2] {
+            let res = with_spawn_failure(fail_at, || {
+                ReaderBuilder::new()
+                    .set_worker_count(NonZeroUsize::new(4).unwrap())
+                    .set_positioned_reads(true)
+                    .build_batch_reader(File::open(&path).unwrap())
+            });
+            assert!(res.is_err(), "fail_at {fail_at}");
+        }
+        let mut reader = ReaderBuilder::new()
+            .set_worker_count(NonZeroUsize::new(4).unwrap())
+            .build_from_path(&path)
+            .unwrap();
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).unwrap();
+        assert_eq!(data.len(), 200_000);
+        let _ = std::fs::remove_file(&path);
     }
 }

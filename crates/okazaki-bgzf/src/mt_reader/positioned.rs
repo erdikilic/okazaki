@@ -56,7 +56,7 @@ use crate::format::{
     BGZF_HEADER_SIZE, BGZF_MAX_BLOCK_SIZE, BGZF_MAX_ISIZE, BGZF_TRAILER_SIZE, missing_eof_block,
     parse_trailer,
 };
-use crate::spawn_named;
+use crate::try_spawn_named;
 
 /// Bytes past the end of a job's owned range that can belong to the last block it owns.
 const LOOKAHEAD: usize = BGZF_MAX_BLOCK_SIZE;
@@ -609,7 +609,7 @@ impl<R> BatchReader<R> {
         file: PositionedFile,
         config: Config,
         scanner: ScannerCell,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let threads = config.workers.max(1);
         let blocks_per_batch = config.blocks_per_batch.max(1);
         // Enough entries ahead of the consumer to keep every thread busy while results wait in
@@ -645,10 +645,28 @@ impl<R> BatchReader<R> {
         #[cfg(feature = "rayon")]
         let (exec, runners) = match &pool {
             Some(pool) => (Exec::Rayon(Arc::clone(pool)), pool.current_num_threads()),
-            None => (spawn_workers(threads, &shared, &job_rx, &done_tx), threads),
+            None => match spawn_workers(threads, &shared, &job_rx, &done_tx) {
+                Ok(exec) => (exec, threads),
+                Err((e, handles)) => {
+                    drop(job_tx);
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                    return Err(e);
+                },
+            },
         };
         #[cfg(not(feature = "rayon"))]
-        let (exec, runners) = (spawn_workers(threads, &shared, &job_rx, &done_tx), threads);
+        let (exec, runners) = match spawn_workers(threads, &shared, &job_rx, &done_tx) {
+            Ok(exec) => (exec, threads),
+            Err((e, handles)) => {
+                drop(job_tx);
+                for h in handles {
+                    let _ = h.join();
+                }
+                return Err(e);
+            },
+        };
         // A coordinator outside the pool helps run queued jobs only when workers leave CPUs free
         // and the machine is not at high SMT saturation.
         let avail_cpus = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
@@ -693,16 +711,17 @@ impl<R> BatchReader<R> {
         engine.extend_ranges();
         engine.dispatch();
 
-        Self {
+        Ok(Self {
             engine: Engine::Positioned(Box::new(engine)),
             recycle_tx: Some(recycle_tx),
             current: None,
             #[cfg(feature = "rayon")]
             help_pool: pool,
             eof: false,
-            failed: false,
+            eof_status: crate::reader::EofBlockStatus::default(),
+            failed: None,
             scanner,
-        }
+        })
     }
 }
 
@@ -711,23 +730,31 @@ fn spawn_workers(
     shared: &Arc<Shared>,
     job_rx: &Receiver<Job>,
     done_tx: &Sender<Outcome>,
-) -> Exec {
-    let handles = (0..threads)
-        .map(|i| {
-            let job_rx = job_rx.clone();
-            let done_tx = done_tx.clone();
-            let shared = Arc::clone(shared);
-            spawn_named(format!("okazaki-bgzf-w{i}"), move || {
-                let mut scratch = Scratch::new();
-                while let Ok(job) = job_rx.recv() {
-                    if done_tx.send(execute(&shared, job, &mut scratch)).is_err() {
-                        break;
-                    }
+) -> Result<Exec, (io::Error, Vec<JoinHandle<()>>)> {
+    let mut handles = Vec::with_capacity(threads);
+    for i in 0..threads {
+        let w_job_rx = job_rx.clone();
+        let w_done_tx = done_tx.clone();
+        let w_shared = Arc::clone(shared);
+        match try_spawn_named(format!("okazaki-bgzf-w{i}"), move || {
+            let mut scratch = Scratch::new();
+            while let Ok(job) = w_job_rx.recv() {
+                if w_done_tx
+                    .send(execute(&w_shared, job, &mut scratch))
+                    .is_err()
+                {
+                    break;
                 }
-            })
-        })
-        .collect();
-    Exec::Dedicated(handles)
+            }
+        }) {
+            Ok(handle) => handles.push(handle),
+            Err(e) => {
+                shared.aborted.store(true, Ordering::Relaxed);
+                return Err((e, handles));
+            },
+        }
+    }
+    Ok(Exec::Dedicated(handles))
 }
 
 impl<R> Positioned<R> {
@@ -850,6 +877,12 @@ impl<R> Positioned<R> {
             },
         }
         slot
+    }
+
+    /// Whether the input, once it has ended without an error, ended right after a block holding
+    /// data.
+    pub(super) fn eof_block_missing(&self) -> bool {
+        self.last_has_data
     }
 
     /// Stops creating ranges and releases every entry after the end of the stream.

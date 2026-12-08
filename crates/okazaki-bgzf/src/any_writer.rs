@@ -23,7 +23,7 @@ use crate::{MultithreadedWriter, VirtualPosition, Writer};
 ///     Some(n) if n.get() > 1 => AnyWriter::Multithreaded(
 ///         WriterBuilder::new()
 ///             .set_worker_count(n)
-///             .build_from_writer(Vec::new()),
+///             .build_from_writer(Vec::new())?,
 ///     ),
 ///     _ => AnyWriter::Single(Writer::new(Vec::new())),
 /// };

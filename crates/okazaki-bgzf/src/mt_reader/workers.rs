@@ -13,7 +13,7 @@ use super::batch_reader::{BatchReader, Engine, StreamMsg, Streaming};
 use super::framer::DirectFramer;
 use crate::codec::Decoder;
 use crate::format::{BGZF_TRAILER_SIZE, parse_trailer};
-use crate::spawn_named;
+use crate::try_spawn_named;
 
 #[cfg(feature = "rayon")]
 thread_local! {
@@ -32,7 +32,9 @@ fn with_thread_decoder<T>(f: impl FnOnce(&mut Decoder) -> T) -> T {
 
 enum WorkItem {
     Slot(BatchSlot),
-    Eof(u64),
+    /// The end of the input, after this many batches, and whether it came right after a block
+    /// holding data.
+    Eof(u64, bool),
     Error(u64, io::Error),
 }
 
@@ -46,7 +48,7 @@ impl<R: Read + Send + 'static> BatchReader<R> {
         verify_crc: bool,
         require_eof_block: bool,
         scanner: super::batch::ScannerCell,
-    ) -> Self {
+    ) -> io::Result<Self> {
         // Extra slots so downstream consumers holding `OwnedBatch`es on Rayon workers never starve
         // inflate.
         let inflight = (concurrency * 3 + 2).max(6);
@@ -62,7 +64,7 @@ impl<R: Read + Send + 'static> BatchReader<R> {
         let reader_aborted = Arc::clone(&aborted);
         let help_pool = Some(Arc::clone(&pool));
 
-        let reader_handle = spawn_named("okazaki-bgzf-io".into(), move || {
+        let reader_handle = try_spawn_named("okazaki-bgzf-io".into(), move || {
             let mut framer = DirectFramer::new(inner, blocks_per_batch, require_eof_block);
             let mut seq: u64 = 0;
 
@@ -94,7 +96,7 @@ impl<R: Read + Send + 'static> BatchReader<R> {
                         });
                     },
                     Ok(Ok(false)) => {
-                        let _ = done_tx.send(StreamMsg::Eof(seq));
+                        let _ = done_tx.send(StreamMsg::Eof(seq, framer.eof_block_missing()));
                         break;
                     },
                     Ok(Err(e)) => {
@@ -112,10 +114,10 @@ impl<R: Read + Send + 'static> BatchReader<R> {
             }
             drop(done_tx);
             framer.into_inner()
-        });
+        })?;
 
         let ring_cap = (inflight + 2).next_power_of_two();
-        Self {
+        Ok(Self {
             engine: Engine::Streaming(Streaming {
                 done_rx,
                 stop_tx: Some(stop_tx),
@@ -123,6 +125,7 @@ impl<R: Read + Send + 'static> BatchReader<R> {
                 pending_count: 0,
                 next_seq: 0,
                 eof_seq: None,
+                eof_block_missing: false,
                 io_err: None,
                 aborted,
                 reader_handle: Some(reader_handle),
@@ -133,9 +136,10 @@ impl<R: Read + Send + 'static> BatchReader<R> {
             current: None,
             help_pool,
             eof: false,
-            failed: false,
+            eof_status: crate::reader::EofBlockStatus::default(),
+            failed: None,
             scanner,
-        }
+        })
     }
 
     pub(super) fn start_dedicated(
@@ -145,7 +149,7 @@ impl<R: Read + Send + 'static> BatchReader<R> {
         verify_crc: bool,
         require_eof_block: bool,
         scanner: super::batch::ScannerCell,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let inflight = (worker_count * 2 + 2).max(4);
         let (work_tx, work_rx) = crossbeam_channel::bounded::<WorkItem>(inflight + 1);
         let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<BatchSlot>(inflight + 1);
@@ -156,9 +160,60 @@ impl<R: Read + Send + 'static> BatchReader<R> {
             let _ = recycle_tx.send(BatchSlot::with_capacity(blocks_per_batch, &scanner));
         }
 
+        // The inflate threads start before the I/O thread, so a spawn failure leaves `inner`
+        // unread.
         let aborted = Arc::new(AtomicBool::new(false));
+        let mut worker_handles = Vec::with_capacity(worker_count);
+        for i in 0..worker_count {
+            let w_work_rx = work_rx.clone();
+            let w_done_tx = done_tx.clone();
+            let worker_aborted = Arc::clone(&aborted);
+
+            match try_spawn_named(format!("okazaki-bgzf-w{i}"), move || {
+                let mut decoder = Decoder::new();
+                while let Ok(item) = w_work_rx.recv() {
+                    if worker_aborted.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match item {
+                        WorkItem::Slot(mut slot) => {
+                            let seq = slot.seq;
+                            let res = catch_unwind(AssertUnwindSafe(|| {
+                                inflate_slot(&mut decoder, &mut slot, verify_crc)
+                            }))
+                            .unwrap_or_else(|_| Err(io::Error::other("BGZF inflate job panicked")))
+                            .and_then(|()| slot.run_scanner());
+                            let msg = StreamMsg::Batch(seq, res.map(|()| slot));
+                            if w_done_tx.send(msg).is_err() {
+                                break;
+                            }
+                        },
+                        WorkItem::Eof(seq, missing) => {
+                            let _ = w_done_tx.send(StreamMsg::Eof(seq, missing));
+                            break;
+                        },
+                        WorkItem::Error(seq, e) => {
+                            let _ = w_done_tx.send(StreamMsg::IoError(seq, e));
+                            break;
+                        },
+                    }
+                }
+            }) {
+                Ok(handle) => worker_handles.push(handle),
+                Err(e) => {
+                    // The workers started so far exit once `work_tx` is dropped.
+                    drop(work_tx);
+                    for h in worker_handles {
+                        let _ = h.join();
+                    }
+                    return Err(e);
+                },
+            }
+        }
+        drop(done_tx);
+
         let reader_aborted = Arc::clone(&aborted);
-        let reader_handle = spawn_named("okazaki-bgzf-io".into(), move || {
+        let reader_handle = match try_spawn_named("okazaki-bgzf-io".into(), move || {
             let mut framer = DirectFramer::new(inner, blocks_per_batch, require_eof_block);
             let mut seq: u64 = 0;
 
@@ -179,7 +234,7 @@ impl<R: Read + Send + 'static> BatchReader<R> {
                         }
                     },
                     Ok(Ok(false)) => {
-                        let _ = work_tx.send(WorkItem::Eof(seq));
+                        let _ = work_tx.send(WorkItem::Eof(seq, framer.eof_block_missing()));
                         break;
                     },
                     Ok(Err(e)) => {
@@ -196,49 +251,19 @@ impl<R: Read + Send + 'static> BatchReader<R> {
                 }
             }
             framer.into_inner()
-        });
-
-        let mut worker_handles = Vec::with_capacity(worker_count);
-        for i in 0..worker_count {
-            let work_rx = work_rx.clone();
-            let done_tx = done_tx.clone();
-            let worker_aborted = Arc::clone(&aborted);
-
-            worker_handles.push(spawn_named(format!("okazaki-bgzf-w{i}"), move || {
-                let mut decoder = Decoder::new();
-                while let Ok(item) = work_rx.recv() {
-                    if worker_aborted.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    match item {
-                        WorkItem::Slot(mut slot) => {
-                            let seq = slot.seq;
-                            let res = catch_unwind(AssertUnwindSafe(|| {
-                                inflate_slot(&mut decoder, &mut slot, verify_crc)
-                            }))
-                            .unwrap_or_else(|_| Err(io::Error::other("BGZF inflate job panicked")))
-                            .and_then(|()| slot.run_scanner());
-                            let msg = StreamMsg::Batch(seq, res.map(|()| slot));
-                            if done_tx.send(msg).is_err() {
-                                break;
-                            }
-                        },
-                        WorkItem::Eof(seq) => {
-                            let _ = done_tx.send(StreamMsg::Eof(seq));
-                            break;
-                        },
-                        WorkItem::Error(seq, e) => {
-                            let _ = done_tx.send(StreamMsg::IoError(seq, e));
-                            break;
-                        },
-                    }
+        }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                // The failed spawn dropped the closure with `work_tx`, so the workers exit.
+                for h in worker_handles {
+                    let _ = h.join();
                 }
-            }));
-        }
-        drop(done_tx);
+                return Err(e);
+            },
+        };
 
         let ring_cap = (inflight + 2).next_power_of_two();
-        Self {
+        Ok(Self {
             engine: Engine::Streaming(Streaming {
                 done_rx,
                 stop_tx: Some(stop_tx),
@@ -246,6 +271,7 @@ impl<R: Read + Send + 'static> BatchReader<R> {
                 pending_count: 0,
                 next_seq: 0,
                 eof_seq: None,
+                eof_block_missing: false,
                 io_err: None,
                 aborted,
                 reader_handle: Some(reader_handle),
@@ -258,9 +284,10 @@ impl<R: Read + Send + 'static> BatchReader<R> {
             #[cfg(feature = "rayon")]
             help_pool: None,
             eof: false,
-            failed: false,
+            eof_status: crate::reader::EofBlockStatus::default(),
+            failed: None,
             scanner,
-        }
+        })
     }
 }
 

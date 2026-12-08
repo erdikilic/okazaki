@@ -93,7 +93,8 @@ fn multithreaded_writer_flush_writes_all_dispatched_blocks() {
     let mut w = WriterBuilder::new()
         .set_worker_count(NonZeroUsize::new(4).unwrap())
         .set_blocks_per_batch(2)
-        .build_from_writer(sink.clone());
+        .build_from_writer(sink.clone())
+        .unwrap();
     let data = sample(1 << 20);
     w.write_all(&data).unwrap();
     w.flush().unwrap();
@@ -133,7 +134,8 @@ fn batch_reader_on_its_own_single_thread_pool_does_not_deadlock() {
         let total = pool.install(|| {
             let mut r = okazaki_bgzf::ReaderBuilder::new()
                 .set_rayon_pool(Arc::clone(&pool))
-                .build_batch_reader(Cursor::new(bgzf));
+                .build_batch_reader(Cursor::new(bgzf))
+                .unwrap();
             let mut total = 0usize;
             while let Some(b) = r.next_owned_batch().unwrap() {
                 total += b.data().len();
@@ -271,7 +273,8 @@ fn writer_dropped_after_error_or_panic_writes_no_eof() {
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut w = WriterBuilder::new()
             .set_worker_count(NonZeroUsize::new(2).unwrap())
-            .build_from_writer(sink.clone());
+            .build_from_writer(sink.clone())
+            .unwrap();
         w.write_all(&data).unwrap();
         panic!("producer failed");
     }));
@@ -321,7 +324,8 @@ fn pre_compressed_blocks_follow_the_bytes_written_before_them() {
 
     let mut mt = WriterBuilder::new()
         .set_worker_count(NonZeroUsize::new(3).unwrap())
-        .build_from_writer(Vec::new());
+        .build_from_writer(Vec::new())
+        .unwrap();
     mt.write_all(&a).unwrap();
     mt.write_compressed_blocks(&blocks).unwrap();
     mt.write_all(&c).unwrap();
@@ -337,7 +341,7 @@ fn bytes_that_are_not_bgzf_blocks_are_rejected() {
         let err = w.write_compressed_blocks(bad).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
-    let mut mt = WriterBuilder::new().build_from_writer(Vec::new());
+    let mut mt = WriterBuilder::new().build_from_writer(Vec::new()).unwrap();
     let err = mt.write_compressed_blocks(b"plain text").unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     // Nothing was written by the rejected calls.
@@ -346,6 +350,7 @@ fn bytes_that_are_not_bgzf_blocks_are_rejected() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn eof_block_seen_reports_whether_the_stream_ended_with_the_marker() {
     let mut w = Writer::new(Vec::new());
     w.write_all(&sample(100)).unwrap();
@@ -373,7 +378,8 @@ fn any_writer_variants_write_the_same_data() {
         okazaki_bgzf::AnyWriter::Multithreaded(
             WriterBuilder::new()
                 .set_worker_count(two)
-                .build_from_writer(Vec::new()),
+                .build_from_writer(Vec::new())
+                .unwrap(),
         ),
     ];
     for mut w in writers {
@@ -467,7 +473,8 @@ fn streaming_readers_report_error_when_underlying_read_panics() {
         .build_batch_reader(PanickingReader {
             prefix: prefix.clone(),
             pos: 0,
-        });
+        })
+        .unwrap();
     let mut saw_err = false;
     loop {
         match br.next_batch() {
@@ -487,7 +494,8 @@ fn streaming_readers_report_error_when_underlying_read_panics() {
         .build_from_reader(PanickingReader {
             prefix: prefix.clone(),
             pos: 0,
-        });
+        })
+        .unwrap();
     let mut out = Vec::new();
     assert!(
         mr.read_to_end(&mut out).is_err(),
@@ -505,7 +513,8 @@ fn streaming_readers_report_error_when_underlying_read_panics() {
         let mut br = okazaki_bgzf::ReaderBuilder::new()
             .set_rayon_pool(pool)
             .set_blocks_per_batch(1)
-            .build_batch_reader(PanickingReader { prefix, pos: 0 });
+            .build_batch_reader(PanickingReader { prefix, pos: 0 })
+            .unwrap();
         let mut saw_err = false;
         loop {
             match br.next_batch() {
@@ -550,7 +559,8 @@ fn multithreaded_writer_flush_failure_latches_and_omits_eof_block() {
     let mut w = WriterBuilder::new()
         .set_worker_count(two)
         .set_blocks_per_batch(1)
-        .build_from_writer(sink.clone());
+        .build_from_writer(sink.clone())
+        .unwrap();
     w.write_all(b"ACGT\n").unwrap();
     let err = w.flush().unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
@@ -564,7 +574,8 @@ fn multithreaded_writer_flush_failure_latches_and_omits_eof_block() {
         let mut w = WriterBuilder::new()
             .set_worker_count(two)
             .set_blocks_per_batch(1)
-            .build_from_writer(sink.clone());
+            .build_from_writer(sink.clone())
+            .unwrap();
         w.write_all(b"ACGT\n").unwrap();
         let err = w.flush().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
@@ -588,6 +599,7 @@ fn bgzf_header_flag_and_xlen_validation_is_consistent() {
         NonZeroUsize::new(2).unwrap(),
         Cursor::new(ftext),
     )
+    .unwrap()
     .read_to_end(&mut mt_out)
     .unwrap();
     assert_eq!(mt_out, b"hello");
@@ -612,6 +624,7 @@ fn bgzf_header_flag_and_xlen_validation_is_consistent() {
                 NonZeroUsize::new(2).unwrap(),
                 Cursor::new(bad),
             )
+            .unwrap()
             .read_to_end(&mut out)
             .unwrap_err()
             .kind(),
@@ -650,6 +663,7 @@ fn bgzf_header_flag_and_xlen_validation_is_consistent() {
                 NonZeroUsize::new(2).unwrap(),
                 Cursor::new(bad),
             )
+            .unwrap()
             .read_to_end(&mut out)
             .unwrap_err()
             .kind(),

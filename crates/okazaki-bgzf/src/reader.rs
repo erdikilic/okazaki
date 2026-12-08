@@ -2,6 +2,8 @@
 
 use std::fmt;
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::codec::Decoder;
 use crate::format::{
@@ -80,14 +82,40 @@ pub(crate) fn read_frame_into_slice<R: Read>(
     Ok(Some((info.block_size, info.cdata_offset)))
 }
 
+/// Shared report of whether a BGZF stream ended right after a block holding data, without an
+/// empty block such as the end-of-file marker.
+///
+/// [`Reader`], [`MultithreadedReader`](crate::MultithreadedReader) and
+/// [`BatchReader`](crate::BatchReader) each keep one, returned by their `eof_block_status`
+/// method. A clone stays valid after the reader is moved, boxed or consumed, so code that passes
+/// a reader on as a `Box<dyn Read>` can still tell, once the stream has been read to its end,
+/// whether the marker was missing. [`Default`] gives a status that never reports a missing
+/// marker, for input that is not BGZF.
+#[derive(Clone, Debug, Default)]
+pub struct EofBlockStatus(Arc<AtomicBool>);
+
+impl EofBlockStatus {
+    /// Returns `true` if the reader has reached the end of the input and the input ended right
+    /// after a block holding data; see [`Reader::eof_block_missing`].
+    pub fn eof_block_missing(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set(&self, missing: bool) {
+        self.0.store(missing, Ordering::Release);
+    }
+}
+
 /// A single-threaded BGZF reader with reusable buffers and persistent decoder state.
 ///
-/// A stream must end with an empty block, normally the BGZF end-of-file marker
-/// ([`EOF_BLOCK`](crate::EOF_BLOCK)): when the input ends right after a block that holds data,
-/// reading fails with [`io::ErrorKind::UnexpectedEof`], because the stream was most likely cut
-/// short at a block boundary. Empty input is accepted, as is the end of input directly after a
-/// seek. [`set_require_eof_block`](Self::set_require_eof_block) turns the check off for streams
-/// written without the marker.
+/// A BGZF stream normally ends with an empty block, the BGZF end-of-file marker
+/// ([`EOF_BLOCK`](crate::EOF_BLOCK)). As in htslib, input that ends right after a complete block
+/// holding data, without the marker, is read to its end, and
+/// [`eof_block_missing`](Self::eof_block_missing) then returns `true`: the stream may have been
+/// cut short at a block boundary. htslib warns about such input; call
+/// [`set_require_eof_block(true)`](Self::set_require_eof_block) to make it an
+/// [`io::ErrorKind::UnexpectedEof`] error instead. Input cut inside a block, and a block whose
+/// CRC-32 or size does not match, are errors in either mode.
 ///
 /// After a read error (an invalid or truncated block, a checksum mismatch, a missing end-of-file
 /// marker, or an error from the underlying reader), every later read returns the same error until
@@ -116,6 +144,8 @@ pub struct Reader<R> {
     eof_block_pending: bool,
     /// Whether the last block read was empty.
     last_block_empty: bool,
+    /// Whether the input ended right after a block holding data.
+    eof_status: EofBlockStatus,
 }
 
 impl<R> fmt::Debug for Reader<R> {
@@ -144,9 +174,10 @@ impl<R> Reader<R> {
             block_cpos: 0,
             next_cpos: 0,
             failed: None,
-            require_eof_block: true,
+            require_eof_block: false,
             eof_block_pending: false,
             last_block_empty: false,
+            eof_status: EofBlockStatus::default(),
         }
     }
 
@@ -156,22 +187,52 @@ impl<R> Reader<R> {
     }
 
     /// Sets whether the input must end with an empty block such as the BGZF end-of-file marker
-    /// (enabled by default). Disable it to read streams written without the marker; a stream
-    /// cut short at a block boundary then reads as a shorter, valid stream.
+    /// (default `false`).
+    ///
+    /// With `true`, input that ends right after a block holding data fails with
+    /// [`io::ErrorKind::UnexpectedEof`] once the data before the end has been read. With `false`,
+    /// such input is read to its end and [`eof_block_missing`](Self::eof_block_missing) reports
+    /// it.
     pub fn set_require_eof_block(&mut self, require: bool) {
         self.require_eof_block = require;
     }
 
     /// Returns `true` if the last block read was empty, such as the BGZF end-of-file marker.
     ///
-    /// Once reading has reached the end of the input, this tells whether the stream ended with
-    /// the marker, which is useful with [`set_require_eof_block(false)`] to warn about a possibly
-    /// truncated input instead of failing. Returns `false` before the first block and after a
-    /// seek.
-    ///
-    /// [`set_require_eof_block(false)`]: Self::set_require_eof_block
+    /// Returns `false` before the first block and after a seek. Use
+    /// [`eof_block_missing`](Self::eof_block_missing), which every BGZF reader has, to learn
+    /// whether the input ended without the marker; it also tells empty input apart.
+    #[deprecated(since = "0.3.0", note = "use `eof_block_missing`")]
     pub fn eof_block_seen(&self) -> bool {
         self.last_block_empty
+    }
+
+    /// Returns `true` if reading has reached the end of the input and the input ended right after
+    /// a block holding data, without an empty block such as the BGZF end-of-file marker.
+    ///
+    /// The data read is complete up to that block, but the stream may have been cut short at a
+    /// block boundary; htslib warns about such input. Returns `false` before the end of the input
+    /// is reached, for empty input, and after a seek. With
+    /// [`set_require_eof_block(true)`](Self::set_require_eof_block) such input is an error
+    /// instead, and this stays `false`.
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof_status.eof_block_missing()
+    }
+
+    /// Returns a handle that reports what [`eof_block_missing`](Self::eof_block_missing) does,
+    /// and stays valid after this reader is moved or consumed.
+    pub fn eof_block_status(&self) -> EofBlockStatus {
+        self.eof_status.clone()
+    }
+
+    /// Makes this reader report a missing end-of-file marker block through `status`, a handle
+    /// the caller already holds, and sets `status` to what this reader reports so far.
+    ///
+    /// [`eof_block_status`](Self::eof_block_status) then returns a clone of `status`; see
+    /// [`ReaderBuilder::set_eof_block_status`](crate::ReaderBuilder::set_eof_block_status).
+    pub fn set_eof_block_status(&mut self, status: EofBlockStatus) {
+        status.set(self.eof_status.eof_block_missing());
+        self.eof_status = status;
     }
 
     /// Returns a shared reference to the underlying reader.
@@ -250,6 +311,7 @@ impl<R: Read> Reader<R> {
                 if self.require_eof_block && self.eof_block_pending {
                     return Err(crate::format::missing_eof_block());
                 }
+                self.eof_status.set(self.eof_block_pending);
                 return Ok(None);
             };
             let frame = &self.raw_buf[..block_size];
@@ -269,6 +331,7 @@ impl<R: Read> Reader<R> {
                 self.next_cpos += block_size as u64;
                 self.eof_block_pending = isize > 0;
                 self.last_block_empty = isize == 0;
+                self.eof_status.set(false);
                 Ok(Some(isize))
             },
             Ok(None) => Ok(None),
@@ -404,6 +467,7 @@ impl<R: Read + Seek> Reader<R> {
         self.failed = None;
         self.eof_block_pending = false;
         self.last_block_empty = false;
+        self.eof_status.set(false);
 
         if upos > 0 {
             // The uncompressed offset addresses the block at `cpos` itself; it must not skip

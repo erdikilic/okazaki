@@ -12,6 +12,7 @@ use crossbeam_channel::{Receiver, Sender};
 
 use super::ReaderBuilder;
 use super::batch::{BatchScanner, BatchSlot, InflatedBatch, OwnedBatch, ScannerCell};
+use crate::reader::EofBlockStatus;
 
 /// Parallel BGZF reader yielding contiguous inflated batches in strict stream order.
 ///
@@ -42,7 +43,10 @@ pub struct BatchReader<R> {
     #[cfg(feature = "rayon")]
     pub(super) help_pool: Option<Arc<rayon::ThreadPool>>,
     pub(super) eof: bool,
-    pub(super) failed: bool,
+    /// Whether the input ended right after a block holding data.
+    pub(super) eof_status: EofBlockStatus,
+    /// The kind and message of the error that stopped the reader; later reads repeat it.
+    pub(super) failed: Option<(io::ErrorKind, String)>,
     /// Scanner run by the inflate jobs on each batch; shared with every batch buffer.
     pub(super) scanner: ScannerCell,
 }
@@ -57,7 +61,9 @@ pub(super) enum Engine<R> {
 /// Message delivered from background framing and inflate tasks to the consumer thread.
 pub(super) enum StreamMsg {
     Batch(u64, io::Result<BatchSlot>),
-    Eof(u64),
+    /// The end of the input, after this many batches, and whether it came right after a block
+    /// holding data.
+    Eof(u64, bool),
     IoError(u64, io::Error),
 }
 
@@ -71,6 +77,8 @@ pub(super) struct Streaming<R> {
     pub(super) pending_count: usize,
     pub(super) next_seq: u64,
     pub(super) eof_seq: Option<u64>,
+    /// Whether the input ended right after a block holding data; set with `eof_seq`.
+    pub(super) eof_block_missing: bool,
     pub(super) io_err: Option<(u64, io::Error)>,
     pub(super) aborted: Arc<AtomicBool>,
     pub(super) reader_handle: Option<JoinHandle<R>>,
@@ -116,28 +124,28 @@ impl<R: Read + Send + 'static> BatchReader<R> {
     /// Creates a batch reader with one dedicated inflate thread per available CPU and otherwise
     /// default [`ReaderBuilder`] settings.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the OS refuses to spawn the background threads.
-    pub fn new(inner: R) -> Self {
+    /// As for [`ReaderBuilder::build_batch_reader`].
+    pub fn new(inner: R) -> io::Result<Self> {
         ReaderBuilder::new().build_batch_reader(inner)
     }
 
     /// Creates a batch reader with `worker_count` dedicated inflate threads and otherwise default
     /// [`ReaderBuilder`] settings.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the OS refuses to spawn the background threads.
-    pub fn with_worker_count(worker_count: NonZeroUsize, inner: R) -> Self {
+    /// As for [`ReaderBuilder::build_batch_reader`].
+    pub fn with_worker_count(worker_count: NonZeroUsize, inner: R) -> io::Result<Self> {
         ReaderBuilder::new()
             .set_worker_count(worker_count)
             .build_batch_reader(inner)
     }
 
     fn recv_next_slot(&mut self) -> io::Result<Option<BatchSlot>> {
-        if self.failed {
-            return Err(io::Error::other("BGZF reader previously failed"));
+        if let Some((kind, msg)) = &self.failed {
+            return Err(io::Error::new(*kind, msg.clone()));
         }
         if self.eof {
             return Ok(None);
@@ -159,10 +167,15 @@ impl<R: Read + Send + 'static> BatchReader<R> {
                 },
                 Ok(None) => {
                     self.eof = true;
+                    self.eof_status.set(match &self.engine {
+                        Engine::Streaming(s) => s.eof_block_missing,
+                        #[cfg(any(unix, windows))]
+                        Engine::Positioned(p) => p.eof_block_missing(),
+                    });
                     return Ok(None);
                 },
                 Err(e) => {
-                    self.failed = true;
+                    self.failed = Some((e.kind(), e.to_string()));
                     match &mut self.engine {
                         Engine::Streaming(s) => s.aborted.store(true, Ordering::Relaxed),
                         #[cfg(any(unix, windows))]
@@ -209,9 +222,10 @@ impl<R: Read + Send + 'static> BatchReader<R> {
     /// # Errors
     ///
     /// Returns an error if reading the underlying stream fails, if the input is not valid BGZF
-    /// (invalid header or `BSIZE`, truncated final block, or, unless disabled with
-    /// [`ReaderBuilder::set_require_eof_block`], no empty end-of-file marker block after the
-    /// last block holding data), or if a block fails to inflate, its
+    /// (invalid header or `BSIZE`, truncated final block, or, with
+    /// [`ReaderBuilder::set_require_eof_block(true)`](ReaderBuilder::set_require_eof_block), no
+    /// empty end-of-file marker block after the last block holding data), or if a block fails to
+    /// inflate, its
     /// inflated length differs from `ISIZE`, or (when enabled) its CRC-32 does not match. After an
     /// error every later call returns an error.
     pub fn next_batch(&mut self) -> io::Result<Option<&InflatedBatch>> {
@@ -297,6 +311,23 @@ impl<R> BatchReader<R> {
         }
     }
 
+    /// Returns `true` if the reader has returned the end of the input and the input ended right
+    /// after a block holding data, without an empty block such as the BGZF end-of-file marker.
+    ///
+    /// The batches returned are complete up to that block, but the stream may have been cut
+    /// short at a block boundary; htslib warns about such input. Returns `false` before the end
+    /// of the input, for empty input, and after an error. With
+    /// [`ReaderBuilder::set_require_eof_block`] set to `true` such input is an error instead.
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof_status.eof_block_missing()
+    }
+
+    /// Returns a handle that reports what [`eof_block_missing`](Self::eof_block_missing) does,
+    /// and stays valid after this reader is moved or consumed.
+    pub fn eof_block_status(&self) -> EofBlockStatus {
+        self.eof_status.clone()
+    }
+
     /// Stops the background work and drops the batches held by the reader.
     fn stop(&mut self) {
         self.current = None;
@@ -359,8 +390,9 @@ impl<R> Streaming<R> {
                     self.pending[slot_idx] = Some(res);
                     self.pending_count += 1;
                 },
-                Ok(StreamMsg::Eof(seq)) => {
+                Ok(StreamMsg::Eof(seq, missing)) => {
                     self.eof_seq = Some(seq);
+                    self.eof_block_missing = missing;
                 },
                 Ok(StreamMsg::IoError(seq, e)) => {
                     if self.io_err.is_none() {

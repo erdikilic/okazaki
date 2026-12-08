@@ -86,6 +86,7 @@ fn empty_and_boundary_sizes_roundtrip() {
             NonZeroUsize::new(4).unwrap(),
             Cursor::new(nb.clone()),
         )
+        .unwrap()
         .read_to_end(&mut out_mt)
         .unwrap();
         assert_eq!(out_mt, data, "MT reader mismatch at len={len}");
@@ -93,7 +94,8 @@ fn empty_and_boundary_sizes_roundtrip() {
         let mut br = ReaderBuilder::new()
             .set_worker_count(NonZeroUsize::new(4).unwrap())
             .set_blocks_per_batch(3)
-            .build_batch_reader(Cursor::new(nb));
+            .build_batch_reader(Cursor::new(nb))
+            .unwrap();
         let mut out_batch = Vec::new();
         while let Some(batch) = br.next_batch().unwrap() {
             out_batch.extend_from_slice(batch.data());
@@ -121,7 +123,8 @@ fn empty_and_boundary_sizes_roundtrip() {
                 .set_worker_count(NonZeroUsize::new(4).unwrap())
                 .set_blocks_per_batch(3)
                 .set_compression_level(lvl)
-                .build_from_writer(Vec::new());
+                .build_from_writer(Vec::new())
+                .unwrap();
             for chunk in data.chunks(19_991) {
                 mtw.write_all(chunk).unwrap();
             }
@@ -158,6 +161,7 @@ fn concatenated_bgzf_with_interior_eof_blocks() {
         .set_worker_count(NonZeroUsize::new(4).unwrap())
         .set_blocks_per_batch(2)
         .build_from_reader(Cursor::new(combined))
+        .unwrap()
         .read_to_end(&mut out2)
         .unwrap();
     assert_eq!(out2, expected);
@@ -203,6 +207,7 @@ fn corrupt_crc_is_detected() {
             NonZeroUsize::new(2).unwrap(),
             Cursor::new(compressed)
         )
+        .unwrap()
         .read_to_end(&mut out2)
         .is_err()
     );
@@ -217,7 +222,8 @@ fn virtual_position_seek_matches_offsets() {
     let mut br = ReaderBuilder::new()
         .set_worker_count(NonZeroUsize::new(2).unwrap())
         .set_blocks_per_batch(2)
-        .build_batch_reader(Cursor::new(compressed.clone()));
+        .build_batch_reader(Cursor::new(compressed.clone()))
+        .unwrap();
     let mut blocks = Vec::new();
     let mut running_plain = 0usize;
     while let Some(batch) = br.next_batch().unwrap() {
@@ -274,6 +280,7 @@ fn extra_gzip_subfields_before_bc_are_accepted() {
 
     let mut out_mt = Vec::new();
     MultithreadedReader::with_worker_count(NonZeroUsize::new(2).unwrap(), Cursor::new(extended))
+        .unwrap()
         .read_to_end(&mut out_mt)
         .unwrap();
     assert_eq!(out_mt, payload);
@@ -298,13 +305,15 @@ fn real_bam_decompresses_like_flate2() {
 
     let mut out_mt = Vec::new();
     MultithreadedReader::with_worker_count(NonZeroUsize::new(4).unwrap(), Cursor::new(raw.clone()))
+        .unwrap()
         .read_to_end(&mut out_mt)
         .unwrap();
     assert_eq!(out_mt, expected);
 
     let mut br = ReaderBuilder::new()
         .set_worker_count(NonZeroUsize::new(4).unwrap())
-        .build_batch_reader(Cursor::new(raw));
+        .build_batch_reader(Cursor::new(raw))
+        .unwrap();
     let mut out_batch = Vec::new();
     while let Some(b) = br.next_batch().unwrap() {
         out_batch.extend_from_slice(b.data());

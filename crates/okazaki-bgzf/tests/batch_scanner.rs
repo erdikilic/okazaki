@@ -70,7 +70,8 @@ fn marks_belong_to_their_batch_on_every_engine() {
         let r = builder
             .clone()
             .set_batch_scanner(scanner)
-            .build_batch_reader(Cursor::new(input.clone()));
+            .build_batch_reader(Cursor::new(input.clone()))
+            .unwrap();
         let (batches, err) = read_all(r);
         assert!(err.is_none());
         assert!(batches.len() > 1);
@@ -83,7 +84,11 @@ fn marks_belong_to_their_batch_on_every_engine() {
         assert_eq!(all.len(), 40 * 1000);
 
         // Without a scanner every batch has empty marks.
-        let (plain, err) = read_all(builder.build_batch_reader(Cursor::new(input.clone())));
+        let (plain, err) = read_all(
+            builder
+                .build_batch_reader(Cursor::new(input.clone()))
+                .unwrap(),
+        );
         assert!(err.is_none());
         assert!(plain.iter().all(|(_, m)| m.is_empty()));
         let plain_all: Vec<u8> = plain.into_iter().flat_map(|(d, _)| d).collect();
@@ -98,13 +103,15 @@ fn scanner_is_set_at_most_once() {
         .set_worker_count(NonZeroUsize::new(2).unwrap())
         .set_blocks_per_batch(1)
         .set_batch_scanner(Arc::new(summary))
-        .build_batch_reader(Cursor::new(input.clone()));
+        .build_batch_reader(Cursor::new(input.clone()))
+        .unwrap();
     assert!(r.set_batch_scanner(Arc::new(|_, _| {})).is_err());
 
     let r = ReaderBuilder::new()
         .set_worker_count(NonZeroUsize::new(2).unwrap())
         .set_blocks_per_batch(1)
-        .build_batch_reader(Cursor::new(input));
+        .build_batch_reader(Cursor::new(input))
+        .unwrap();
     assert!(r.set_batch_scanner(Arc::new(summary)).is_ok());
     assert!(r.set_batch_scanner(Arc::new(|_, _| {})).is_err());
     // Batches inflated before the call may be unmarked; the others carry the scanner's marks.
@@ -132,7 +139,8 @@ fn scanner_panic_fails_its_batch_in_order() {
         let mut r = builder
             .set_blocks_per_batch(1)
             .set_batch_scanner(scanner)
-            .build_batch_reader(Cursor::new(input.clone()));
+            .build_batch_reader(Cursor::new(input.clone()))
+            .unwrap();
         let mut delivered = Vec::new();
         let err = loop {
             match r.next_batch() {
@@ -180,7 +188,8 @@ fn streaming_rayon_scanner_can_join_on_shared_pool() {
             .set_positioned_reads(false)
             .set_blocks_per_batch(1)
             .set_batch_scanner(scanner)
-            .build_batch_reader(Cursor::new(input.clone()));
+            .build_batch_reader(Cursor::new(input.clone()))
+            .unwrap();
         assert!(!r.uses_positioned_reads());
         let (batches, err) = read_all(r);
         assert!(err.is_none(), "unexpected error: {err:?}");

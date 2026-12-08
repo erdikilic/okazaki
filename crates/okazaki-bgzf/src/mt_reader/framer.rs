@@ -13,6 +13,7 @@ pub(crate) enum Frame {
     Complete { len: usize, cdata_offset: usize },
     /// The buffer ends before the block does; framing needs at least this many bytes from the
     /// block start to make progress.
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     NeedMore(usize),
 }
 
@@ -114,6 +115,12 @@ impl<R: Read> DirectFramer<R> {
             return Err(crate::format::missing_eof_block());
         }
         Ok(false)
+    }
+
+    /// Whether the input, once it has ended without an error, ended right after a frame holding
+    /// data.
+    pub(super) fn eof_block_missing(&self) -> bool {
+        self.eof_block_pending
     }
 
     /// Records a complete frame at `raw[start..start + len]`.

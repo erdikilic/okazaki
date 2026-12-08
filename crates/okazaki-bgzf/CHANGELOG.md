@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.0 - 2026-12-08
+
+### Added
+
+  * `EofBlockStatus`, `eof_block_missing()` and `eof_block_status()` on the readers.
+
+### Changed
+
+  * Breaking: input without the BGZF end-of-file marker block is read by default and reported by
+    `eof_block_missing()`, as htslib does; `set_require_eof_block(true)` restores the error.
+  * Breaking: thread-spawning builders and constructors return `io::Result`.
+  * Breaking: no feature selects a codec implicitly; enable `libdeflate` or `zlib-rs`. Levels
+    10–12 need `libdeflate`.
+  * Deprecated: `Reader::eof_block_seen`; use `eof_block_missing()`.
+  * `gz::Reader` decodes with `sirocco`: single-thread gzip is about 25% faster.
+  * A malformed gzip header byte is `InvalidData` as soon as it is read.
+
+### Fixed
+
+  * Gzip decoding with only the `gz` feature ran at about half speed.
+  * A multithreaded reader repeats the error that stopped it instead of a generic one.
+  * A thread-spawn failure no longer waits on a blocked input reader.
+
 ## 0.2.0 - 2026-12-07
 
 ### Added

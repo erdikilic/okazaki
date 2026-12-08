@@ -11,22 +11,30 @@ use zlib_rs::crc32;
 ///
 /// # Errors
 ///
-/// Returns [`io::ErrorKind::UnexpectedEof`] if `data` is shorter than the 10-byte fixed header
-/// or ends inside an optional field, and [`io::ErrorKind::InvalidData`] if the magic bytes or
-/// compression method are wrong, reserved flag bits are set, or the header CRC-16 does not
-/// match.
+/// Returns [`io::ErrorKind::InvalidData`] if the magic bytes or compression method are wrong,
+/// reserved flag bits are set, or the header CRC-16 does not match. As in zlib and the sequential
+/// `gz::Reader`, the magic bytes are checked once `data` holds both of them, and the compression
+/// method together with the flags once `data` holds those. Otherwise returns
+/// [`io::ErrorKind::UnexpectedEof`] if `data` is shorter than the 10-byte fixed header or ends
+/// inside an optional field.
 pub(crate) fn parse_gzip_header(data: &[u8]) -> io::Result<usize> {
-    if data.len() < 10 {
-        // As in `gz::Reader`, which reads the whole fixed header before checking it.
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "truncated gzip header",
-        ));
-    }
-    if data[0] != 0x1f || data[1] != 0x8b || data[2] != 0x08 {
+    if data.len() >= 2 && (data[0] != 0x1f || data[1] != 0x8b) || data.len() >= 4 && data[2] != 0x08
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid gzip header",
+        ));
+    }
+    if data.len() >= 4 && data[3] & 0xe0 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reserved gzip header flags set",
+        ));
+    }
+    if data.len() < 10 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated gzip header",
         ));
     }
     let flg = data[3];

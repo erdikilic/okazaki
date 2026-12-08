@@ -46,6 +46,7 @@ use crate::format::{
     BGZF_HEADER_SIZE, BGZF_MAX_BLOCK_SIZE, BGZF_MAX_ISIZE, BGZF_TRAILER_SIZE, EOF_BLOCK,
     MAX_BLOCK_PAYLOAD, is_valid_header_prefix, parse_header_bsize, parse_trailer,
 };
+use crate::reader::EofBlockStatus;
 use crate::virtual_position::VirtualPosition;
 
 /// Part of the current BGZF frame that is being read into the frame buffer.
@@ -80,8 +81,10 @@ impl Stage {
 /// position, as for indexed region queries.
 ///
 /// As with the blocking reader, a stream that ends right after a block holding data, without the
-/// end-of-file marker block, fails with [`io::ErrorKind::UnexpectedEof`] unless
-/// [`set_require_eof_block`](Reader::set_require_eof_block) turns the check off.
+/// end-of-file marker block, is read to its end and
+/// [`eof_block_missing`](Reader::eof_block_missing) then returns `true`, as htslib reads it with a
+/// warning; [`set_require_eof_block(true)`](Reader::set_require_eof_block) makes it an
+/// [`io::ErrorKind::UnexpectedEof`] error instead.
 ///
 /// After a read error, every later read returns the same error until
 /// [`seek_to_virtual_position`](Reader::seek_to_virtual_position) is called.
@@ -107,6 +110,8 @@ pub struct Reader<R> {
     require_eof_block: bool,
     /// Whether a block holding data was read since the last empty block or seek.
     eof_block_pending: bool,
+    /// Whether the input ended right after a block holding data.
+    eof_status: EofBlockStatus,
 }
 
 impl<R> fmt::Debug for Reader<R> {
@@ -137,8 +142,9 @@ impl<R> Reader<R> {
             block_cpos: 0,
             next_cpos: 0,
             failed: None,
-            require_eof_block: true,
+            require_eof_block: false,
             eof_block_pending: false,
+            eof_status: EofBlockStatus::default(),
         }
     }
 
@@ -148,9 +154,22 @@ impl<R> Reader<R> {
     }
 
     /// Sets whether the input must end with an empty block such as the BGZF end-of-file marker
-    /// (enabled by default); see [`crate::Reader::set_require_eof_block`].
+    /// (default `false`); see [`crate::Reader::set_require_eof_block`].
     pub fn set_require_eof_block(&mut self, require: bool) {
         self.require_eof_block = require;
+    }
+
+    /// Returns `true` if reading has reached the end of the input and the input ended right after
+    /// a block holding data, without the end-of-file marker block; see
+    /// [`crate::Reader::eof_block_missing`].
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof_status.eof_block_missing()
+    }
+
+    /// Returns a handle that reports what [`eof_block_missing`](Self::eof_block_missing) does,
+    /// and stays valid after this reader is moved or consumed.
+    pub fn eof_block_status(&self) -> EofBlockStatus {
+        self.eof_status.clone()
     }
 
     /// Returns a shared reference to the underlying reader.
@@ -214,6 +233,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
                         if self.require_eof_block && self.eof_block_pending {
                             return Poll::Ready(Err(crate::format::missing_eof_block()));
                         }
+                        self.eof_status.set(self.eof_block_pending);
                         return Poll::Ready(Ok(false));
                     }
                     return Poll::Ready(Err(io::Error::new(
@@ -271,6 +291,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
                     self.next_cpos += block_size as u64;
                     self.data_len = isize;
                     self.eof_block_pending = isize > 0;
+                    self.eof_status.set(false);
                     return Poll::Ready(Ok(true));
                 },
             }
@@ -317,6 +338,7 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Reader<R> {
         self.data_pos = 0;
         self.failed = None;
         self.eof_block_pending = false;
+        self.eof_status.set(false);
         if upos > 0 {
             // The uncompressed offset addresses the block at `cpos` itself; it must not skip
             // over empty blocks into a later one.

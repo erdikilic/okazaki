@@ -194,7 +194,8 @@ fn streaming(path: &PathBuf, offset: u64, require_eof: bool) -> Run {
     f.seek(SeekFrom::Start(offset)).unwrap();
     let r = base_builder(2, 1, require_eof)
         .set_positioned_reads(false)
-        .build_batch_reader(f);
+        .build_batch_reader(f)
+        .unwrap();
     assert!(!r.uses_positioned_reads());
     collect(r)
 }
@@ -202,7 +203,7 @@ fn streaming(path: &PathBuf, offset: u64, require_eof: bool) -> Run {
 fn positioned_with(path: &PathBuf, offset: u64, builder: ReaderBuilder) -> Run {
     let mut f = File::open(path).unwrap();
     f.seek(SeekFrom::Start(offset)).unwrap();
-    let r = builder.build_batch_reader(f);
+    let r = builder.build_batch_reader(f).unwrap();
     assert!(r.uses_positioned_reads());
     collect(r)
 }
@@ -403,10 +404,8 @@ fn corruption_fails_in_stream_order_after_earlier_blocks() {
             corrupt(&mut bytes);
             let run = assert_matches_streaming(&bytes, 0, true);
             assert!(run.err.is_some(), "{name} at block {k}");
-            assert_eq!(
-                run.after.as_ref().map(|e| e.1.as_str()),
-                Some("BGZF reader previously failed")
-            );
+            // Later reads repeat the error that stopped the reader.
+            assert_eq!(run.after, run.err, "{name} at block {k}");
             // Every block before the corrupted one was delivered.
             let before: usize = good
                 .blocks
@@ -438,7 +437,8 @@ fn appended_file_is_read_to_its_new_end() {
     let path = temp_file(&first);
     let reader = base_builder(2, 2, true)
         .set_range_bytes(4096)
-        .build_batch_reader(File::open(&path).unwrap());
+        .build_batch_reader(File::open(&path).unwrap())
+        .unwrap();
     OpenOptions::new()
         .append(true)
         .open(&path)
@@ -451,7 +451,8 @@ fn appended_file_is_read_to_its_new_end() {
     let expected = collect(
         ReaderBuilder::new()
             .set_blocks_per_batch(1)
-            .build_batch_reader(Cursor::new(all)),
+            .build_batch_reader(Cursor::new(all))
+            .unwrap(),
     );
     assert_eq!(got, expected);
     std::fs::remove_file(path).unwrap();
@@ -460,8 +461,14 @@ fn appended_file_is_read_to_its_new_end() {
 #[test]
 fn non_files_use_streaming_reads() {
     let bytes = with_eof(random_blocks(41, 10, FULL));
-    let expected = collect(ReaderBuilder::new().build_batch_reader(Cursor::new(bytes.clone())));
-    let r = ReaderBuilder::new().build_batch_reader(Cursor::new(bytes.clone()));
+    let expected = collect(
+        ReaderBuilder::new()
+            .build_batch_reader(Cursor::new(bytes.clone()))
+            .unwrap(),
+    );
+    let r = ReaderBuilder::new()
+        .build_batch_reader(Cursor::new(bytes.clone()))
+        .unwrap();
     assert!(!r.uses_positioned_reads());
 
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
@@ -483,7 +490,9 @@ fn non_files_use_streaming_reads() {
                 .unwrap();
         })
     };
-    let r = ReaderBuilder::new().build_batch_reader(File::open(&fifo).unwrap());
+    let r = ReaderBuilder::new()
+        .build_batch_reader(File::open(&fifo).unwrap())
+        .unwrap();
     assert!(!r.uses_positioned_reads());
     assert_eq!(collect(r), expected);
     writer.join().unwrap();
@@ -497,7 +506,10 @@ fn drop_and_finish_mid_stream() {
     for range in ranges_for(bytes.len()) {
         for b in engines(2, true, range) {
             // Drop after a few batches, while jobs are in flight.
-            let mut r = b.clone().build_batch_reader(File::open(&path).unwrap());
+            let mut r = b
+                .clone()
+                .build_batch_reader(File::open(&path).unwrap())
+                .unwrap();
             for _ in 0..3 {
                 r.next_batch().unwrap();
             }
@@ -508,7 +520,7 @@ fn drop_and_finish_mid_stream() {
             // Finish returns the file at the position it was built at.
             let mut f = File::open(&path).unwrap();
             f.seek(SeekFrom::Start(0)).unwrap();
-            let mut r = b.clone().build_batch_reader(f);
+            let mut r = b.clone().build_batch_reader(f).unwrap();
             r.next_batch().unwrap();
             let held = r.next_owned_batch().unwrap();
             let mut f = r.finish();
@@ -516,7 +528,7 @@ fn drop_and_finish_mid_stream() {
             drop(held);
 
             // Drop right after building.
-            drop(b.build_batch_reader(File::open(&path).unwrap()));
+            drop(b.build_batch_reader(File::open(&path).unwrap()).unwrap());
         }
     }
     std::fs::remove_file(path).unwrap();
@@ -537,7 +549,8 @@ fn scanner_panic_fails_the_read() {
             });
             let mut r = b
                 .set_batch_scanner(scanner)
-                .build_batch_reader(File::open(&path).unwrap());
+                .build_batch_reader(File::open(&path).unwrap())
+                .unwrap();
             let err = loop {
                 match r.next_batch() {
                     Ok(Some(batch)) => assert_eq!(batch.scan_marks(), [batch.data().len() as u32]),
@@ -559,7 +572,7 @@ fn consumer_holding_owned_batches() {
     let expected = streaming(&path, 0, true);
     for range in [Some(4096), None] {
         for b in engines(2, true, range) {
-            let mut r = b.build_batch_reader(File::open(&path).unwrap());
+            let mut r = b.build_batch_reader(File::open(&path).unwrap()).unwrap();
             let mut held = std::collections::VecDeque::new();
             let mut data = Vec::new();
             while let Some(batch) = r.next_owned_batch().unwrap() {
@@ -595,7 +608,7 @@ fn consumer_on_pool_threads() {
             if let Some(r) = range {
                 b = b.set_range_bytes(r);
             }
-            let r = b.build_batch_reader(File::open(&path).unwrap());
+            let r = b.build_batch_reader(File::open(&path).unwrap()).unwrap();
             let got = pool.install(|| collect(r));
             assert_eq!(got, expected);
         }
@@ -620,7 +633,8 @@ fn holding_owned_batches_on_highly_compressible_file_makes_progress() {
                 let mut r = ReaderBuilder::new()
                     .set_worker_count(NonZeroUsize::new(workers).unwrap())
                     .set_blocks_per_batch(blocks_per_batch)
-                    .build_batch_reader(File::open(&path_clone).unwrap());
+                    .build_batch_reader(File::open(&path_clone).unwrap())
+                    .unwrap();
                 assert!(r.uses_positioned_reads());
                 let mut held = std::collections::VecDeque::new();
                 let mut total = 0usize;

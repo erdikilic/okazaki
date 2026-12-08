@@ -44,7 +44,8 @@ fn drop_while_io_thread_blocks_does_not_spin() {
         .build_batch_reader(BlockingRead {
             data: io::Cursor::new(compressed),
             release: release_rx,
-        });
+        })
+        .unwrap();
     // Let the I/O thread consume the data and block.
     std::thread::sleep(Duration::from_millis(200));
 

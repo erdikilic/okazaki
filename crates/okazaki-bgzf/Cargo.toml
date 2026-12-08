@@ -17,18 +17,20 @@ default = ["libdeflate", "rayon"]
 libdeflate = ["dep:libdeflater"]
 zlib-rs = ["dep:zlib-rs"]
 rayon = ["dep:rayon"]
-gz = ["dep:flate2"]
-parallel-gz = ["gz", "zlib-rs", "rayon"]
+gz = ["dep:sirocco"]
+parallel-gz = ["gz", "dep:zlib-rs", "rayon"]
 async = ["dep:tokio"]
 
 [dependencies]
 crossbeam-channel.workspace = true
-flate2 = { workspace = true, optional = true }
 libdeflater = { workspace = true, optional = true }
-memchr.workspace = true
 rayon = { workspace = true, optional = true }
+sirocco = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["io-util"] }
 zlib-rs = { workspace = true, optional = true }
+
+[target.'cfg(any(unix, windows))'.dependencies]
+memchr.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true

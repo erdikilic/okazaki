@@ -30,21 +30,21 @@ impl<R: Read + Send + 'static> MultithreadedReader<R> {
     /// Creates a reader with one dedicated inflate thread per available CPU and otherwise
     /// default [`ReaderBuilder`](crate::ReaderBuilder) settings.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the OS refuses to spawn the background threads.
-    pub fn new(inner: R) -> Self {
-        Self::from_batch_reader(BatchReader::new(inner))
+    /// As for [`ReaderBuilder::build_batch_reader`](crate::ReaderBuilder::build_batch_reader).
+    pub fn new(inner: R) -> io::Result<Self> {
+        BatchReader::new(inner).map(Self::from_batch_reader)
     }
 
     /// Creates a reader with `worker_count` dedicated inflate threads and otherwise default
     /// [`ReaderBuilder`](crate::ReaderBuilder) settings.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the OS refuses to spawn the background threads.
-    pub fn with_worker_count(worker_count: NonZeroUsize, inner: R) -> Self {
-        Self::from_batch_reader(BatchReader::with_worker_count(worker_count, inner))
+    /// As for [`ReaderBuilder::build_batch_reader`](crate::ReaderBuilder::build_batch_reader).
+    pub fn with_worker_count(worker_count: NonZeroUsize, inner: R) -> io::Result<Self> {
+        BatchReader::with_worker_count(worker_count, inner).map(Self::from_batch_reader)
     }
 
     /// Wraps `inner`; reading starts with the next batch it yields.
@@ -61,6 +61,19 @@ impl<R: Read + Send + 'static> MultithreadedReader<R> {
     #[cfg(feature = "rayon")]
     pub fn rayon_pool(&self) -> Option<&std::sync::Arc<rayon::ThreadPool>> {
         self.inner.rayon_pool()
+    }
+
+    /// Returns `true` if reading has reached the end of the input and the input ended right after
+    /// a block holding data, without the end-of-file marker block; see
+    /// [`BatchReader::eof_block_missing`].
+    pub fn eof_block_missing(&self) -> bool {
+        self.inner.eof_block_missing()
+    }
+
+    /// Returns a handle that reports what [`eof_block_missing`](Self::eof_block_missing) does,
+    /// and stays valid after this reader is moved or consumed.
+    pub fn eof_block_status(&self) -> crate::EofBlockStatus {
+        self.inner.eof_block_status()
     }
 
     /// Consumes the streaming wrapper and returns the underlying [`BatchReader`] together with a
