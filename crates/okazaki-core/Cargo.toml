@@ -12,6 +12,15 @@ readme.workspace = true
 keywords = ["bioinformatics", "genomics", "region", "interval"]
 categories = ["science::bioinformatics"]
 
+[features]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+
 [lints]
 workspace = true
 

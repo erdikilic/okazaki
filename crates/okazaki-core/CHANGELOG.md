@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 - 2026-12-08
+
+### Added
+
+  * `intervals`: `Interval`, `IntervalSet` (overlap, merge, `merge_within`, intersect, subtract,
+    complement, closest) and `IntervalMap` (augmented interval tree), 0-based half-open.
+  * `TryIntoRegion` for `Region` and region strings.
+  * `serde` feature: `Region` as its region string, interval sets and maps as record lists;
+    deserialization is validated.
+
 ## 0.2.0 - 2026-12-07
 
 ### Added

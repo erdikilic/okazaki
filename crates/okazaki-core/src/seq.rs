@@ -142,6 +142,7 @@ const DECODE_2BIT_LUT: [[u8; 4]; 256] = {
 
 /// Counts of canonical DNA bases (`A`, `C`, `G`, `T`, `N`, case-insensitive) and other bytes.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BaseCounts {
     /// Count of `A` and `a`.
     pub a: u64,
@@ -1396,6 +1397,28 @@ unsafe fn encode_2bit_uninit_neon(src: &[u8], dst: &mut [MaybeUninit<u8>]) -> Re
     Ok(())
 }
 
+/// Returns the read identifier `id` without a trailing `/1` or `/2` mate suffix, the rule that
+/// matches the two reads of a pair (`samtools`, `umi_tools --ignore-read-pair-suffixes`, fgbio).
+///
+/// Only the suffix is removed; split a FASTQ header at its first space or tab first.
+///
+/// ```
+/// use okazaki_core::seq::strip_mate_suffix;
+///
+/// assert_eq!(strip_mate_suffix(b"read7/1"), b"read7");
+/// assert_eq!(strip_mate_suffix(b"read7/2"), b"read7");
+/// assert_eq!(strip_mate_suffix(b"read7/3"), b"read7/3");
+/// assert_eq!(strip_mate_suffix(b"read7"), b"read7");
+/// ```
+#[inline]
+#[must_use]
+pub fn strip_mate_suffix(id: &[u8]) -> &[u8] {
+    match id {
+        [rest @ .., b'/', b'1' | b'2'] => rest,
+        _ => id,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1556,7 +1579,13 @@ mod tests {
     #[test]
     fn two_bit_encode_decode_round_trip_and_errors() {
         const ALPHABET: &[u8] = b"ACGTUacgtu";
-        for len in 0..=130 {
+        // Under Miri, the lengths around the 16- and 32-byte kernel boundaries only.
+        let lens: Vec<usize> = if cfg!(miri) {
+            vec![0, 1, 3, 4, 15, 16, 17, 31, 32, 33, 63, 64, 65, 130]
+        } else {
+            (0..=130).collect()
+        };
+        for len in lens {
             let seq: Vec<u8> = (0..len)
                 .map(|i| ALPHABET[(i * 7 + 3) % ALPHABET.len()])
                 .collect();

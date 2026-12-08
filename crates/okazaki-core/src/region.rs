@@ -18,6 +18,10 @@ use std::{fmt, io};
 ///
 /// The start is at least 1 and the end, when bounded, is at least the start. An unbounded end
 /// extends the region to the end of the reference sequence.
+///
+/// With the `serde` feature, a region serializes as its `samtools` string (`"chr1:100-200"`,
+/// see [`Display`](fmt::Display)) and deserializes through [`FromStr`], so invalid regions are
+/// rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Region {
     name: String,
@@ -328,9 +332,137 @@ impl fmt::Display for Region {
     }
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Types accepted as a region by the region queries of the `okazaki` readers: [`Region`],
+/// `&Region`, and region strings (`&str`, `String`, `&String`) such as `"chr1:100-200"`, parsed
+/// with [`Region::from_str`](FromStr::from_str).
+///
+/// The alignment readers take `"*"` as the unplaced unmapped records, as htslib does; elsewhere
+/// it is parsed as a reference sequence named `*`.
+///
+/// The trait is sealed: it is implemented for these types only.
+///
+/// ```
+/// use okazaki_core::{Region, TryIntoRegion};
+///
+/// let a = "chr1:100-200".try_into_region()?;
+/// let b = Region::new("chr1", 100..=200)?.try_into_region()?;
+/// assert_eq!(a, b);
+/// assert!("chr1:200-100".try_into_region().is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub trait TryIntoRegion: sealed::Sealed {
+    /// Converts `self` into a [`Region`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if a string cannot be parsed as a [`Region`].
+    fn try_into_region(self) -> io::Result<Region>;
+
+    /// Returns `true` for `"*"`, the unplaced unmapped records.
+    #[doc(hidden)]
+    fn is_unplaced(&self) -> bool {
+        false
+    }
+}
+
+impl sealed::Sealed for Region {}
+
+impl TryIntoRegion for Region {
+    #[inline]
+    fn try_into_region(self) -> io::Result<Region> {
+        Ok(self)
+    }
+}
+
+impl sealed::Sealed for &Region {}
+
+impl TryIntoRegion for &Region {
+    #[inline]
+    fn try_into_region(self) -> io::Result<Region> {
+        Ok(self.clone())
+    }
+}
+
+impl sealed::Sealed for &str {}
+
+impl TryIntoRegion for &str {
+    fn try_into_region(self) -> io::Result<Region> {
+        self.parse().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid region {self:?}: {e}"),
+            )
+        })
+    }
+
+    fn is_unplaced(&self) -> bool {
+        *self == "*"
+    }
+}
+
+impl sealed::Sealed for String {}
+
+impl TryIntoRegion for String {
+    #[inline]
+    fn try_into_region(self) -> io::Result<Region> {
+        self.as_str().try_into_region()
+    }
+
+    fn is_unplaced(&self) -> bool {
+        self == "*"
+    }
+}
+
+impl sealed::Sealed for &String {}
+
+impl TryIntoRegion for &String {
+    #[inline]
+    fn try_into_region(self) -> io::Result<Region> {
+        self.as_str().try_into_region()
+    }
+
+    fn is_unplaced(&self) -> bool {
+        *self == "*"
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for Region {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Region {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = std::borrow::Cow::<'de, str>::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn try_into_region_accepts_regions_and_strings() {
+        let r: Region = "chr1:10-20".parse().unwrap();
+        assert_eq!((&r).try_into_region().unwrap(), r);
+        assert_eq!(r.clone().try_into_region().unwrap(), r);
+        assert_eq!("chr1:10-20".try_into_region().unwrap(), r);
+        assert_eq!(String::from("chr1:10-20").try_into_region().unwrap(), r);
+        assert_eq!((&String::from("chr1:10-20")).try_into_region().unwrap(), r);
+        let e = "chr1:20-10".try_into_region().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!("*".is_unplaced() && String::from("*").is_unplaced());
+        assert!(!"chr1".is_unplaced() && !r.is_unplaced());
+        assert_eq!("*".try_into_region().unwrap().name(), "*");
+    }
 
     fn region(name: &str, start: u64, end: Option<u64>) -> Region {
         Region {
@@ -522,5 +654,21 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         let e: io::Error = Error::ZeroStart.into();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_uses_the_region_string_and_validates() {
+        for s in ["chr1", "chr1:5", "chr1:5-8", "{a:b}:3-4"] {
+            let r: Region = s.parse().unwrap();
+            let json = serde_json::to_string(&r).unwrap();
+            assert_eq!(json, format!("\"{s}\""));
+            assert_eq!(serde_json::from_str::<Region>(&json).unwrap(), r);
+        }
+        for bad in [r#""""#, r#"":1-2""#, r#""chr1:0-5""#, r#""chr1:9-5""#] {
+            assert!(serde_json::from_str::<Region>(bad).is_err(), "{bad}");
+        }
+        // A struct with name, start and end fields is not a valid wire form.
+        assert!(serde_json::from_str::<Region>(r#"{"name":"","start":0,"end":null}"#).is_err());
     }
 }

@@ -5,6 +5,8 @@
 //!   region query (`okazaki-bam`, `okazaki-cram`, `okazaki-vcf`, `okazaki-fasta`). It parses the
 //!   `samtools` region syntax (`chr1`, `chr1:1,000`, `chr1:1,000-2,000`, `{HLA-A*01:01}:1-100`) and
 //!   converts to the 0-based half-open interval used by indexes ([`Region::to_zero_based`]).
+//! - [`intervals`]: sorted genomic interval sets ([`IntervalSet`]) and interval-tree maps
+//!   ([`IntervalMap`]) in 0-based half-open BED coordinates.
 //! - [`seq`]: SIMD-accelerated DNA sequence utilities (full IUPAC reverse complement,
 //!   case-insensitive base counting, and 2-bit DNA/k-mer packing).
 //!
@@ -36,9 +38,15 @@
 //!
 //! # Feature flags
 //!
-//! The crate has no dependencies and no cargo features.
+//! - `serde`: implements `serde::Serialize` and `serde::Deserialize` for [`Region`] (as its region
+//!   string, `"chr1:100-200"`), [`Interval`] (`{"start", "end"}`), [`IntervalSet`] (lists of
+//!   `{"contig", "start", "end"}` records), [`IntervalMap`] (lists of `{"contig", "start", "end",
+//!   "value"}` records), and [`seq::BaseCounts`]. Deserializing validates every invariant and
+//!   rebuilds the sets and maps.
 
+pub mod intervals;
 pub mod region;
 pub mod seq;
 
-pub use region::Region;
+pub use intervals::{Interval, IntervalMap, IntervalSet};
+pub use region::{Region, TryIntoRegion};
