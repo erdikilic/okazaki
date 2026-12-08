@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 - 2026-12-08
+
+### Fixed
+
+  * Depends on `okazaki-seq` 0.1.0, its first version (0.3.0 was published with the wrong
+    version number and is yanked).
+
 ## 0.3.0 - 2026-12-08
 
 ### Added
