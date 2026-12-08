@@ -179,24 +179,33 @@ fn record_ref_splits_id_and_description_and_counts_gc() {
     assert_eq!(okazaki_fasta::RecordRef::new(b"r", b"").description(), None);
 }
 
+/// As htslib (which warns), BGZF without the end-of-file marker block is read and reported;
+/// `set_require_eof_block(true)` makes it an error.
 #[test]
-fn bgzf_without_eof_block_is_an_error() {
+fn bgzf_without_eof_block_is_read_and_reported() {
     let text = b">a\nACGT\n>b\nGGCC\n";
     let mut blocks = Vec::new();
     okazaki_bgzf::encode_blocks(CompressionLevel::FAST, text, &mut blocks).unwrap();
     let path =
         std::env::temp_dir().join(format!("okazaki_fasta_no_eof_{}.fa.gz", std::process::id()));
     std::fs::write(&path, &blocks).unwrap();
-    let res: std::io::Result<Vec<Record>> = Reader::from_path(&path).unwrap().records().collect();
+    let mut reader = Reader::from_path(&path).unwrap();
+    let recs: Vec<Record> = reader.records().collect::<std::io::Result<_>>().unwrap();
+    assert_eq!(recs.len(), 2);
+    assert!(reader.eof_block_missing());
+    let res: std::io::Result<Vec<Record>> = okazaki_fasta::ReaderBuilder::new()
+        .set_require_eof_block(true)
+        .build_from_path(&path)
+        .unwrap()
+        .records()
+        .collect();
     assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
 
     blocks.extend_from_slice(&okazaki_bgzf::EOF_BLOCK);
     std::fs::write(&path, &blocks).unwrap();
-    let recs: Vec<Record> = Reader::from_path(&path)
-        .unwrap()
-        .records()
-        .collect::<std::io::Result<_>>()
-        .unwrap();
+    let mut reader = Reader::from_path(&path).unwrap();
+    let recs: Vec<Record> = reader.records().collect::<std::io::Result<_>>().unwrap();
     assert_eq!(recs.len(), 2);
+    assert!(!reader.eof_block_missing());
     let _ = std::fs::remove_file(&path);
 }

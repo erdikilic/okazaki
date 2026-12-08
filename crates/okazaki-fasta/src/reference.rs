@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use okazaki_bgzf::gzi;
 use okazaki_core::Region;
 
+use crate::indexed_reader::EofBlockCheck;
 use crate::{fai, probe_gzip_magic};
 
 /// Default tile size in bases (256 KiB).
@@ -202,6 +203,8 @@ pub struct SharedReference {
     backing: Backing,
     /// Uncompressed length of the FASTA data, which bounds every read the index describes.
     data_len: u64,
+    /// BGZF end-of-file marker state, checked when a BGZF file is opened.
+    eof: EofBlockCheck,
     cache: RwLock<TileCache>,
     tile_bases: u64,
 }
@@ -218,6 +221,7 @@ impl fmt::Debug for SharedReference {
         f.debug_struct("SharedReference")
             .field("sequences", &self.index.records().len())
             .field("backing", &self.backing)
+            .field("eof_block_missing", &self.eof.missing())
             .field("tile_bases", &self.tile_bases)
             .field("cached_tiles", &cached_tiles)
             .field("cached_bytes", &cached_bytes)
@@ -230,8 +234,10 @@ impl SharedReference {
     /// Opens an indexed FASTA reference (plain or BGZF) for thread-safe random access.
     ///
     /// Reads `<path>.fai` when present, or builds the `.fai` index in memory otherwise. For BGZF
-    /// files, reads `<path>.gzi` when present, or builds the `.gzi` index in memory otherwise.
-    /// Plain (non-BGZF) gzip files are rejected with [`io::ErrorKind::InvalidData`].
+    /// files, reads `<path>.gzi` when present, or builds the `.gzi` index in memory otherwise,
+    /// and checks the last 28 bytes for the BGZF end-of-file marker block (see
+    /// [`eof_block_missing`](Self::eof_block_missing)). Plain (non-BGZF) gzip files are rejected
+    /// with [`io::ErrorKind::InvalidData`].
     ///
     /// # Errors
     ///
@@ -245,6 +251,10 @@ impl SharedReference {
             return Err(invalid_data(
                 "gzip-compressed FASTA must be BGZF-compressed (bgzip) for random access",
             ));
+        }
+        let mut eof = EofBlockCheck::default();
+        if bgzf {
+            eof.check(&mut probe)?;
         }
         drop(probe);
 
@@ -295,6 +305,7 @@ impl SharedReference {
             index,
             backing,
             data_len,
+            eof,
             cache: RwLock::new(TileCache::new(DEFAULT_CACHE_BYTES)),
             tile_bases: DEFAULT_TILE_BASES,
         })
@@ -314,6 +325,35 @@ impl SharedReference {
         self
     }
 
+    /// Returns `true` if the reference is BGZF and does not end with the BGZF end-of-file marker
+    /// block, which [`from_path`](Self::from_path) checks. Always `false` for plain FASTA.
+    ///
+    /// Fetches still read the file by default, as htslib does with a warning; call
+    /// [`set_require_eof_block(true)`](Self::set_require_eof_block) to make a missing marker an
+    /// [`io::ErrorKind::UnexpectedEof`] error instead.
+    #[must_use]
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof.missing()
+    }
+
+    /// Sets whether a BGZF reference must end with the BGZF end-of-file marker block (default
+    /// `false`). Has no effect on plain FASTA.
+    ///
+    /// With `true`, [`fetch`](Self::fetch), [`fetch_into`](Self::fetch_into) and
+    /// [`fetch_region`](Self::fetch_region) return [`io::ErrorKind::UnexpectedEof`] for a BGZF
+    /// file without the marker.
+    pub fn set_require_eof_block(&mut self, require: bool) {
+        if let Backing::Bgzf { readers, .. } = &mut self.backing {
+            self.eof.require = require;
+            for reader in readers {
+                reader
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_require_eof_block(require);
+            }
+        }
+    }
+
     /// Returns the `.fai` index for this reference.
     #[inline]
     pub fn index(&self) -> &fai::Index {
@@ -330,7 +370,9 @@ impl SharedReference {
     /// Returns [`io::ErrorKind::InvalidInput`] if `start_1based == 0` or
     /// `end_1based < start_1based`, [`io::ErrorKind::NotFound`] if `name` is not in the index,
     /// [`io::ErrorKind::UnexpectedEof`] if the file is shorter than the index describes (checked
-    /// before any buffer is sized from the index), and any I/O or decompression error.
+    /// before any buffer is sized from the index) or, with
+    /// [`set_require_eof_block(true)`](Self::set_require_eof_block), if a BGZF file lacks the
+    /// end-of-file marker block, and any I/O or decompression error.
     pub fn fetch(&self, name: &str, start_1based: u64, end_1based: u64) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         self.fetch_into(name, start_1based, end_1based, &mut out)?;
@@ -363,8 +405,9 @@ impl SharedReference {
     /// # Errors
     ///
     /// Returns [`io::ErrorKind::NotFound`] if the sequence is not in the index,
-    /// [`io::ErrorKind::UnexpectedEof`] if the file is shorter than the index describes, and any
-    /// I/O or decompression error.
+    /// [`io::ErrorKind::UnexpectedEof`] if the file is shorter than the index describes or, with
+    /// [`set_require_eof_block(true)`](Self::set_require_eof_block), if a BGZF file lacks the
+    /// end-of-file marker block, and any I/O or decompression error.
     pub fn fetch_region(&self, region: &Region) -> io::Result<Vec<u8>> {
         let (start, end) = region.to_zero_based();
         let mut out = Vec::new();
@@ -379,6 +422,7 @@ impl SharedReference {
         end: u64,
         dst: &mut Vec<u8>,
     ) -> io::Result<()> {
+        self.eof.ensure()?;
         let (seq_idx, record) = self.index.get_with_index(name).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -622,6 +666,51 @@ mod tests {
             with_added_extension(&bgzf_path, "gzi"),
         ] {
             let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn shared_reference_reports_and_enforces_missing_eof_block() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let fasta = b">chr1\nACGTACGT\n";
+        let mut writer = BgzfWriter::new(Vec::new());
+        writer.write_all(fasta).unwrap();
+        let full = writer.finish().unwrap();
+        let truncated = full[..full.len() - okazaki_bgzf::EOF_BLOCK.len()].to_vec();
+
+        let plain_path = dir.join(format!("okazaki-fasta-shared-eof-plain-{pid}.fa"));
+        let full_path = dir.join(format!("okazaki-fasta-shared-eof-full-{pid}.fa.gz"));
+        let truncated_path = dir.join(format!("okazaki-fasta-shared-eof-truncated-{pid}.fa.gz"));
+        std::fs::write(&plain_path, fasta).unwrap();
+        std::fs::write(&full_path, &full).unwrap();
+        std::fs::write(&truncated_path, &truncated).unwrap();
+
+        let mut reference = SharedReference::from_path(&truncated_path).unwrap();
+        assert!(reference.eof_block_missing());
+        assert_eq!(reference.fetch("chr1", 2, 5).unwrap(), b"CGTA");
+        reference.set_require_eof_block(true);
+        assert_eq!(
+            reference.fetch("chr1", 1, 4).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            reference
+                .fetch_region(&"chr1:1-4".parse().unwrap())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+
+        for path in [&full_path, &plain_path] {
+            let mut reference = SharedReference::from_path(path).unwrap();
+            reference.set_require_eof_block(true);
+            assert!(!reference.eof_block_missing());
+            assert_eq!(reference.fetch("chr1", 1, 4).unwrap(), b"ACGT");
+        }
+
+        for path in [plain_path, full_path, truncated_path] {
+            let _ = std::fs::remove_file(path);
         }
     }
 }

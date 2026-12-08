@@ -118,11 +118,13 @@
 //!
 //! # Feature flags
 //!
-//! - `libdeflate` (default): BGZF decompression with libdeflate.
-//! - `zlib-rs`: BGZF decompression with the pure-Rust `zlib-rs` codec, used when `libdeflate` is
-//!   disabled; `--no-default-features --features zlib-rs` builds without C code. One of the two
-//!   must be enabled.
-//! - `async`: enables the `async` module.
+//! - `libdeflate` (default): BGZF compression and decompression with the libdeflate C library
+//!   (compression levels 0 to 12).
+//! - `zlib-rs`: BGZF compression and decompression with the pure-Rust `zlib-rs` codec (levels 0 to
+//!   9), used when `libdeflate` is disabled. With `default-features = false`, enable `libdeflate`
+//!   or `zlib-rs`; without either the build fails with an error naming both.
+//! - `async`: enables the `async` module, asynchronous FASTA reading and writing on Tokio. Not
+//!   supported on `wasm32`.
 
 #[cfg(feature = "async")]
 pub mod r#async;

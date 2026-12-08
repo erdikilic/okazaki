@@ -25,6 +25,54 @@ fn with_added_extension(path: &Path, ext: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// BGZF end-of-file marker check for indexed BGZF FASTA sources ([`IndexedReader`] and
+/// [`SharedReference`](crate::SharedReference)).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct EofBlockCheck {
+    /// Whether a missing marker is an error.
+    pub(crate) require: bool,
+    /// Whether the marker is missing, or `None` before the end of the source has been read.
+    missing: Option<bool>,
+}
+
+impl EofBlockCheck {
+    /// Returns `true` once the end of the source has been read and the marker is missing.
+    pub(crate) fn missing(&self) -> bool {
+        self.missing == Some(true)
+    }
+
+    /// Reads the end of `inner` on the first call, restoring its position, and then returns
+    /// [`ensure`](Self::ensure).
+    pub(crate) fn check<R: Read + Seek>(&mut self, inner: &mut R) -> io::Result<()> {
+        if self.missing.is_none() {
+            let pos = inner.stream_position()?;
+            let len = inner.seek(SeekFrom::End(0))?;
+            let mut tail = [0u8; okazaki_bgzf::EOF_BLOCK.len()];
+            let tail_len = len.min(tail.len() as u64);
+            inner.seek(SeekFrom::Start(len - tail_len))?;
+            let tail = &mut tail[..tail_len as usize];
+            inner.read_exact(tail)?;
+            inner.seek(SeekFrom::Start(pos))?;
+            self.missing = Some(len != 0 && tail != okazaki_bgzf::EOF_BLOCK);
+        }
+        self.ensure()
+    }
+
+    /// Returns [`io::ErrorKind::UnexpectedEof`] if the marker is required and known to be
+    /// missing.
+    pub(crate) fn ensure(&self) -> io::Result<()> {
+        if self.require && self.missing() {
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "BGZF file ends without the end-of-file marker block; the file is probably \
+                 truncated",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// Seekable byte source behind an [`IndexedReader`].
 #[derive(Debug)]
 enum Source<R> {
@@ -32,6 +80,7 @@ enum Source<R> {
     Bgzf {
         reader: Box<BgzfReader<R>>,
         gzi: gzi::Index,
+        eof: EofBlockCheck,
     },
 }
 
@@ -100,7 +149,9 @@ impl IndexedReader<BufReader<File>> {
             } else {
                 gzi::Index::build(BufReader::with_capacity(1 << 20, File::open(path)?))?
             };
-            Ok(Self::new_bgzf(file, index, gzi))
+            let mut reader = Self::new_bgzf(file, index, gzi);
+            reader.check_eof()?;
+            Ok(reader)
         } else {
             Ok(Self::new(file, index))
         }
@@ -119,16 +170,54 @@ impl<R: Read + Seek> IndexedReader<R> {
     }
 
     /// Creates a reader over BGZF-compressed FASTA; `gzi` locates uncompressed offsets.
+    ///
+    /// The end of the file is checked for the BGZF end-of-file marker block before the first
+    /// fetch.
     pub fn new_bgzf(inner: R, index: fai::Index, gzi: gzi::Index) -> Self {
         Self {
             source: Source::Bgzf {
                 reader: Box::new(BgzfReader::new(inner)),
                 gzi,
+                eof: EofBlockCheck::default(),
             },
             index,
             raw: Vec::new(),
             data_len: None,
         }
+    }
+
+    /// Returns `true` if the source is BGZF, its end has been checked, and it does not end with
+    /// the BGZF end-of-file marker block. Always `false` for plain FASTA and before the first
+    /// check on a reader created with [`new_bgzf`](Self::new_bgzf).
+    ///
+    /// Queries still read the file by default, as htslib does with a warning; call
+    /// [`set_require_eof_block(true)`](Self::set_require_eof_block) to make a missing marker an
+    /// [`io::ErrorKind::UnexpectedEof`] error instead.
+    #[must_use]
+    pub fn eof_block_missing(&self) -> bool {
+        match &self.source {
+            Source::Plain(_) => false,
+            Source::Bgzf { eof, .. } => eof.missing(),
+        }
+    }
+
+    /// Sets whether a BGZF source must end with the BGZF end-of-file marker block (default
+    /// `false`). Has no effect on plain FASTA.
+    ///
+    /// With `true`, [`fetch_into`](Self::fetch_into) and [`query`](Self::query) return
+    /// [`io::ErrorKind::UnexpectedEof`] for a BGZF file without the marker.
+    pub fn set_require_eof_block(&mut self, require: bool) {
+        if let Source::Bgzf { reader, eof, .. } = &mut self.source {
+            eof.require = require;
+            reader.set_require_eof_block(require);
+        }
+    }
+
+    fn check_eof(&mut self) -> io::Result<()> {
+        if let Source::Bgzf { reader, eof, .. } = &mut self.source {
+            eof.check(reader.get_mut())?;
+        }
+        Ok(())
     }
 
     /// Returns the FASTA index.
@@ -167,8 +256,9 @@ impl<R: Read + Seek> IndexedReader<R> {
     ///
     /// Returns [`io::ErrorKind::NotFound`] if `name` is not in the index,
     /// [`io::ErrorKind::UnexpectedEof`] if the file is shorter than the index describes (checked
-    /// before any buffer is sized from the index),
-    /// [`io::ErrorKind::InvalidData`] if the index offsets overflow,
+    /// before any buffer is sized from the index) or, with
+    /// [`set_require_eof_block(true)`](Self::set_require_eof_block), if a BGZF file lacks the
+    /// end-of-file marker block, [`io::ErrorKind::InvalidData`] if the index offsets overflow,
     /// [`io::ErrorKind::InvalidInput`] if the range spans more bytes than fit in `usize`, and any
     /// seek, read or BGZF error.
     pub fn fetch_into(
@@ -178,6 +268,7 @@ impl<R: Read + Seek> IndexedReader<R> {
         end: u64,
         dst: &mut Vec<u8>,
     ) -> io::Result<()> {
+        self.check_eof()?;
         let data_len = self.data_len()?;
         let record = self.index.get(name).ok_or_else(|| {
             io::Error::new(
@@ -215,7 +306,7 @@ impl<R: Read + Seek> IndexedReader<R> {
                 r.seek(SeekFrom::Start(first))?;
                 read_exact_into(r, &mut self.raw, len)?;
             },
-            Source::Bgzf { reader, gzi } => {
+            Source::Bgzf { reader, gzi, .. } => {
                 reader.seek_to_virtual_position(gzi.query(first)?)?;
                 read_exact_into(reader, &mut self.raw, len)?;
             },
@@ -451,5 +542,35 @@ mod tests {
             fetch(&mut r, b"a", 0, 50).unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
+    }
+
+    #[test]
+    fn bgzf_indexed_reader_reports_and_enforces_missing_eof_block() {
+        use std::io::Write;
+
+        let fasta = b">chr1\nACGTACGT\n";
+        let fai = fai::Index::build(&fasta[..]).unwrap();
+        let mut writer = okazaki_bgzf::Writer::new(Vec::new());
+        writer.write_all(fasta).unwrap();
+        let full = writer.finish().unwrap();
+        let truncated = full[..full.len() - okazaki_bgzf::EOF_BLOCK.len()].to_vec();
+        let gzi = gzi::Index::build(Cursor::new(&truncated)).unwrap();
+
+        let mut reader = IndexedReader::new_bgzf(Cursor::new(&truncated), fai.clone(), gzi);
+        assert!(!reader.eof_block_missing());
+        assert_eq!(query(&mut reader, "chr1:2-5").unwrap(), b"CGTA");
+        assert!(reader.eof_block_missing());
+
+        reader.set_require_eof_block(true);
+        assert_eq!(
+            query(&mut reader, "chr1:1-4").unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+
+        let full_gzi = gzi::Index::build(Cursor::new(&full)).unwrap();
+        let mut full_reader = IndexedReader::new_bgzf(Cursor::new(&full), fai, full_gzi);
+        full_reader.set_require_eof_block(true);
+        assert_eq!(query(&mut full_reader, "chr1:1-4").unwrap(), b"ACGT");
+        assert!(!full_reader.eof_block_missing());
     }
 }

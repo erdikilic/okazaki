@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read};
 use std::path::Path;
 
-use okazaki_bgzf::{Reader as BgzfReader, gz, is_bgzf};
+use okazaki_bgzf::{EofBlockStatus, Reader as BgzfReader, gz, is_bgzf};
 
 use crate::record::Record;
 
@@ -18,6 +18,8 @@ pub struct Reader<R> {
     pending_header: Vec<u8>,
     has_pending_header: bool,
     eof: bool,
+    /// Whether BGZF input ended without the end-of-file marker block.
+    eof_status: EofBlockStatus,
 }
 
 impl<R> fmt::Debug for Reader<R> {
@@ -36,6 +38,7 @@ impl<R: BufRead> Reader<R> {
             pending_header: Vec::with_capacity(256),
             has_pending_header: false,
             eof: false,
+            eof_status: EofBlockStatus::default(),
         }
     }
 
@@ -43,6 +46,17 @@ impl<R: BufRead> Reader<R> {
     /// discarded.
     pub fn into_inner(self) -> R {
         self.inner
+    }
+
+    /// Returns `true` if the input is BGZF, has been read to its end, and ended right after a
+    /// block holding data, without the BGZF end-of-file marker block.
+    ///
+    /// The records read are complete, but the file may have been cut short at a block boundary;
+    /// htslib reads such a file with the warning "EOF marker is absent". Such input is read by
+    /// default; [`ReaderBuilder::set_require_eof_block`] makes it an error instead. Always
+    /// `false` for other input and for a reader created with [`new`](Self::new).
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof_status.eof_block_missing()
     }
 
     /// Reads the next FASTA record (joining wrapped sequence lines without newlines) into `dst`.
@@ -251,11 +265,12 @@ impl Reader<Box<dyn BufRead + Send>> {
     /// or gzip-compressed (including concatenated gzip members and zero padding after the last
     /// member).
     ///
-    /// The format of the first member applies to the whole file. BGZF input must end with the
-    /// BGZF end-of-file marker block, or reading fails with [`io::ErrorKind::UnexpectedEof`]
-    /// (the file is most likely truncated; [`ReaderBuilder::set_require_eof_block`] relaxes this),
-    /// and must consist of BGZF blocks throughout: a BGZF file followed by plain gzip members fails
-    /// at the first plain member, as with htslib.
+    /// The format of the first member applies to the whole file. BGZF input must consist of BGZF
+    /// blocks throughout: a BGZF file followed by plain gzip members fails at the first plain
+    /// member, as with htslib. BGZF input that ends without the BGZF end-of-file marker block is
+    /// read to its end, as htslib reads it with a warning, and
+    /// [`eof_block_missing`](Reader::eof_block_missing) reports it;
+    /// [`ReaderBuilder::set_require_eof_block`] makes it an error.
     ///
     /// # Errors
     ///
@@ -285,24 +300,24 @@ const BUF_BYTES: usize = 256 * 1024;
 /// // Drops the end-of-file marker block, as a writer that never finished would.
 /// data.truncate(data.len() - okazaki_bgzf::EOF_BLOCK.len());
 ///
-/// let mut reader = ReaderBuilder::new()
-///     .set_require_eof_block(false)
-///     .build_from_reader(std::io::Cursor::new(data))?;
+/// let mut reader = ReaderBuilder::new().build_from_reader(std::io::Cursor::new(data.clone()))?;
 /// let records = reader.records().collect::<std::io::Result<Vec<_>>>()?;
 /// assert_eq!(records[0].sequence, b"ACGT");
+/// assert!(reader.eof_block_missing());
+///
+/// let mut strict = ReaderBuilder::new()
+///     .set_require_eof_block(true)
+///     .build_from_reader(std::io::Cursor::new(data))?;
+/// let err = strict
+///     .records()
+///     .collect::<std::io::Result<Vec<_>>>()
+///     .unwrap_err();
+/// assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
 /// # Ok::<(), std::io::Error>(())
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ReaderBuilder {
     require_eof_block: bool,
-}
-
-impl Default for ReaderBuilder {
-    fn default() -> Self {
-        Self {
-            require_eof_block: true,
-        }
-    }
 }
 
 impl ReaderBuilder {
@@ -312,9 +327,12 @@ impl ReaderBuilder {
         Self::default()
     }
 
-    /// Sets whether BGZF input must end with the BGZF end-of-file marker block (default `true`).
-    /// With `false`, input that ends after any complete block is read to that point, as htslib
-    /// does with a warning.
+    /// Sets whether BGZF input must end with the BGZF end-of-file marker block (default `false`).
+    ///
+    /// By default, input that ends right after a complete block is read to that point, as
+    /// htslib does with a warning, and [`Reader::eof_block_missing`] reports it. With `true` it
+    /// fails with [`io::ErrorKind::UnexpectedEof`] after the records before the end. Input cut
+    /// inside a block is an error either way.
     #[must_use]
     pub fn set_require_eof_block(mut self, require: bool) -> Self {
         self.require_eof_block = require;
@@ -352,16 +370,20 @@ impl ReaderBuilder {
         let gzip = head.starts_with(&[0x1f, 0x8b]);
         let bgzf = is_bgzf(&head);
         let stream = BufReader::with_capacity(BUF_BYTES, Cursor::new(head).chain(reader));
+        let mut eof_status = EofBlockStatus::default();
         let inner: Box<dyn BufRead + Send> = if bgzf {
             let mut bgzf = BgzfReader::new(stream);
             bgzf.set_require_eof_block(self.require_eof_block);
+            eof_status = bgzf.eof_block_status();
             Box::new(bgzf)
         } else if gzip {
-            Box::new(BufReader::with_capacity(BUF_BYTES, gz::Reader::new(stream)))
+            Box::new(gz::Reader::new(stream))
         } else {
             Box::new(stream)
         };
-        Ok(Reader::new(inner))
+        let mut reader = Reader::new(inner);
+        reader.eof_status = eof_status;
+        Ok(reader)
     }
 }
 
@@ -413,7 +435,7 @@ mod eof_block_tests {
     use super::{Reader, ReaderBuilder};
 
     #[test]
-    fn missing_eof_block_is_accepted_when_not_required() {
+    fn missing_eof_block_is_read_and_reported_or_rejected_when_required() {
         let text = b">a\nACGT\n>b\nGGCC\n";
         let mut blocks = Vec::new();
         okazaki_bgzf::encode_blocks(okazaki_bgzf::CompressionLevel::FAST, text, &mut blocks)
@@ -422,20 +444,52 @@ mod eof_block_tests {
             std::env::temp_dir().join(format!("okazaki_fasta_no_eof_{}.fa.gz", std::process::id()));
         std::fs::write(&path, &blocks).unwrap();
 
-        let strict = Reader::from_path(&path)
+        let strict = ReaderBuilder::new()
+            .set_require_eof_block(true)
+            .build_from_path(&path)
             .unwrap()
             .records()
             .collect::<io::Result<Vec<_>>>();
         assert_eq!(strict.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
 
-        let lenient = ReaderBuilder::new()
-            .set_require_eof_block(false)
-            .build_from_path(&path)
-            .unwrap()
-            .records()
-            .collect::<io::Result<Vec<_>>>()
-            .unwrap();
-        assert_eq!(lenient.len(), 2);
+        for mut reader in [
+            Reader::from_path(&path).unwrap(),
+            ReaderBuilder::default().build_from_path(&path).unwrap(),
+        ] {
+            let records = reader.records().collect::<io::Result<Vec<_>>>().unwrap();
+            assert_eq!(records.len(), 2);
+            assert!(reader.eof_block_missing());
+        }
+
+        // With the marker, and for plain and gzip input, nothing is reported.
+        let mut with_eof = blocks.clone();
+        with_eof.extend_from_slice(&okazaki_bgzf::EOF_BLOCK);
+        let mut plain_gzip = Vec::new();
+        {
+            use std::io::Write;
+            let mut w = flate2::write::GzEncoder::new(&mut plain_gzip, flate2::Compression::fast());
+            w.write_all(text).unwrap();
+            w.finish().unwrap();
+        }
+        for data in [with_eof, plain_gzip, text.to_vec()] {
+            let mut reader = ReaderBuilder::new()
+                .build_from_reader(io::Cursor::new(data))
+                .unwrap();
+            assert_eq!(reader.records().count(), 2);
+            assert!(!reader.eof_block_missing());
+        }
+
+        // A block cut short is an error in either mode.
+        for require in [false, true] {
+            let err = ReaderBuilder::new()
+                .set_require_eof_block(require)
+                .build_from_reader(io::Cursor::new(blocks[..blocks.len() - 3].to_vec()))
+                .unwrap()
+                .records()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        }
         let _ = std::fs::remove_file(&path);
     }
 

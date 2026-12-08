@@ -212,3 +212,40 @@ async fn detects_bgzf_with_extra_subfield_beyond_18_bytes() {
         .unwrap();
     assert_eq!(read_async(reader).await, blocking(fasta));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_reader_builder_enforces_missing_bgzf_eof_block() {
+    use okazaki_fasta::r#async::ReaderBuilder as AsyncReaderBuilder;
+
+    let fasta = b">chr1\nACGTACGT\n";
+    let mut bgzf = BgzfWriter::with_level(Vec::new(), CompressionLevel::FAST);
+    bgzf.write_all(fasta).unwrap();
+    let full = bgzf.finish().unwrap();
+    let truncated = full[..full.len() - okazaki_bgzf::EOF_BLOCK.len()].to_vec();
+
+    let mut lenient = AsyncReaderBuilder::new()
+        .build_from_reader(Cursor::new(truncated.clone()))
+        .await
+        .unwrap();
+    let status = lenient.eof_block_status();
+    let mut rec = Record::default();
+    assert!(lenient.read_record(&mut rec).await.unwrap());
+    assert!(!lenient.read_record(&mut rec).await.unwrap());
+    assert!(lenient.eof_block_missing());
+    assert!(status.eof_block_missing());
+
+    let mut strict = AsyncReaderBuilder::new()
+        .set_require_eof_block(true)
+        .build_from_reader(Cursor::new(truncated))
+        .await
+        .unwrap();
+    let mut rec = Record::default();
+    let err = loop {
+        match strict.read_record(&mut rec).await {
+            Ok(true) => {},
+            Ok(false) => panic!("expected UnexpectedEof"),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}

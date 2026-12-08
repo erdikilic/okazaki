@@ -22,7 +22,7 @@ async = ["dep:async-compression", "dep:tokio", "okazaki-bgzf/async"]
 async-compression = { workspace = true, optional = true, features = ["gzip"] }
 md-5.workspace = true
 memchr.workspace = true
-okazaki-bgzf = { path = "../okazaki-bgzf", version = "0.2.0", default-features = false, features = ["gz"] }
+okazaki-bgzf = { workspace = true, features = ["gz"] }
 okazaki-core.workspace = true
 tokio = { workspace = true, optional = true, features = ["fs", "io-util"] }
 

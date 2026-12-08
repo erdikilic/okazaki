@@ -37,7 +37,7 @@ use std::pin::Pin;
 
 use async_compression::tokio::bufread::GzipDecoder;
 use okazaki_bgzf::r#async::Reader as BgzfReader;
-use okazaki_bgzf::is_bgzf;
+use okazaki_bgzf::{EofBlockStatus, is_bgzf};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -58,6 +58,8 @@ pub struct Reader<R> {
     line: Vec<u8>,
     pending_header: Option<Vec<u8>>,
     eof: bool,
+    /// Whether BGZF input ended without the end-of-file marker block.
+    eof_status: EofBlockStatus,
 }
 
 impl<R: AsyncBufRead + Unpin> Reader<R> {
@@ -68,7 +70,23 @@ impl<R: AsyncBufRead + Unpin> Reader<R> {
             line: Vec::with_capacity(256),
             pending_header: None,
             eof: false,
+            eof_status: EofBlockStatus::default(),
         }
+    }
+
+    /// Returns `true` if the input is BGZF, has been read to its end, and ended right after a
+    /// block holding data, without the BGZF end-of-file marker block, as for the blocking
+    /// [`Reader::eof_block_missing`](crate::Reader::eof_block_missing). Such input is read to
+    /// its end unless [`ReaderBuilder::set_require_eof_block`] is set to `true`. Always `false`
+    /// for a reader created with [`new`](Self::new).
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof_status.eof_block_missing()
+    }
+
+    /// Returns a handle that reports what [`eof_block_missing`](Self::eof_block_missing) does,
+    /// and stays valid after this reader is moved or consumed.
+    pub fn eof_block_status(&self) -> EofBlockStatus {
+        self.eof_status.clone()
     }
 
     /// Returns the inner reader. A header line already read for the following record is
@@ -139,24 +157,68 @@ impl<R: AsyncBufRead + Unpin> Reader<R> {
     }
 }
 
-impl Reader<Decompressed> {
-    /// Opens a FASTA file, detecting plain, BGZF, and gzip input (see
-    /// [`from_compressed`](Self::from_compressed)).
+/// Builder for an asynchronous FASTA [`Reader`] with compression detection and BGZF
+/// end-of-file marker handling.
+///
+/// ```
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> std::io::Result<()> {
+/// use okazaki_fasta::Record;
+/// use okazaki_fasta::r#async::ReaderBuilder;
+///
+/// let mut reader = ReaderBuilder::new()
+///     .set_require_eof_block(true)
+///     .build_from_reader(&b">chr1\nACGT\n"[..])
+///     .await?;
+/// let mut record = Record::default();
+/// assert!(reader.read_record(&mut record).await?);
+/// assert_eq!(record.sequence, b"ACGT");
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct ReaderBuilder {
+    require_eof_block: bool,
+}
+
+impl ReaderBuilder {
+    /// Creates a builder that detects compression and reads BGZF input without the end-of-file
+    /// marker block.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets whether BGZF input must end with the BGZF end-of-file marker block (default
+    /// `false`).
+    ///
+    /// By default, input that ends right after a complete block is read to that point, and
+    /// [`Reader::eof_block_missing`] reports it. With `true` it fails with
+    /// [`io::ErrorKind::UnexpectedEof`] after the records before the end. Input cut inside a
+    /// block is an error either way.
+    #[must_use]
+    pub fn set_require_eof_block(mut self, require: bool) -> Self {
+        self.require_eof_block = require;
+        self
+    }
+
+    /// Opens the file at `path` and builds a reader over it.
     ///
     /// # Errors
     ///
     /// Returns any error from opening or reading the file.
-    pub async fn from_path(path: impl AsRef<Path>) -> io::Result<Self> {
-        Self::from_compressed(tokio::fs::File::open(path).await?).await
+    pub async fn build_from_path(self, path: impl AsRef<Path>) -> io::Result<Reader<Decompressed>> {
+        let file = tokio::fs::File::open(path).await?;
+        self.build_from_reader(file).await
     }
 
-    /// Wraps `inner` in a decoder chosen from its first bytes: BGZF, gzip (accepting
-    /// concatenated members), or none for plain text.
+    /// Builds a reader over `inner`, detecting plain, BGZF, and gzip input from its first bytes.
     ///
     /// # Errors
     ///
-    /// Returns any error from reading the first bytes.
-    pub async fn from_compressed<R>(mut inner: R) -> io::Result<Self>
+    /// Returns any error from reading the first bytes of `inner`.
+    pub async fn build_from_reader<R>(self, mut inner: R) -> io::Result<Reader<Decompressed>>
     where
         R: AsyncRead + Send + Unpin + 'static,
     {
@@ -172,8 +234,12 @@ impl Reader<Decompressed> {
         let gzip = magic.starts_with(&[0x1f, 0x8b]);
         let bgzf = is_bgzf(&magic);
         let stream = Cursor::new(magic).chain(inner);
+        let mut eof_status = EofBlockStatus::default();
         let decoded: Pin<Box<dyn AsyncRead + Send>> = if bgzf {
-            Box::pin(BgzfReader::new(stream))
+            let mut reader = BgzfReader::new(stream);
+            reader.set_require_eof_block(self.require_eof_block);
+            eof_status = reader.eof_block_status();
+            Box::pin(reader)
         } else if gzip {
             let mut decoder = GzipDecoder::new(BufReader::new(stream));
             decoder.multiple_members(true);
@@ -181,7 +247,34 @@ impl Reader<Decompressed> {
         } else {
             Box::pin(stream)
         };
-        Ok(Self::new(BufReader::with_capacity(1 << 16, decoded)))
+        let mut reader = Reader::new(BufReader::with_capacity(1 << 16, decoded));
+        reader.eof_status = eof_status;
+        Ok(reader)
+    }
+}
+
+impl Reader<Decompressed> {
+    /// Opens a FASTA file, detecting plain, BGZF, and gzip input (see
+    /// [`from_compressed`](Self::from_compressed) and [`ReaderBuilder`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from opening or reading the file.
+    pub async fn from_path(path: impl AsRef<Path>) -> io::Result<Self> {
+        ReaderBuilder::new().build_from_path(path).await
+    }
+
+    /// Wraps `inner` in a decoder chosen from its first bytes: BGZF, gzip (accepting
+    /// concatenated members), or none for plain text.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from reading the first bytes.
+    pub async fn from_compressed<R>(inner: R) -> io::Result<Self>
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+    {
+        ReaderBuilder::new().build_from_reader(inner).await
     }
 }
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0 - 2026-12-08
+
+### Added
+
+  * `eof_block_missing()` and `set_require_eof_block()` on `IndexedReader` and
+    `SharedReference`; `r#async::ReaderBuilder`.
+
+### Changed
+
+  * Breaking: BGZF input without the end-of-file marker block is read by default and reported by
+    `eof_block_missing()`; `set_require_eof_block(true)` restores the error.
+
+### Fixed
+
+  * Gzip input decoded at about half speed.
+
 ## 0.2.0 - 2026-12-07
 
 ### Added
