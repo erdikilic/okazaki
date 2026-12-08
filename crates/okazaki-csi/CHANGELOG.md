@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 - 2026-12-08
+
+### Added
+
+  * `BinningIndex::reference_metadata` default method.
+
+### Changed
+
+  * Breaking: with `default-features = false`, enable `libdeflate` or `zlib-rs`.
+
 ## 0.2.0 - 2026-12-07
 
 ### Changed

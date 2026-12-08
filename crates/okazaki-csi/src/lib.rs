@@ -69,7 +69,14 @@
 //!
 //! # Feature flags
 //!
-//! The crate has no cargo features.
+//! - `libdeflate` (default): BGZF compression and decompression with the libdeflate C library
+//!   (compression levels 0 to 12).
+//! - `zlib-rs`: BGZF compression and decompression with the pure-Rust `zlib-rs` codec (levels 0 to
+//!   9), used when `libdeflate` is disabled. With `default-features = false`, enable `libdeflate`
+//!   or `zlib-rs`; without either the build fails with an error naming both.
+//!
+//! Index reading and querying need neither codec; the features select the codec of the
+//! `okazaki-bgzf` dependency, which every okazaki crate that reads BGZF shares.
 
 pub mod binning;
 mod chunk;
@@ -101,6 +108,12 @@ pub trait BinningIndex {
 
     /// Returns the number of records without a reference, if the index stores it.
     fn unplaced_unmapped_count(&self) -> Option<u64>;
+
+    /// Returns the pseudo-bin [`Metadata`] (mapped and unmapped record counts and virtual-offset
+    /// bounds) for `reference_id`, if stored by the index.
+    fn reference_metadata(&self, _reference_id: usize) -> Option<Metadata> {
+        None
+    }
 }
 
 impl<I: BinningIndex + ?Sized> BinningIndex for &I {
@@ -115,6 +128,10 @@ impl<I: BinningIndex + ?Sized> BinningIndex for &I {
     fn unplaced_unmapped_count(&self) -> Option<u64> {
         (**self).unplaced_unmapped_count()
     }
+
+    fn reference_metadata(&self, reference_id: usize) -> Option<Metadata> {
+        (**self).reference_metadata(reference_id)
+    }
 }
 
 impl<I: BinningIndex + ?Sized> BinningIndex for Box<I> {
@@ -128,5 +145,9 @@ impl<I: BinningIndex + ?Sized> BinningIndex for Box<I> {
 
     fn unplaced_unmapped_count(&self) -> Option<u64> {
         (**self).unplaced_unmapped_count()
+    }
+
+    fn reference_metadata(&self, reference_id: usize) -> Option<Metadata> {
+        (**self).reference_metadata(reference_id)
     }
 }

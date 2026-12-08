@@ -12,6 +12,11 @@ readme.workspace = true
 keywords = ["bioinformatics", "csi", "index", "bam", "bcf"]
 categories = ["science::bioinformatics", "parser-implementations"]
 
+[features]
+default = ["libdeflate"]
+libdeflate = ["okazaki-bgzf/libdeflate"]
+zlib-rs = ["okazaki-bgzf/zlib-rs"]
+
 [dependencies]
 okazaki-bgzf.workspace = true
 

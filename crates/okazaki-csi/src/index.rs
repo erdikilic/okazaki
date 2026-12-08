@@ -422,6 +422,10 @@ impl BinningIndex for Index {
     fn unplaced_unmapped_count(&self) -> Option<u64> {
         self.unplaced_unmapped_count
     }
+
+    fn reference_metadata(&self, reference_id: usize) -> Option<Metadata> {
+        self.references.get(reference_id).and_then(|r| r.metadata)
+    }
 }
 
 #[cfg(test)]
