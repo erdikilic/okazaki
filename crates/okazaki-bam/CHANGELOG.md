@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0 - 2026-12-08
+
+### Added
+
+  * `open` (BAM and uBAM, `-` for stdin); typed tags on records, `RecordBuilder` and
+    `RecordEditor`.
+  * uBAM tools with builders: `BamToFastq` (`samtools fastq -T`), `FastqToUbam`
+    (`samtools import`), `CopyTags`, `SplitBy` (`samtools split`); outputs match samtools 1.24.
+  * `IndexedReader::idxstats` and `count` with `RecordFilter`; `eof_block_missing()` on readers,
+    indexed readers and uBAM tool results; default `fastq` feature for the uBAM tools.
+
+### Changed
+
+  * Breaking: BAM without the BGZF end-of-file marker block is read by default;
+    `set_require_eof_block(true)` restores the error.
+  * Breaking: `ReaderBuilder::build_from_reader` returns `io::Result`; with
+    `default-features = false`, enable `libdeflate` or `zlib-rs`; no longer enables
+    `okazaki-sam/rayon`.
+  * Breaking: `RecordEditor` applies tag edits in call order, and repeated tags follow one rule
+    (remove drops all, set replaces the first).
+
 ## 0.2.0 - 2026-12-07
 
 ### Added

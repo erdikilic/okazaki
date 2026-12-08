@@ -156,3 +156,101 @@ fn editor_small_edits_inline_and_overflow_semantics() {
     // x1 was set at i=1 (inline), overwritten at i=6 (overflow), and removed at i=11 (overflow).
     assert_eq!(r.aux_get(Tag::new(b'x', b'1')).unwrap(), None);
 }
+
+/// Tag and value text of each auxiliary field of `rec`, in order.
+fn aux_fields(rec: &Record) -> Vec<(Tag, AuxValueBuf)> {
+    rec.as_ref()
+        .aux_iter()
+        .map(|f| {
+            let f = f.unwrap();
+            (f.tag, f.value.to_owned_buf())
+        })
+        .collect()
+}
+
+#[test]
+fn repeated_tags_follow_one_rule_in_every_editing_path() {
+    use okazaki_sam::AuxArrayBuf;
+
+    let xa = Tag::new(b'X', b'A');
+    let xb = Tag::new(b'X', b'B');
+    let arr = |v: &[u8]| AuxValueBuf::Array(AuxArrayBuf::UInt8(v.to_vec()));
+    let source = RecordBuilder::new()
+        .set_name("r")
+        .push_aux(xa, AuxValueBuf::Int32(1))
+        .push_aux(xb, arr(&[1, 2, 3]))
+        .push_aux(xa, AuxValueBuf::Int32(2))
+        .push_aux(xb, arr(&[4, 5, 6]))
+        .build()
+        .unwrap();
+    let edit = |planned: bool, f: &dyn Fn(RecordEditor<'_>) -> RecordEditor<'_>| {
+        let mut editor = f(RecordEditor::new(source.as_ref()));
+        if planned {
+            // A rename of an absent tag makes the editor use its planned path.
+            editor = editor.rename_tag("ZZ", "ZY");
+        }
+        editor.build().unwrap()
+    };
+    for planned in [false, true] {
+        // Set replaces the first copy and removes the later ones.
+        let set = edit(planned, &|e| e.set_tag("XA", 7));
+        assert_eq!(
+            aux_fields(&set),
+            [
+                (xa, AuxValueBuf::UInt8(7)),
+                (xb, arr(&[1, 2, 3])),
+                (xb, arr(&[4, 5, 6]))
+            ],
+            "planned: {planned}"
+        );
+        // Remove removes every copy.
+        let removed = edit(planned, &|e| e.remove_tag("XA"));
+        assert_eq!(
+            aux_fields(&removed),
+            [(xb, arr(&[1, 2, 3])), (xb, arr(&[4, 5, 6]))],
+            "planned: {planned}"
+        );
+        // A slice applies to the first copy only.
+        let sliced = edit(planned, &|e| e.slice_aux_array(xb, 1, 2));
+        assert_eq!(
+            aux_fields(&sliced),
+            [
+                (xa, AuxValueBuf::Int32(1)),
+                (xb, arr(&[2])),
+                (xa, AuxValueBuf::Int32(2)),
+                (xb, arr(&[4, 5, 6]))
+            ],
+            "planned: {planned}"
+        );
+    }
+
+    // The builder and the SAM record follow the same rule.
+    let built = RecordBuilder::from_record(source.as_ref())
+        .unwrap()
+        .set_tag("XA", 7)
+        .build()
+        .unwrap();
+    assert_eq!(
+        aux_fields(&built),
+        aux_fields(&edit(false, &|e| e.set_tag("XA", 7)))
+    );
+    let sam_with_copies = || {
+        let mut sam = okazaki_sam::Record::new();
+        sam.aux = aux_fields(&source);
+        sam
+    };
+    let mut sam = sam_with_copies();
+    assert_eq!(sam.set_tag("XA", 7).unwrap(), Some(AuxValueBuf::Int32(1)));
+    assert_eq!(sam.aux, aux_fields(&set_first(&source)));
+    let mut sam = sam_with_copies();
+    assert_eq!(sam.remove_tag("XB").unwrap(), Some(arr(&[1, 2, 3])));
+    assert!(sam.aux.iter().all(|(t, _)| *t != xb));
+}
+
+/// `rec` with its first `XA` set to 7 by the editor.
+fn set_first(rec: &Record) -> Record {
+    RecordEditor::new(rec.as_ref())
+        .set_tag("XA", 7)
+        .build()
+        .unwrap()
+}

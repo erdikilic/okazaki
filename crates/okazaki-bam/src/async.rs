@@ -50,7 +50,7 @@ use std::io;
 use std::path::Path;
 
 use okazaki_bgzf::r#async::{Reader as BgzfReader, Writer as BgzfWriter};
-use okazaki_bgzf::{CompressionLevel, VirtualPosition};
+use okazaki_bgzf::{CompressionLevel, EofBlockStatus, VirtualPosition};
 use okazaki_core::Region;
 use okazaki_csi::{BinningIndex, Chunk};
 use okazaki_sam::Header;
@@ -58,6 +58,7 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncSeek, AsyncWrite, AsyncWriteExt,
 };
 
+use crate::eof::EofBlockCheck;
 use crate::index::{ReferenceIds, record_overlaps, resolve_region};
 use crate::indexed_reader::with_appended_extension;
 use crate::reader::{MAX_PREALLOC_BYTES, read_header};
@@ -75,6 +76,35 @@ impl<R: AsyncRead + Unpin> Reader<BgzfReader<R>> {
     /// Creates a BAM reader over BGZF-compressed input `inner`.
     pub fn new(inner: R) -> Self {
         Self::from_decompressed(BgzfReader::new(inner))
+    }
+}
+
+impl<R> Reader<BgzfReader<R>> {
+    /// Returns `true` if reading has reached the end of the input and the input ended right after
+    /// a block holding data, without the BGZF end-of-file marker block.
+    ///
+    /// The records read are complete, but the stream may have been cut short at a block boundary;
+    /// samtools warns "EOF marker is absent" for such a file. Call
+    /// [`set_require_eof_block(true)`](Self::set_require_eof_block) to make it an
+    /// [`io::ErrorKind::UnexpectedEof`] error instead.
+    #[must_use]
+    pub fn eof_block_missing(&self) -> bool {
+        self.inner.eof_block_missing()
+    }
+
+    /// Returns a handle that reports what [`eof_block_missing`](Self::eof_block_missing) does,
+    /// and stays valid after this reader is moved or consumed.
+    #[must_use]
+    pub fn eof_block_status(&self) -> EofBlockStatus {
+        self.inner.eof_block_status()
+    }
+
+    /// Sets whether the input must end with the BGZF end-of-file marker block (default `false`).
+    ///
+    /// With `true`, input that ends right after a block holding data fails with
+    /// [`io::ErrorKind::UnexpectedEof`] after the records before the end.
+    pub fn set_require_eof_block(&mut self, require: bool) {
+        self.inner.set_require_eof_block(require);
     }
 }
 
@@ -440,6 +470,7 @@ pub struct IndexedReader<R, I = crate::bai::Index> {
     reader: BgzfReader<R>,
     index: I,
     reference_ids: Option<ReferenceIds>,
+    eof: EofBlockCheck,
 }
 
 impl IndexedReader<tokio::fs::File> {
@@ -453,7 +484,8 @@ impl IndexedReader<tokio::fs::File> {
         Self::from_paths(path, with_appended_extension(path, ".bai")).await
     }
 
-    /// Opens a BAM file and the `.bai` index at `bai_path`.
+    /// Opens a BAM file and the `.bai` index at `bai_path`, and checks the end of the BAM file
+    /// for the BGZF end-of-file marker block, as [`crate::IndexedReader::from_paths`] does.
     ///
     /// # Errors
     ///
@@ -465,7 +497,9 @@ impl IndexedReader<tokio::fs::File> {
         let index_bytes = tokio::fs::read(bai_path).await?;
         let index = crate::bai::Index::read(index_bytes.as_slice())?;
         let file = tokio::fs::File::open(path).await?;
-        Ok(Self::new(file, index))
+        let mut reader = Self::new(file, index);
+        reader.eof.check_async(reader.reader.get_mut()).await?;
+        Ok(reader)
     }
 }
 
@@ -480,7 +514,8 @@ impl IndexedReader<tokio::fs::File, crate::csi::Index> {
         Self::from_paths_csi(path, with_appended_extension(path, ".csi")).await
     }
 
-    /// Opens a BAM file and the `.csi` index at `csi_path`.
+    /// Opens a BAM file and the `.csi` index at `csi_path`, and checks the end of the BAM file
+    /// for the BGZF end-of-file marker block, as [`crate::IndexedReader::from_paths_csi`] does.
     ///
     /// # Errors
     ///
@@ -492,20 +527,40 @@ impl IndexedReader<tokio::fs::File, crate::csi::Index> {
         let index_bytes = tokio::fs::read(csi_path).await?;
         let index = crate::csi::Index::read(index_bytes.as_slice())?;
         let file = tokio::fs::File::open(path).await?;
-        Ok(Self::new(file, index))
+        let mut reader = Self::new(file, index);
+        reader.eof.check_async(reader.reader.get_mut()).await?;
+        Ok(reader)
     }
 }
 
 impl<R, I> IndexedReader<R, I> {
     /// Creates an indexed reader over BGZF-compressed BAM input `inner` and a parsed index.
     ///
-    /// The index is not checked against the file.
+    /// The index is not checked against the file. The end of the file is checked for the BGZF
+    /// end-of-file marker block when the header is read.
     pub fn new(inner: R, index: I) -> Self {
         Self {
             reader: BgzfReader::new(inner),
             index,
             reference_ids: None,
+            eof: EofBlockCheck::default(),
         }
+    }
+
+    /// Returns `true` if the end of the file has been checked and the file does not end with the
+    /// BGZF end-of-file marker block, as [`crate::IndexedReader::eof_block_missing`] does.
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof.missing()
+    }
+
+    /// Sets whether the file must end with the BGZF end-of-file marker block (default `false`).
+    ///
+    /// With `true`, [`read_header`](Self::read_header) and the queries return
+    /// [`io::ErrorKind::UnexpectedEof`] for a file without the marker, and so does sequential
+    /// reading at the end of such a file.
+    pub fn set_require_eof_block(&mut self, require: bool) {
+        self.eof.set_require(require);
+        self.reader.set_require_eof_block(require);
     }
 
     /// Returns a shared reference to the underlying BGZF reader.
@@ -539,8 +594,12 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error if seeking fails, and the errors of [`Reader::read_header`].
+    /// Returns an error if seeking fails, [`io::ErrorKind::UnexpectedEof`] for a file without the
+    /// BGZF end-of-file marker block in strict mode
+    /// ([`set_require_eof_block`](Self::set_require_eof_block)), and the errors of
+    /// [`Reader::read_header`].
     pub async fn read_header(&mut self) -> io::Result<Header> {
+        self.eof.check_async(self.reader.get_mut()).await?;
         self.reader
             .seek_to_virtual_position(VirtualPosition::MIN)
             .await?;
@@ -569,9 +628,11 @@ where
     /// # Errors
     ///
     /// Returns [`io::ErrorKind::InvalidInput`] if [`read_header`](Self::read_header) has not
-    /// been called or the region names a sequence missing from the header.
+    /// been called or the region names a sequence missing from the header, and
+    /// [`io::ErrorKind::UnexpectedEof`] as for [`read_header`](Self::read_header).
     pub fn query(&mut self, region: &Region) -> io::Result<Query<'_, R>> {
         let (reference_id, start, end) = resolve_region(self.reference_ids.as_ref(), region)?;
+        self.eof.enforce()?;
         let chunks = self.index.query_chunks(reference_id, start, end);
         Ok(Query {
             reader: &mut self.reader,
@@ -586,8 +647,10 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error if reading the header to find the first record fails.
+    /// Returns an error if reading the header to find the first record fails, and
+    /// [`io::ErrorKind::UnexpectedEof`] as for [`read_header`](Self::read_header).
     pub async fn query_unmapped(&mut self) -> io::Result<Query<'_, R>> {
+        self.eof.check_async(self.reader.get_mut()).await?;
         let start = match self.index.last_placed_record_end() {
             Some(position) => position,
             None => {

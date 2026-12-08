@@ -155,7 +155,8 @@ impl<R: Read + Send + 'static> Reader<BgzfMtReader<R>> {
     ///
     /// Returns the first error from `f`, from reading or validating the input (including
     /// [`io::ErrorKind::InvalidData`] for a `block_size` above `i32::MAX`, the htslib limit),
-    /// from compressing, or from writing to `out`. Output written before the error is
+    /// from compressing, or from writing to `out`, and any error from spawning the writer thread
+    /// (then `out` holds only the header and is dropped). Output written before the error is
     /// incomplete.
     ///
     /// [`RecordEditor::write_framed_into`]: crate::RecordEditor::write_framed_into
@@ -212,7 +213,12 @@ impl<R: Read + Send + 'static> Reader<BgzfMtReader<R>> {
                     }
                     Ok(out)
                 })
-                .expect("failed to spawn the BAM writer thread");
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("failed to spawn the BAM writer thread: {e}"),
+                    )
+                })?;
 
             let read = self.par_batches(
                 pool,

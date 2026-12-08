@@ -513,7 +513,8 @@ fn zero_copy_par_reader_handles_mega_record_straddling_multiple_batches() {
     let bgzf = okazaki_bgzf::ReaderBuilder::new()
         .set_rayon_pool(Arc::clone(&pool))
         .set_blocks_per_batch(4) // Batches of at most 256 KiB.
-        .build_from_reader(Cursor::new(bam_bytes));
+        .build_from_reader(Cursor::new(bam_bytes))
+        .unwrap();
     let mut reader = Reader::from_decompressed(bgzf);
     reader.read_header().unwrap();
 

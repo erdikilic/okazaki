@@ -14,7 +14,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
-use okazaki_bgzf::Reader as BgzfReader;
+use okazaki_bgzf::{EofBlockStatus, Reader as BgzfReader};
 use okazaki_sam::{Header, ReferenceSequence};
 
 use crate::record::{Record, validate_record_bytes};
@@ -212,23 +212,92 @@ pub(crate) fn read_block_size_bufread<R: BufRead>(reader: &mut R) -> io::Result<
 ///
 /// Call [`read_header`](Self::read_header) once, then read records. Record reading methods
 /// require `R: BufRead`; [`read_record_unbuffered`] reads from a plain `Read` stream.
+///
+/// # The BGZF end-of-file marker block
+///
+/// A BAM file ends with an empty BGZF block, the end-of-file marker. As htslib does with the
+/// warning "EOF marker is absent", input that ends right after a complete block without the
+/// marker is read to its end; [`eof_block_missing`](Self::eof_block_missing) then returns
+/// `true`, since the file may have been cut short at a block boundary. To make such input an
+/// [`io::ErrorKind::UnexpectedEof`] error after its last record, call
+/// [`ReaderBuilder::set_require_eof_block`] or, for [`Reader::new`] and [`Reader::from_path`],
+/// `get_mut().set_require_eof_block(true)`. Input cut inside a block is an error in either mode.
 #[derive(Debug)]
 pub struct Reader<R> {
     inner: R,
+    eof_status: EofBlockStatus,
 }
 
 impl<R: Read> Reader<BgzfReader<R>> {
     /// Creates a BAM reader over BGZF-compressed input `inner`, decompressed on the calling
     /// thread.
     pub fn new(inner: R) -> Self {
-        Self::from_decompressed(BgzfReader::new(inner))
+        let bgzf = BgzfReader::new(inner);
+        let eof_status = bgzf.eof_block_status();
+        Self::with_eof_status(bgzf, eof_status)
     }
 }
 
 impl<R> Reader<R> {
     /// Creates a BAM reader over an already decompressed BAM byte stream `inner`.
+    ///
+    /// [`eof_block_missing`](Self::eof_block_missing) of this reader is always `false`; for a
+    /// BGZF reader passed as `inner`, ask it through [`get_ref`](Self::get_ref).
     pub fn from_decompressed(inner: R) -> Self {
-        Self { inner }
+        Self::with_eof_status(inner, EofBlockStatus::default())
+    }
+
+    /// Creates a BAM reader over a decompressed stream that reports a missing BGZF end-of-file
+    /// marker block through `eof_status`.
+    pub(crate) fn with_eof_status(inner: R, eof_status: EofBlockStatus) -> Self {
+        Self { inner, eof_status }
+    }
+
+    /// Returns `true` if the BGZF input has been read to its end and ended right after a block
+    /// holding data, without the end-of-file marker block.
+    ///
+    /// The records read are complete, but the file may have been cut short at a block boundary;
+    /// htslib warns "EOF marker is absent" for such a file. Returns `false` before the end of the
+    /// input is reached, for uncompressed input, in strict mode (where such input is an error),
+    /// and for a reader made with [`from_decompressed`](Self::from_decompressed).
+    ///
+    /// ```
+    /// use okazaki_bam::{Reader, Record, RecordBuilder, Writer};
+    /// use okazaki_sam::Header;
+    ///
+    /// let mut writer = Writer::new(Vec::new());
+    /// writer.write_header(&Header::new())?;
+    /// let record = RecordBuilder::new()
+    ///     .set_name("r1")
+    ///     .set_sequence("ACGT")
+    ///     .build()?;
+    /// writer.write_record(record.as_ref())?;
+    /// let mut bam = writer.finish()?;
+    /// bam.truncate(bam.len() - okazaki_bgzf::EOF_BLOCK.len());
+    ///
+    /// let mut reader = Reader::new(bam.as_slice());
+    /// reader.read_header()?;
+    /// let mut record = Record::default();
+    /// while reader.read_record(&mut record)? {}
+    /// assert!(reader.eof_block_missing());
+    ///
+    /// let mut strict = Reader::new(bam.as_slice());
+    /// strict.get_mut().set_require_eof_block(true);
+    /// strict.read_header()?;
+    /// assert!(strict.read_record(&mut record)?);
+    /// let err = strict.read_record(&mut record).unwrap_err();
+    /// assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof_status.eof_block_missing()
+    }
+
+    /// Returns a handle that reports what [`eof_block_missing`](Self::eof_block_missing) does,
+    /// and stays valid after this reader is moved or consumed, for example by
+    /// [`Reader::into_par_for_each_zero_copy`].
+    pub fn eof_block_status(&self) -> EofBlockStatus {
+        self.eof_status.clone()
     }
 
     /// Returns a shared reference to the underlying stream.

@@ -143,7 +143,7 @@ impl WriterBuilder {
                 BgzfWriterBuilder::new()
                     .set_worker_count(worker_count)
                     .set_compression_level(self.compression_level)
-                    .build_from_writer(writer),
+                    .build_from_writer(writer)?,
             ),
             None => AnyWriter::Single(BgzfWriter::with_level(writer, self.compression_level)),
         };

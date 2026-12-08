@@ -12,6 +12,58 @@ use okazaki_sam::{
 
 use crate::simd;
 
+/// Converts a lookup key into a [`Tag`].
+pub(crate) fn lookup_tag(key: impl sam::AsTag) -> io::Result<Tag> {
+    key.to_tag().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "aux tag key must be exactly 2 bytes",
+        )
+    })
+}
+
+/// Converts a key for a tag to be written into a [`Tag`] matching `[A-Za-z][A-Za-z0-9]`.
+pub(crate) fn write_tag(key: impl sam::AsTag) -> io::Result<Tag> {
+    let tag = lookup_tag(key)?;
+    if tag.is_valid() {
+        Ok(tag)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("aux tag {tag:?} does not match [A-Za-z][A-Za-z0-9]"),
+        ))
+    }
+}
+
+/// Returns the error for a present value of auxiliary `tag` that does not convert to `T`.
+fn type_mismatch<T>(tag: Tag, type_code: u8) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "aux tag {tag} has type {}, which does not convert to {}",
+            char::from(type_code),
+            std::any::type_name::<T>()
+        ),
+    )
+}
+
+/// Defines named accessors that call `tag` with a [`Tag`] constant.
+macro_rules! tag_accessors {
+    ($($(#[$doc:meta])* $name:ident -> $ty:ty = $tag:ident;)+) => {
+        $(
+            $(#[$doc])*
+            ///
+            /// # Errors
+            ///
+            /// As for [`tag`](Self::tag).
+            #[inline]
+            pub fn $name(&self) -> io::Result<Option<$ty>> {
+                self.tag(Tag::$tag)
+            }
+        )+
+    };
+}
+
 /// BAM record core header length in bytes (SAMv1 section 4.2).
 pub const FIXED_HEADER_LEN: usize = 32;
 
@@ -175,6 +227,61 @@ pub struct RecordRef<'a> {
 }
 
 impl<'a> RecordRef<'a> {
+    tag_accessors! {
+        // --- PacBio ---
+        /// PacBio predicted read accuracy (`rq` tag, `0.0..=1.0`).
+        pacbio_rq -> f32 = PB_READ_QUAL;
+        /// PacBio number of subread passes (`np` tag).
+        pacbio_np -> i32 = PB_NUM_PASSES;
+        /// PacBio average effective coverage (`ec` tag).
+        pacbio_ec -> f32 = PB_EFFECTIVE_COVERAGE;
+        /// PacBio ZMW hole number (`zm` tag).
+        pacbio_zm -> i32 = PB_ZMW;
+        /// PacBio barcode index pair (`bc` tag, `B:S`).
+        pacbio_bc -> Vec<u16> = PB_BARCODE;
+        /// PacBio barcode quality score (`bq` tag).
+        pacbio_bq -> i32 = PB_BARCODE_QUAL;
+        /// PacBio channel signal-to-noise ratios (`sn` tag, `B:f`).
+        pacbio_sn -> Vec<f32> = PB_SNR;
+        // --- ONT (Dorado / Guppy) ---
+        /// ONT mean read Q-score (`qs` tag). PacBio stores a coordinate in `qs`; see
+        /// [`Tag::ONT_MEAN_QSCORE`].
+        ont_qs -> f32 = ONT_MEAN_QSCORE;
+        /// ONT read duration in seconds (`du` tag).
+        ont_du -> f32 = ONT_DURATION;
+        /// ONT sequencing channel (`ch` tag).
+        ont_ch -> i32 = ONT_CHANNEL;
+        /// ONT read start timestamp (`st` tag).
+        ont_st -> &'a str = ONT_START_TIME;
+        /// ONT parent read ID (`pi` tag).
+        ont_pi -> &'a str = ONT_PARENT_ID;
+        /// ONT split offset in raw samples (`sp` tag).
+        ont_sp -> i64 = ONT_SPLIT_OFFSET;
+        /// ONT trimmed raw signal start samples (`ts` tag).
+        ont_ts -> i64 = ONT_TRIM_START;
+        /// ONT end of the basecalled signal interval in samples (`ns` tag).
+        ont_ns -> i64 = ONT_NUM_SAMPLES;
+        /// ONT move table (`mv` tag, `B:c`).
+        ont_mv -> Vec<i8> = ONT_MOVE_TABLE;
+        /// ONT estimated poly(A) tail length (`pt` tag).
+        ont_pt -> i32 = ONT_POLYA_TAIL;
+        /// ONT duplex flag (`dx` tag: `1` = duplex, `0` = simplex, `-1` = duplex parent).
+        ont_dx -> i8 = ONT_DUPLEX;
+        // --- Single-cell and UMI ---
+        /// Cell identifier (`CB` tag).
+        cell_barcode -> &'a str = CELL_BARCODE;
+        /// UMI bases, possibly corrected (`RX` tag).
+        umi_bases -> &'a str = UMI_BASES;
+        /// Phred+33 qualities of the UMI bases (`QX` tag).
+        umi_quality -> &'a str = UMI_QUALITY;
+        /// UMI bases as sequenced when `RX` holds corrected bases (`OX` tag).
+        original_umi_bases -> &'a str = ORIGINAL_UMI_BASES;
+        /// Molecular identifier (`MI` tag).
+        molecular_identifier -> &'a str = MOLECULAR_IDENTIFIER;
+        /// Corrected UMI written by 10x Genomics Cell Ranger (`UB` tag).
+        corrected_umi -> &'a str = CORRECTED_UMI;
+    }
+
     /// Validates `raw` and wraps it as a `RecordRef` without copying.
     ///
     /// # Errors
@@ -833,6 +940,62 @@ impl<'a> RecordRef<'a> {
         Ok(AuxIter::find_tag(self.raw_aux(), tag)?.map(|f| f.value))
     }
 
+    /// Returns the value of auxiliary `tag` converted to `T` (e.g. `rec.tag::<f32>("rq")?`), or
+    /// `Ok(None)` if the tag is absent. See [`sam::FromAuxValue`] for the types each Rust type
+    /// accepts. `okazaki_sam::Record::tag` has the same signature.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if the key is not 2 bytes long, and
+    /// [`io::ErrorKind::InvalidData`] if an auxiliary field up to and including `tag` is
+    /// malformed, or the tag is present but its value does not convert to `T` (a different type,
+    /// or an integer out of `T`'s range).
+    #[inline]
+    pub fn tag<T: sam::FromAuxValue<'a>>(&self, tag: impl sam::AsTag) -> io::Result<Option<T>> {
+        let tag = lookup_tag(tag)?;
+        match self.aux_get(tag)? {
+            None => Ok(None),
+            Some(value) => T::from_aux_value(value)
+                .map(Some)
+                .ok_or_else(|| type_mismatch::<T>(tag, value.type_code())),
+        }
+    }
+
+    /// Returns the borrowed value of auxiliary `tag` as stored, or `Ok(None)` if the tag is
+    /// absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if the key is not 2 bytes long, and
+    /// [`io::ErrorKind::InvalidData`] if auxiliary bytes up to `tag` are malformed.
+    #[inline]
+    pub fn tag_raw(&self, tag: impl sam::AsTag) -> io::Result<Option<AuxValue<'a>>> {
+        self.aux_get(lookup_tag(tag)?)
+    }
+
+    /// Evaluates a composable [`sam::TagPredicate`] directly over the raw BAM auxiliary bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if the predicate names a key that is not 2 bytes
+    /// long, and [`io::ErrorKind::InvalidData`] if the BAM auxiliary block is malformed.
+    #[inline]
+    pub fn matches_tag(&self, predicate: &sam::TagPredicate) -> io::Result<bool> {
+        predicate.matches_raw_bam_aux(self.raw_aux())
+    }
+
+    /// Returns a value whose `Display` output is this record as a SAM line, with reference
+    /// names taken from `header` (e.g. `println!("{}", rec.display(&header))`).
+    ///
+    /// The output equals [`FormatSam::format_sam_into`] without the trailing newline.
+    #[inline]
+    pub fn display<'h>(&self, header: &'h Header) -> SamLine<'a, 'h> {
+        SamLine {
+            record: *self,
+            header,
+        }
+    }
+
     /// Clones this borrowed view into an owned [`Record`].
     pub fn to_owned(&self) -> Record {
         Record(self.raw.to_vec())
@@ -1073,6 +1236,33 @@ impl fmt::Debug for RecordRef<'_> {
     }
 }
 
+/// Formats a BAM record as a SAM text line, with reference names from a header; returned by
+/// [`RecordRef::display`].
+///
+/// The line has no trailing newline. A record that cannot be formatted (a reference index missing
+/// from the header, or malformed CIGAR or auxiliary data) is shown as
+/// `<invalid BAM record: ...>` with the error.
+#[derive(Debug, Clone, Copy)]
+pub struct SamLine<'a, 'h> {
+    record: RecordRef<'a>,
+    header: &'h Header,
+}
+
+impl fmt::Display for SamLine<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut buf = Vec::new();
+        match self.record.format_sam_into(self.header, &mut buf) {
+            Ok(()) => {
+                if buf.last() == Some(&b'\n') {
+                    buf.pop();
+                }
+                f.write_str(&String::from_utf8_lossy(&buf))
+            },
+            Err(e) => write!(f, "<invalid BAM record: {e}>"),
+        }
+    }
+}
+
 /// Owned BAM v1 record holding the raw binary record bytes (without `block_size` prefix).
 ///
 /// The bytes are validated on construction. [`Record::default`] is a minimal unmapped
@@ -1123,6 +1313,55 @@ impl Record {
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// Returns the value of auxiliary `tag` converted to `T` (e.g. `rec.tag::<f32>("rq")?`), as
+    /// [`RecordRef::tag`] does.
+    ///
+    /// ```
+    /// use okazaki_bam::RecordBuilder;
+    ///
+    /// let rec = RecordBuilder::new()
+    ///     .set_name("r1")
+    ///     .set_tag("rq", 0.995_f32)
+    ///     .set_tag("RG", "grpA")
+    ///     .build()?;
+    /// assert_eq!(rec.tag::<f32>("rq")?, Some(0.995));
+    /// assert_eq!(rec.tag::<&str>("RG")?, Some("grpA"));
+    /// assert_eq!(rec.tag::<i64>("NM")?, None);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As for [`RecordRef::tag`].
+    #[inline]
+    pub fn tag<'s, T: sam::FromAuxValue<'s>>(
+        &'s self,
+        tag: impl sam::AsTag,
+    ) -> io::Result<Option<T>> {
+        self.as_ref().tag(tag)
+    }
+
+    /// Returns the borrowed value of auxiliary `tag` as stored, as [`RecordRef::tag_raw`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`RecordRef::tag_raw`].
+    #[inline]
+    pub fn tag_raw(&self, tag: impl sam::AsTag) -> io::Result<Option<AuxValue<'_>>> {
+        self.as_ref().tag_raw(tag)
+    }
+
+    /// Evaluates a tag predicate against this record's auxiliary fields, as
+    /// [`RecordRef::matches_tag`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`RecordRef::matches_tag`].
+    #[inline]
+    pub fn matches_tag(&self, predicate: &sam::TagPredicate) -> io::Result<bool> {
+        self.as_ref().matches_tag(predicate)
     }
 
     /// Overwrites this record with [`Record::default`] contents, reusing its buffer.

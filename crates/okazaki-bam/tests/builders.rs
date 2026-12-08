@@ -76,20 +76,29 @@ fn builders_write_and_read_paths() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// As htslib (which warns), a BAM file without the BGZF end-of-file marker block is read by
+/// default and the BGZF reader reports it; `set_require_eof_block(true)` makes it an error.
 #[test]
-fn reader_builder_can_accept_a_missing_eof_block() {
+fn reader_builder_reads_and_reports_a_missing_eof_block() {
     let bam = write(WriterBuilder::new(), 100);
     let cut = bam[..bam.len() - EOF_BLOCK.len()].to_vec();
 
-    let strict = ReaderBuilder::new().build_from_reader(Cursor::new(cut.clone()));
+    let strict = ReaderBuilder::new()
+        .set_require_eof_block(true)
+        .build_from_reader(Cursor::new(cut.clone()))
+        .unwrap();
     assert_eq!(
         count(strict).unwrap_err().kind(),
         io::ErrorKind::UnexpectedEof
     );
-    let lenient = ReaderBuilder::new()
-        .set_require_eof_block(false)
-        .build_from_reader(Cursor::new(cut));
-    assert_eq!(count(lenient).unwrap(), 100);
+    for (input, missing) in [(cut, true), (bam, false)] {
+        let reader = ReaderBuilder::new()
+            .build_from_reader(Cursor::new(input))
+            .unwrap();
+        let status = reader.get_ref().eof_block_status();
+        assert_eq!(count(reader).unwrap(), 100);
+        assert_eq!(status.eof_block_missing(), missing);
+    }
 }
 
 #[test]
@@ -103,7 +112,8 @@ fn reader_builder_runs_on_the_given_pool() {
     );
     let reader = ReaderBuilder::new()
         .set_rayon_pool(Arc::clone(&pool))
-        .build_from_reader(Cursor::new(bam));
+        .build_from_reader(Cursor::new(bam))
+        .unwrap();
     assert!(
         reader
             .get_ref()

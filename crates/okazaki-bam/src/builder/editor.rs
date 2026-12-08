@@ -6,20 +6,23 @@ use std::collections::HashSet;
 use std::io;
 
 use okazaki_sam::aux::scan_field_bounds;
-use okazaki_sam::{AuxValueBuf, CigarOp, Flags, Tag};
+use okazaki_sam::{AsTag, AuxValueBuf, CigarOp, Flags, IntoAuxValue, Tag};
 
 use super::clip::ClipMode;
 use super::{bam_i32, reference_index};
-use crate::record::{Record, RecordRef, UNMAPPED_BIN, reg2bin};
+use crate::record::{Record, RecordRef, UNMAPPED_BIN, lookup_tag, reg2bin, write_tag};
 use crate::simd;
 
-/// An edit operation applied to a single auxiliary tag by [`RecordEditor`].
+/// An auxiliary field edit of [`RecordEditor`], stored with the tag it names.
 #[derive(Debug, Clone)]
 enum EditOp {
-    /// Remove this tag if present.
+    /// Remove every field with this tag.
     Remove,
-    /// Replace in place if present, or append if absent.
+    /// Replace the first field with this tag in place, or append it if absent.
     Set(AuxValueBuf),
+    /// Rename the first field with this tag in place, without decoding its payload, and remove
+    /// any other field with the new tag.
+    Rename(Tag),
     /// Keep elements `[elem_start, elem_end)` of a `B` array field, copied from the source
     /// bytes without decoding.
     SliceArray {
@@ -28,7 +31,12 @@ enum EditOp {
         /// Index one past the last element kept (exclusive).
         elem_end: usize,
     },
+    /// Keep only the fields whose tag is in the list; the tag stored with this edit is unused.
+    Retain(Box<[Tag]>),
 }
+
+/// Placeholder tag stored with [`EditOp::Retain`], which names no single tag.
+const RETAIN_TAG: Tag = Tag::new(0, 0);
 
 /// Inline storage for up to 4 auxiliary tag edits, spilling additional edits to the heap.
 #[derive(Debug)]
@@ -88,28 +96,25 @@ impl SmallEdits {
     }
 
     #[inline]
-    fn rposition_tag(&self, tag: Tag) -> Option<usize> {
-        let inline_len = usize::from(self.inline_len);
-        if let Some(pos) = self.overflow.iter().rposition(|(t, _)| *t == tag) {
-            return Some(inline_len + pos);
-        }
-        (0..inline_len)
-            .rev()
-            .find(|&idx| self.inline[idx].as_ref().unwrap().0 == tag)
+    fn position_tag(&self, tag: Tag) -> Option<usize> {
+        self.iter().position(|(t, _)| *t == tag)
     }
 
-    #[inline]
-    fn has_later_tag(&self, after_idx: usize, tag: Tag) -> bool {
-        let inline_len = usize::from(self.inline_len);
-        let inline_start = (after_idx + 1).min(inline_len);
-        if self.inline[inline_start..inline_len]
-            .iter()
-            .any(|slot| slot.as_ref().unwrap().0 == tag)
-        {
-            return true;
+    /// Returns `true` if every edit is a set, removal or array slice and no two edits name the
+    /// same tag. Applying such edits field by field gives the same result as applying them in
+    /// order, so the source fields can be copied in one pass without a plan.
+    fn is_independent(&self) -> bool {
+        let n = self.len();
+        for i in 0..n {
+            let (tag, op) = self.get(i);
+            if matches!(op, EditOp::Rename(_) | EditOp::Retain(_)) {
+                return false;
+            }
+            if (i + 1..n).any(|j| self.get(j).0 == *tag) {
+                return false;
+            }
         }
-        let ov_start = (after_idx + 1).saturating_sub(inline_len);
-        self.overflow[ov_start..].iter().any(|(t, _)| *t == tag)
+        true
     }
 }
 
@@ -134,9 +139,15 @@ impl SmallEdits {
 /// tags) unchanged. When a new CIGAR or SEQ is set, a non-empty CIGAR must consume as many read
 /// bases as SEQ has.
 ///
-/// When several edits name the same tag, the last one applies. A `Set` for a tag already in the
-/// record replaces it at its original position; otherwise the field is appended after the
-/// existing auxiliary fields, once.
+/// Auxiliary edits apply in the order they are called, as the same calls on an
+/// `okazaki_sam::Record` would: [`set_tag`](Self::set_tag) replaces the first field with its tag
+/// in place or appends the field, [`rename_tag`](Self::rename_tag) renames the first field with
+/// its tag in place and removes any other field with the new name (and does nothing if the
+/// field is absent), [`remove_tag`](Self::remove_tag) and [`strip_tags`](Self::strip_tags)
+/// remove fields, and [`retain_tags`](Self::retain_tags) keeps only the listed tags of the fields
+/// present at that point. The typed tag methods are chainable: a key or value that cannot be
+/// written is reported by [`build`](Self::build), [`encode_body_into`](Self::encode_body_into) or
+/// [`write_framed_into`](Self::write_framed_into).
 #[derive(Debug)]
 pub struct RecordEditor<'a> {
     pub(super) src: RecordRef<'a>,
@@ -147,6 +158,8 @@ pub struct RecordEditor<'a> {
     pub(super) clip_end: Option<(u32, ClipMode)>,
     core: CoreEdits<'a>,
     edits: SmallEdits,
+    /// First error from a typed tag method, returned when encoding.
+    error: Option<io::Error>,
     strict: bool,
     recomputed_md_nm: bool,
 }
@@ -180,6 +193,7 @@ impl<'a> RecordEditor<'a> {
             clip_end: None,
             core: CoreEdits::default(),
             edits: SmallEdits::new(),
+            error: None,
             strict: false,
             recomputed_md_nm: false,
         }
@@ -349,22 +363,99 @@ impl<'a> RecordEditor<'a> {
         self
     }
 
-    /// Replaces `tag` in place (or appends it if absent).
+    /// Replaces the first field with `tag` in place and removes any later copy (or appends the
+    /// field if absent), without checking the tag or the value; [`set_tag`](Self::set_tag)
+    /// checks both.
     #[must_use]
     pub fn set_aux(mut self, tag: Tag, value: AuxValueBuf) -> Self {
         self.edits.push((tag, EditOp::Set(value)));
         self
     }
 
-    /// Removes `tag` if present.
+    /// Removes every field with `tag`.
     #[must_use]
     pub fn remove_aux(mut self, tag: Tag) -> Self {
         self.edits.push((tag, EditOp::Remove));
         self
     }
 
+    /// Records the first error of a typed tag method.
+    fn fail(mut self, error: io::Error) -> Self {
+        self.error.get_or_insert(error);
+        self
+    }
+
+    /// Sets auxiliary `tag` to a typed value (e.g. `.set_tag("rq", 0.995)`), replacing the first
+    /// field with `tag` in place and removing any later copy, or appending the field. See
+    /// [`IntoAuxValue`] for the SAM type each Rust type is written as.
+    ///
+    /// A `tag` that does not match `[A-Za-z][A-Za-z0-9]` or a value that cannot be stored (see
+    /// [`IntoAuxValue::into_aux_value`]) makes encoding fail with
+    /// [`io::ErrorKind::InvalidInput`].
+    #[must_use]
+    pub fn set_tag(self, tag: impl AsTag, value: impl IntoAuxValue) -> Self {
+        match write_tag(tag).and_then(|tag| Ok((tag, value.into_aux_value()?))) {
+            Ok((tag, value)) => self.set_aux(tag, value),
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Removes every field with `tag`. A key that is not 2 bytes long makes encoding fail with
+    /// [`io::ErrorKind::InvalidInput`].
+    #[must_use]
+    pub fn remove_tag(self, tag: impl AsTag) -> Self {
+        match lookup_tag(tag) {
+            Ok(tag) => self.remove_aux(tag),
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Removes every field whose tag is in `drop` (for example `Tag::PB_KINETICS`). A key that
+    /// is not 2 bytes long makes encoding fail with [`io::ErrorKind::InvalidInput`].
+    #[must_use]
+    pub fn strip_tags<K: AsTag>(mut self, drop: impl IntoIterator<Item = K>) -> Self {
+        for key in drop {
+            self = self.remove_tag(key);
+        }
+        self
+    }
+
+    /// Keeps only the fields whose tag is in `keep`, among the fields present after the edits
+    /// made before this call; fields set by later edits are kept. A key that is not 2 bytes
+    /// long makes encoding fail with [`io::ErrorKind::InvalidInput`].
+    #[must_use]
+    pub fn retain_tags<K: AsTag>(mut self, keep: impl IntoIterator<Item = K>) -> Self {
+        let mut tags = Vec::new();
+        for key in keep {
+            match lookup_tag(key) {
+                Ok(tag) => tags.push(tag),
+                Err(e) => return self.fail(e),
+            }
+        }
+        self.edits
+            .push((RETAIN_TAG, EditOp::Retain(tags.into_boxed_slice())));
+        self
+    }
+
+    /// Renames the first field with tag `from` to `to` without decoding its payload, removing any
+    /// other field with tag `to`. Does nothing if `from` is absent at that point.
+    ///
+    /// A `from` key that is not 2 bytes long or a `to` that does not match
+    /// `[A-Za-z][A-Za-z0-9]` makes encoding fail with [`io::ErrorKind::InvalidInput`].
+    #[must_use]
+    pub fn rename_tag(mut self, from: impl AsTag, to: impl AsTag) -> Self {
+        match lookup_tag(from).and_then(|from| Ok((from, write_tag(to)?))) {
+            Ok((from, to)) => {
+                self.edits.push((from, EditOp::Rename(to)));
+                self
+            },
+            Err(e) => self.fail(e),
+        }
+    }
+
     /// Keeps elements `[elem_start, elem_end)` of the `B` array field `tag`, copying them from the
-    /// source bytes without decoding. Has no effect if the tag is absent.
+    /// source bytes without decoding. Has no effect if the tag is absent; only the first copy of
+    /// a repeated tag is sliced.
     #[must_use]
     pub fn slice_aux_array(mut self, tag: Tag, elem_start: usize, elem_end: usize) -> Self {
         self.edits.push((
@@ -492,7 +583,10 @@ impl<'a> RecordEditor<'a> {
         res
     }
 
-    fn encode_body_inner(self, dst: &mut Vec<u8>) -> io::Result<()> {
+    fn encode_body_inner(mut self, dst: &mut Vec<u8>) -> io::Result<()> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
         let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg.to_owned());
         if self.recomputed_md_nm && self.has_alignment_edits() {
             return Err(invalid(
@@ -734,12 +828,21 @@ impl<'a> RecordEditor<'a> {
             },
         }
 
-        // Without tag edits the auxiliary data is copied verbatim.
+        // Without tag edits, the auxiliary data is copied verbatim.
         if self.edits.is_empty() {
             dst.extend_from_slice(aux);
             return Ok(());
         }
+        if self.edits.is_independent() {
+            self.encode_independent_aux_edits(aux, dst)
+        } else {
+            self.encode_planned_aux_edits(aux, dst)
+        }
+    }
 
+    /// Applies edits that name distinct tags and neither rename nor retain fields, copying the
+    /// unedited fields in runs.
+    fn encode_independent_aux_edits(&self, aux: &[u8], dst: &mut Vec<u8>) -> io::Result<()> {
         // Edits applied in place: a bitmask for the first 64 edits, a vector for the rest.
         let mut consumed_mask: u64 = 0;
         let mut consumed_extra: Vec<bool> = if self.edits.len() > 64 {
@@ -753,15 +856,23 @@ impl<'a> RecordEditor<'a> {
         while pos < aux.len() {
             let (tag_bytes, field_end, ty) = scan_field_bounds(aux, pos)?;
             let tag = Tag::from(tag_bytes);
-            if let Some(idx) = self.edits.rposition_tag(tag) {
+            if let Some(idx) = self.edits.position_tag(tag) {
                 dst.extend_from_slice(&aux[run_start..pos]);
                 run_start = field_end;
-                if idx < 64 {
+                let later_copy = if idx < 64 {
+                    let seen = consumed_mask & (1u64 << idx) != 0;
                     consumed_mask |= 1u64 << idx;
+                    seen
                 } else {
-                    consumed_extra[idx] = true;
-                }
+                    std::mem::replace(&mut consumed_extra[idx], true)
+                };
                 match &self.edits.get(idx).1 {
+                    // A later copy of a tag keeps its value under a slice and is dropped under a
+                    // set, as the planned path does.
+                    EditOp::SliceArray { .. } if later_copy => {
+                        dst.extend_from_slice(&aux[pos..field_end]);
+                    },
+                    EditOp::Set(_) if later_copy => {},
                     EditOp::Remove => {},
                     EditOp::Set(val) => val.encode_bam(tag, dst)?,
                     EditOp::SliceArray {
@@ -769,31 +880,22 @@ impl<'a> RecordEditor<'a> {
                         elem_end,
                     } => {
                         if ty != b'B' {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "SliceArray applied to non-array aux tag",
-                            ));
+                            return Err(slice_non_array());
                         }
-                        let sub = okazaki_sam::ArraySubtype::from_byte(aux[pos + 3]).unwrap();
-                        let count = u32::from_le_bytes([
-                            aux[pos + 4],
-                            aux[pos + 5],
-                            aux[pos + 6],
-                            aux[pos + 7],
-                        ]) as usize;
-                        if *elem_start > *elem_end || *elem_end > count {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "SliceArray bounds exceed source array length",
-                            ));
-                        }
-                        let elem_size = sub.elem_size();
-                        let new_count = (*elem_end - *elem_start) as u32;
-                        dst.extend_from_slice(&aux[pos..pos + 4]);
-                        dst.extend_from_slice(&new_count.to_le_bytes());
-                        let data_start = pos + 8 + elem_start * elem_size;
-                        let data_end = pos + 8 + elem_end * elem_size;
-                        dst.extend_from_slice(&aux[data_start..data_end]);
+                        let (data_start, data_end) =
+                            source_slice_bounds(aux, pos, *elem_start, *elem_end)?;
+                        write_source_slice(
+                            tag,
+                            aux,
+                            pos,
+                            data_start,
+                            data_end,
+                            *elem_end - *elem_start,
+                            dst,
+                        );
+                    },
+                    EditOp::Rename(_) | EditOp::Retain(_) => {
+                        unreachable!("independent edits neither rename nor retain")
                     },
                 }
             }
@@ -801,23 +903,210 @@ impl<'a> RecordEditor<'a> {
         }
         dst.extend_from_slice(&aux[run_start..]);
 
-        // Append any `Set` edits for tags not originally present in the input record. Only the
-        // last edit for a tag applies, so a `Set` followed by another edit of its tag is skipped.
+        // Append the `Set` edits for tags that were not in the record.
         for (idx, (tag, op)) in self.edits.iter().enumerate() {
             let was_consumed = if idx < 64 {
                 (consumed_mask & (1u64 << idx)) != 0
             } else {
                 consumed_extra[idx]
             };
-            if !was_consumed
-                && let EditOp::Set(val) = op
-                && !self.edits.has_later_tag(idx, *tag)
-            {
+            if !was_consumed && let EditOp::Set(val) = op {
                 val.encode_bam(*tag, dst)?;
             }
         }
         Ok(())
     }
+
+    /// Applies the edits in order to a list of the source fields, then encodes the list.
+    fn encode_planned_aux_edits(&self, aux: &[u8], dst: &mut Vec<u8>) -> io::Result<()> {
+        /// Payload of one output field.
+        enum Payload<'v> {
+            /// The source field at `aux[start..end]`, written under the entry's tag.
+            Source { start: usize, end: usize },
+            /// Elements of the source `B` field at `aux[field..]`, whose data bytes are
+            /// `aux[data_start..data_end]`.
+            SourceSlice {
+                field: usize,
+                data_start: usize,
+                data_end: usize,
+                count: usize,
+            },
+            /// A value set by an edit.
+            Set(&'v AuxValueBuf),
+            /// A sliced copy of a value set by an edit.
+            Owned(AuxValueBuf),
+        }
+
+        let mut fields: Vec<(Tag, Payload<'_>)> = Vec::new();
+        let mut pos = 0usize;
+        while pos < aux.len() {
+            let (tag_bytes, field_end, _) = scan_field_bounds(aux, pos)?;
+            fields.push((
+                Tag::from(tag_bytes),
+                Payload::Source {
+                    start: pos,
+                    end: field_end,
+                },
+            ));
+            pos = field_end;
+        }
+
+        for (tag, op) in self.edits.iter() {
+            let tag = *tag;
+            let first = fields.iter().position(|(t, _)| *t == tag);
+            match op {
+                EditOp::Remove => fields.retain(|(t, _)| *t != tag),
+                EditOp::Set(val) => match first {
+                    Some(i) => {
+                        fields[i].1 = Payload::Set(val);
+                        let mut idx = 0;
+                        fields.retain(|(t, _)| {
+                            let keep = idx <= i || *t != tag;
+                            idx += 1;
+                            keep
+                        });
+                    },
+                    None => fields.push((tag, Payload::Set(val))),
+                },
+                EditOp::Rename(to) => {
+                    if let Some(i) = first
+                        && tag != *to
+                    {
+                        fields[i].0 = *to;
+                        let mut idx = 0;
+                        fields.retain(|(t, _)| {
+                            let keep = idx == i || *t != *to;
+                            idx += 1;
+                            keep
+                        });
+                    }
+                },
+                EditOp::Retain(keep) => fields.retain(|(t, _)| keep.contains(t)),
+                EditOp::SliceArray {
+                    elem_start,
+                    elem_end,
+                } => {
+                    let Some(i) = first else { continue };
+                    let (elem_start, elem_end) = (*elem_start, *elem_end);
+                    let sliced = match &fields[i].1 {
+                        Payload::Source { start, .. } => {
+                            if aux[start + 2] != b'B' {
+                                return Err(slice_non_array());
+                            }
+                            let (data_start, data_end) =
+                                source_slice_bounds(aux, *start, elem_start, elem_end)?;
+                            Payload::SourceSlice {
+                                field: *start,
+                                data_start,
+                                data_end,
+                                count: elem_end - elem_start,
+                            }
+                        },
+                        Payload::SourceSlice {
+                            field,
+                            data_start,
+                            count,
+                            ..
+                        } => {
+                            if elem_start > elem_end || elem_end > *count {
+                                return Err(slice_out_of_range());
+                            }
+                            let size = okazaki_sam::ArraySubtype::from_byte(aux[field + 3])
+                                .map_or(1, okazaki_sam::ArraySubtype::elem_size);
+                            Payload::SourceSlice {
+                                field: *field,
+                                data_start: data_start + elem_start * size,
+                                data_end: data_start + elem_end * size,
+                                count: elem_end - elem_start,
+                            }
+                        },
+                        Payload::Set(val) => {
+                            Payload::Owned(slice_value(val, elem_start, elem_end)?)
+                        },
+                        Payload::Owned(val) => {
+                            Payload::Owned(slice_value(val, elem_start, elem_end)?)
+                        },
+                    };
+                    fields[i].1 = sliced;
+                },
+            }
+        }
+
+        for (tag, payload) in &fields {
+            match payload {
+                Payload::Source { start, end } => {
+                    dst.extend_from_slice(tag.as_bytes());
+                    dst.extend_from_slice(&aux[start + 2..*end]);
+                },
+                Payload::SourceSlice {
+                    field,
+                    data_start,
+                    data_end,
+                    count,
+                } => write_source_slice(*tag, aux, *field, *data_start, *data_end, *count, dst),
+                Payload::Set(val) => val.encode_bam(*tag, dst)?,
+                Payload::Owned(val) => val.encode_bam(*tag, dst)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn slice_non_array() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "SliceArray applied to non-array aux tag",
+    )
+}
+
+fn slice_out_of_range() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "SliceArray bounds exceed source array length",
+    )
+}
+
+/// Returns the byte range of elements `[elem_start, elem_end)` of the `B` field at `aux[pos..]`.
+fn source_slice_bounds(
+    aux: &[u8],
+    pos: usize,
+    elem_start: usize,
+    elem_end: usize,
+) -> io::Result<(usize, usize)> {
+    let sub = okazaki_sam::ArraySubtype::from_byte(aux[pos + 3])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid BAM B array subtype"))?;
+    let count =
+        u32::from_le_bytes([aux[pos + 4], aux[pos + 5], aux[pos + 6], aux[pos + 7]]) as usize;
+    if elem_start > elem_end || elem_end > count {
+        return Err(slice_out_of_range());
+    }
+    let size = sub.elem_size();
+    Ok((pos + 8 + elem_start * size, pos + 8 + elem_end * size))
+}
+
+/// Writes a `B` field named `tag` holding `count` elements copied from `aux[data_start..data_end]`
+/// of the source field at `aux[field..]`.
+fn write_source_slice(
+    tag: Tag,
+    aux: &[u8],
+    field: usize,
+    data_start: usize,
+    data_end: usize,
+    count: usize,
+    dst: &mut Vec<u8>,
+) {
+    dst.extend_from_slice(tag.as_bytes());
+    dst.extend_from_slice(&aux[field + 2..field + 4]);
+    dst.extend_from_slice(&(count as u32).to_le_bytes());
+    dst.extend_from_slice(&aux[data_start..data_end]);
+}
+
+/// Slices an owned `B` array value set by an earlier edit.
+fn slice_value(val: &AuxValueBuf, elem_start: usize, elem_end: usize) -> io::Result<AuxValueBuf> {
+    let arr = val.as_array().ok_or_else(slice_non_array)?;
+    arr.slice(elem_start..elem_end)
+        .map(AuxValueBuf::Array)
+        .ok_or_else(slice_out_of_range)
 }
 
 /// Validates strict SAM/BAM invariants on the encoded record produced by [`RecordEditor`].

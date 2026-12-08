@@ -76,7 +76,11 @@ fn reader(
     if let Some(s) = scanner {
         builder = builder.set_batch_scanner(s);
     }
-    let mut r = Reader::from_decompressed(builder.build_from_reader(Cursor::new(bytes.to_vec())));
+    let mut r = Reader::from_decompressed(
+        builder
+            .build_from_reader(Cursor::new(bytes.to_vec()))
+            .unwrap(),
+    );
     r.read_header().unwrap();
     r
 }
@@ -174,7 +178,8 @@ fn visit_file(path: &std::path::Path, builder: &ReaderBuilder, pool: &rayon::Thr
     let open = || {
         let r = builder
             .clone()
-            .build_from_reader(std::fs::File::open(path).unwrap());
+            .build_from_reader(std::fs::File::open(path).unwrap())
+            .unwrap();
         Reader::from_decompressed(r)
     };
     let mut r = open();

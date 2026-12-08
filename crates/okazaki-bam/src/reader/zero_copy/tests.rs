@@ -33,8 +33,11 @@ fn split_all(bgzf: &[u8], blocks_per_batch: usize, mode: Mode) -> Outcome {
     if matches!(mode, Mode::Builder) {
         builder = builder.set_batch_scanner(Arc::new(spec_walk));
     }
-    let mut reader =
-        Reader::from_decompressed(builder.build_from_reader(Cursor::new(bgzf.to_vec())));
+    let mut reader = Reader::from_decompressed(
+        builder
+            .build_from_reader(Cursor::new(bgzf.to_vec()))
+            .unwrap(),
+    );
     reader.read_header().unwrap();
     let (mut bgzf, rem) = reader.into_inner().into_batch_reader_with_remainder();
     let use_marks = match mode {
@@ -376,8 +379,11 @@ fn corrupt_block_size_is_bounded_by_max_seam_bytes() {
         if matches!(mode, Mode::Builder) {
             builder = builder.set_batch_scanner(Arc::new(spec_walk));
         }
-        let mut reader =
-            Reader::from_decompressed(builder.build_from_reader(Cursor::new(bgzf.clone())));
+        let mut reader = Reader::from_decompressed(
+            builder
+                .build_from_reader(Cursor::new(bgzf.clone()))
+                .unwrap(),
+        );
         reader.read_header().unwrap();
         let (mut bgzf_r, rem) = reader.into_inner().into_batch_reader_with_remainder();
         let use_marks = match mode {

@@ -77,13 +77,19 @@ fn strict_mode_rejects_duplicate_aux_tags_and_rolls_back_dst() -> io::Result<()>
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert_eq!(dst, b"prefix");
 
-    // Strict mode also rejects when editing the duplicate tag (both occurrences replaced).
-    let err2 = RecordEditor::new(dup.as_ref())
+    // Setting the duplicate tag replaces the first copy and drops the second, so strict mode
+    // accepts the output.
+    let set = RecordEditor::new(dup.as_ref())
         .set_strict(true)
         .set_aux(Tag::EDIT_DISTANCE, AuxValueBuf::UInt8(2))
-        .build()
-        .unwrap_err();
-    assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+        .build()?;
+    let nm: Vec<_> = set
+        .as_ref()
+        .aux_iter()
+        .filter_map(|f| f.ok().filter(|f| f.tag == Tag::EDIT_DISTANCE))
+        .map(|f| f.value.to_owned_buf())
+        .collect();
+    assert_eq!(nm, [AuxValueBuf::UInt8(2)]);
 
     // Removing the duplicate tag makes the output clean and accepted by strict mode.
     let cleaned = RecordEditor::new(dup.as_ref())

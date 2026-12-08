@@ -37,6 +37,13 @@
 //!   several regions ([`IndexedReader::query_regions`], [`MultiQuery`]), and read the unplaced
 //!   unmapped records. CSI indexes support references longer than `2^29` bases; the CSI type comes
 //!   from `okazaki-csi`. [`WriterBuilder::set_index_format`] builds either index while writing.
+//! - [`open`]: opens a BAM file and reads its header in one call.
+//! - [`ubam`]: unaligned BAM workflows matching samtools: BAM to FASTQ ([`bam_to_fastq`], `samtools
+//!   fastq`), FASTQ to uBAM ([`fastq_to_ubam`], `samtools import`), copying uBAM tags onto aligned
+//!   records ([`copy_tags`]), and splitting by read group or tag ([`split_by_tag`], `samtools
+//!   split`), each with a builder.
+//! - [`RecordFilter`]: selection by flags and MAPQ as `samtools view -f/-F/-q`, used by
+//!   [`IndexedReader::count`].
 //! - [`md_nm`] and [`compute_md_nm`]: `MD`/`NM` auxiliary tag computation against a reference.
 //! - [`pileup`], [`Pileup`], and [`per_base_depth`]: streaming coordinate-sorted pileup and
 //!   difference-array per-base coverage calculation.
@@ -177,7 +184,8 @@
 //! ## Share one thread pool
 //!
 //! With [`ReaderBuilder::set_rayon_pool`], BGZF inflation and the parallel callbacks run on the
-//! caller's pool, and no other threads are started apart from one I/O thread.
+//! caller's pool; regular files read on the pool with positioned reads (no extra I/O thread),
+//! while streaming inputs use one background I/O thread.
 //! [`Reader::into_par_for_each_zero_copy_on_pool`] and the other `*_on_pool` methods take the
 //! pool explicitly instead.
 //!
@@ -423,36 +431,57 @@
 //!
 //! # Feature flags
 //!
+//! - `libdeflate` (default): BGZF compression and decompression with the libdeflate C library
+//!   (compression levels 0 to 12).
+//! - `zlib-rs`: BGZF compression and decompression with the pure-Rust `zlib-rs` codec (levels 0 to
+//!   9), used when `libdeflate` is disabled. With `default-features = false`, enable `libdeflate`
+//!   or `zlib-rs`; without either the build fails with an error naming both.
+//! - `serde`: derives `serde::Serialize` and `serde::Deserialize` on [`IdxStats`],
+//!   [`ContigIdxStats`], [`FastqCounts`](ubam::FastqCounts), [`ImportCounts`](ubam::ImportCounts)
+//!   and [`CopyTagsCounts`](ubam::CopyTagsCounts), and enables the `serde` features of
+//!   `okazaki-core` and `okazaki-sam`.
 //! - `async`: enables the `async` module, an asynchronous BAM reader, writer and indexed reader on
-//!   Tokio.
+//!   Tokio. Not supported on `wasm32`.
+//! - `fastq` (default): enables [`fastq_to_ubam`] and [`ubam::FastqToUbam`], which read FASTQ
+//!   through `okazaki-fastq`; without it that crate is not built.
+//! - `zstd`: lets [`fastq_to_ubam`] read Zstandard-compressed FASTQ; implies `fastq`.
 //!
-//! The crate depends on `okazaki-bgzf` with its default features, so BGZF data is compressed and
-//! decompressed with libdeflate.
+//! The multithreaded reader and writer and the parallel record processing always use Rayon and
+//! the `rayon` feature of `okazaki-bgzf`.
 
 #[cfg(feature = "async")]
 pub mod r#async;
 pub mod bai;
 pub mod builder;
 pub mod csi;
+mod eof;
+mod filter;
 mod index;
 mod indexed_reader;
 pub mod md_nm;
+mod open;
 pub mod pileup;
 pub mod reader;
 pub mod record;
 pub mod simd;
+pub mod ubam;
 pub mod writer;
 
 pub use builder::{ClipMode, RecordBuilder, RecordEditor};
-pub use indexed_reader::{IndexedReader, MultiQuery, Query};
+pub use filter::RecordFilter;
+pub use indexed_reader::{ContigIdxStats, IdxStats, IndexedReader, MultiQuery, Query};
 pub use md_nm::compute_md_nm;
 pub use okazaki_core::Region;
 pub use okazaki_csi::BinningIndex;
 pub use okazaki_sam::base_mods;
+pub use open::{AnyReader, open};
 pub use pileup::{Pileup, PileupColumn, PileupConfig, PileupEntry, per_base_depth};
 pub use rayon;
 pub use reader::{
     BatchIter, Reader, ReaderBuilder, RecordBatch, Records, ZeroCopyBatch, read_header,
 };
-pub use record::{CigarOps, Record, RecordRef, UNMAPPED_BIN, reg2bin};
+pub use record::{CigarOps, Record, RecordRef, SamLine, UNMAPPED_BIN, reg2bin};
+#[cfg(feature = "fastq")]
+pub use ubam::fastq_to_ubam;
+pub use ubam::{bam_to_fastq, bam_to_fastq_paired, copy_tags, split_by_read_group, split_by_tag};
 pub use writer::{Index, IndexFormat, Writer, WriterBuilder, write_header};

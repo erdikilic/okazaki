@@ -164,3 +164,35 @@ async fn rejects_invalid_record() {
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_reader_reports_and_enforces_missing_eof_block() {
+    let header = header();
+    let full = make_bam(&header, &records(3));
+    let truncated = full[..full.len() - okazaki_bgzf::EOF_BLOCK.len()].to_vec();
+
+    let mut lenient = AsyncReader::new(truncated.as_slice());
+    let status = lenient.eof_block_status();
+    lenient.read_header().await.unwrap();
+    let mut rec = Record::default();
+    let mut count = 0;
+    while lenient.read_record(&mut rec).await.unwrap() {
+        count += 1;
+    }
+    assert_eq!(count, 3);
+    assert!(lenient.eof_block_missing());
+    assert!(status.eof_block_missing());
+
+    let mut strict = AsyncReader::new(truncated.as_slice());
+    strict.set_require_eof_block(true);
+    strict.read_header().await.unwrap();
+    let mut rec = Record::default();
+    let err = loop {
+        match strict.read_record(&mut rec).await {
+            Ok(true) => {},
+            Ok(false) => panic!("expected UnexpectedEof"),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+}

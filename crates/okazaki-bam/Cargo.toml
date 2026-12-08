@@ -13,15 +13,23 @@ keywords = ["bioinformatics", "bam", "bai", "csi", "alignment"]
 categories = ["science::bioinformatics", "parser-implementations"]
 
 [features]
+default = ["libdeflate", "fastq"]
+libdeflate = ["okazaki-bgzf/libdeflate", "okazaki-csi/libdeflate", "okazaki-fastq?/libdeflate"]
+zlib-rs = ["okazaki-bgzf/zlib-rs", "okazaki-csi/zlib-rs", "okazaki-fastq?/zlib-rs"]
+fastq = ["dep:okazaki-fastq"]
+zstd = ["fastq", "okazaki-fastq/zstd"]
+serde = ["dep:serde", "okazaki-core/serde", "okazaki-sam/serde"]
 async = ["dep:tokio", "okazaki-bgzf/async"]
 
 [dependencies]
-okazaki-bgzf.workspace = true
+okazaki-bgzf = { workspace = true, features = ["rayon"] }
 okazaki-core.workspace = true
 okazaki-csi.workspace = true
+okazaki-fastq = { workspace = true, optional = true }
 okazaki-sam.workspace = true
 crossbeam-channel.workspace = true
 rayon.workspace = true
+serde = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["fs", "io-util"] }
 
 [dev-dependencies]

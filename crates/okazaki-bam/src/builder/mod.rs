@@ -5,7 +5,7 @@ use std::io;
 
 use okazaki_sam::{self as sam, AuxArrayBuf, AuxValueBuf, CigarKind, CigarOp, Flags, Header, Tag};
 
-use crate::record::{Record, RecordRef, UNMAPPED_BIN, reg2bin};
+use crate::record::{Record, RecordRef, UNMAPPED_BIN, lookup_tag, reg2bin, write_tag};
 use crate::simd;
 
 mod clip;
@@ -42,6 +42,8 @@ pub struct RecordBuilder {
     sequence: Vec<u8>,
     quality_scores: Vec<u8>,
     aux: Vec<(Tag, AuxValueBuf)>,
+    /// First error from a typed tag method (all of kind `InvalidInput`), returned when encoding.
+    error: Option<String>,
 }
 
 impl Default for RecordBuilder {
@@ -59,6 +61,7 @@ impl Default for RecordBuilder {
             sequence: Vec::new(),
             quality_scores: Vec::new(),
             aux: Vec::new(),
+            error: None,
         }
     }
 }
@@ -108,6 +111,7 @@ impl RecordBuilder {
             sequence: record.sequence_to_vec(),
             quality_scores,
             aux,
+            error: None,
         })
     }
 
@@ -151,6 +155,7 @@ impl RecordBuilder {
             sequence: record.sequence.clone(),
             quality_scores: record.quality_scores.clone(),
             aux: record.aux.clone(),
+            error: None,
         })
     }
 
@@ -236,20 +241,127 @@ impl RecordBuilder {
         self
     }
 
-    /// Appends an auxiliary field. Fields are encoded in the order they were pushed; duplicate
-    /// tags are not detected.
+    /// Records the first error of a typed tag method.
+    fn fail(mut self, error: &io::Error) -> Self {
+        self.error.get_or_insert_with(|| error.to_string());
+        self
+    }
+
+    /// Sets auxiliary `tag` to a typed value (e.g. `.set_tag("rq", 0.995)`), replacing the first
+    /// field with `tag` in place and removing any later copy, or appending the field, as
+    /// `okazaki_sam::Record::set_tag` does.
+    /// See [`sam::IntoAuxValue`] for the SAM type each Rust type is written as.
+    ///
+    /// A string (`&str`, `String`) is written as `Z`, while a byte slice or vector (`&[u8]`,
+    /// `b"ACGT"`, `Vec<u8>`) is a `B:C` array of bytes, not a string as in noodles:
+    ///
+    /// ```
+    /// use okazaki_bam::RecordBuilder;
+    /// use okazaki_sam::Header;
+    ///
+    /// let rec = RecordBuilder::new()
+    ///     .set_name("r1")
+    ///     .set_tag("BC", "ACGT")
+    ///     .set_tag("XB", b"ACGT")
+    ///     .build()?;
+    /// let sam = rec.as_ref().display(&Header::new()).to_string();
+    /// assert!(sam.ends_with("\tBC:Z:ACGT\tXB:B:C,65,67,71,84"));
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// A `tag` that does not match `[A-Za-z][A-Za-z0-9]` or a value that cannot be stored (see
+    /// [`sam::IntoAuxValue::into_aux_value`]) makes encoding fail with
+    /// [`io::ErrorKind::InvalidInput`].
+    #[must_use]
+    pub fn set_tag(self, tag: impl sam::AsTag, value: impl sam::IntoAuxValue) -> Self {
+        match write_tag(tag).and_then(|tag| Ok((tag, value.into_aux_value()?))) {
+            Ok((tag, value)) => self.set_aux(tag, value),
+            Err(e) => self.fail(&e),
+        }
+    }
+
+    /// Removes every auxiliary field with `tag`. A key that is not 2 bytes long makes encoding
+    /// fail with [`io::ErrorKind::InvalidInput`].
+    #[must_use]
+    pub fn remove_tag(self, tag: impl sam::AsTag) -> Self {
+        match lookup_tag(tag) {
+            Ok(tag) => self.remove_aux(tag),
+            Err(e) => self.fail(&e),
+        }
+    }
+
+    /// Removes every auxiliary field whose tag is in `drop`. A key that is not 2 bytes long makes
+    /// encoding fail with [`io::ErrorKind::InvalidInput`].
+    #[must_use]
+    pub fn strip_tags<K: sam::AsTag>(mut self, drop: impl IntoIterator<Item = K>) -> Self {
+        for key in drop {
+            self = self.remove_tag(key);
+        }
+        self
+    }
+
+    /// Keeps only the auxiliary fields whose tag is in `keep`. A key that is not 2 bytes long
+    /// makes encoding fail with [`io::ErrorKind::InvalidInput`].
+    #[must_use]
+    pub fn retain_tags<K: sam::AsTag>(mut self, keep: impl IntoIterator<Item = K>) -> Self {
+        let mut tags = Vec::new();
+        for key in keep {
+            match lookup_tag(key) {
+                Ok(tag) => tags.push(tag),
+                Err(e) => return self.fail(&e),
+            }
+        }
+        self.aux.retain(|(t, _)| tags.contains(t));
+        self
+    }
+
+    /// Renames the first auxiliary field with tag `from` to `to`, removing any other field with
+    /// tag `to`; does nothing if `from` is absent. A `from` key that is not 2 bytes long or a `to`
+    /// that does not match `[A-Za-z][A-Za-z0-9]` makes encoding fail with
+    /// [`io::ErrorKind::InvalidInput`].
+    #[must_use]
+    pub fn rename_tag(mut self, from: impl sam::AsTag, to: impl sam::AsTag) -> Self {
+        let (from, to) = match lookup_tag(from).and_then(|from| Ok((from, write_tag(to)?))) {
+            Ok(pair) => pair,
+            Err(e) => return self.fail(&e),
+        };
+        if let Some(pos) = self.aux.iter().position(|(t, _)| *t == from)
+            && from != to
+        {
+            self.aux[pos].0 = to;
+            let mut idx = 0;
+            self.aux.retain(|(t, _)| {
+                let keep = idx == pos || *t != to;
+                idx += 1;
+                keep
+            });
+        }
+        self
+    }
+
+    /// Appends an auxiliary field without checking the tag or the value. Fields are encoded in
+    /// the order they were pushed; duplicate tags are not detected.
     #[must_use]
     pub fn push_aux(mut self, tag: Tag, value: AuxValueBuf) -> Self {
         self.aux.push((tag, value));
         self
     }
 
-    /// Sets auxiliary field `tag`: the first field with `tag` is replaced in place, or the field
-    /// is appended if absent.
+    /// Sets auxiliary field `tag`: the first field with `tag` is replaced in place and any later
+    /// copy is removed, or the field is appended if absent. Neither the tag nor the value is
+    /// checked; [`set_tag`](Self::set_tag) checks both.
     #[must_use]
     pub fn set_aux(mut self, tag: Tag, value: AuxValueBuf) -> Self {
-        match self.aux.iter_mut().find(|(t, _)| *t == tag) {
-            Some((_, slot)) => *slot = value,
+        match self.aux.iter().position(|(t, _)| *t == tag) {
+            Some(i) => {
+                self.aux[i].1 = value;
+                let mut idx = 0;
+                self.aux.retain(|(t, _)| {
+                    let keep = idx <= i || *t != tag;
+                    idx += 1;
+                    keep
+                });
+            },
             None => self.aux.push((tag, value)),
         }
         self
@@ -268,7 +380,8 @@ impl RecordBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::InvalidInput`] if the name is empty or longer than 254 bytes,
+    /// Returns [`io::ErrorKind::InvalidInput`] if a typed tag method failed (see
+    /// [`set_tag`](Self::set_tag)), if the name is empty or longer than 254 bytes,
     /// if QUAL is non-empty and its length differs from SEQ, if the reference index, mate
     /// reference index, alignment start, mate alignment start or alignment end exceeds
     /// `i32::MAX`, if SEQ is longer than `u32::MAX`, or if the CIGAR has more than 65,535
@@ -277,6 +390,9 @@ impl RecordBuilder {
     /// Returns an error if a CIGAR operation length or an auxiliary value cannot be encoded. On
     /// error `dst` may contain a partially encoded record.
     pub fn encode_into(&self, dst: &mut Vec<u8>) -> io::Result<()> {
+        if let Some(msg) = &self.error {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, msg.clone()));
+        }
         if self.name.is_empty() || self.name.len() > 254 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
