@@ -37,9 +37,8 @@
 //!
 //! let index = Index::read(tbi.as_slice())?;
 //! let mut reader = IndexedReader::new(Cursor::new(data), index)?;
-//! let region = "chr1:10,000-30,000".parse()?;
 //! let hits: Vec<u64> = reader
-//!     .query(&region)?
+//!     .query("chr1:10,000-30,000")?
 //!     .map(|r| r?.position())
 //!     .collect::<std::io::Result<_>>()?;
 //! assert_eq!(hits, [20_000]);
@@ -52,11 +51,12 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use okazaki_bgzf::VirtualPosition;
-use okazaki_core::Region;
+use okazaki_core::{Region, TryIntoRegion};
 use okazaki_csi::binning::reg2bins;
 use okazaki_csi::merge_chunks;
 pub use okazaki_csi::{BinningIndex, Chunk};
 
+use crate::compression::EofBlockCheck;
 use crate::header::Header;
 use crate::indexing::{
     FORMAT_SAM, FORMAT_VCF, ReferenceBuilder, ZERO_BASED, column, interval_overlaps, line_interval,
@@ -606,6 +606,7 @@ pub(crate) fn write_layout(config: &Config, names: &[String], out: &mut Vec<u8>)
 pub struct IndexedReader<R> {
     reader: VcfReader<okazaki_bgzf::Reader<R>>,
     index: Index,
+    eof: EofBlockCheck,
 }
 
 impl IndexedReader<BufReader<File>> {
@@ -630,7 +631,9 @@ impl IndexedReader<BufReader<File>> {
     pub fn from_paths(path: impl AsRef<Path>, tbi_path: impl AsRef<Path>) -> io::Result<Self> {
         let index = Index::read_from_path(tbi_path)?;
         let file = BufReader::new(File::open(path)?);
-        Self::new(file, index)
+        let mut reader = Self::new(file, index)?;
+        reader.eof.check(reader.reader.get_mut().get_mut())?;
+        Ok(reader)
     }
 }
 
@@ -650,12 +653,31 @@ impl<R> IndexedReader<R> {
         Ok(Self {
             reader: VcfReader::new(okazaki_bgzf::Reader::new(inner)),
             index,
+            eof: EofBlockCheck::default(),
         })
     }
 
     /// The tabix index.
     pub fn index(&self) -> &Index {
         &self.index
+    }
+
+    /// Returns `true` if the file does not end with the BGZF end-of-file marker block.
+    ///
+    /// The file is checked once, when a path constructor opens it, or else by the first
+    /// [`read_header`](Self::read_header) or query, by comparing its last 28 bytes with the marker as htslib's
+    /// `bgzf_check_EOF` does; this is `false` before that. Such a file is read by default, as
+    /// bcftools reads it with the warning "No BGZF EOF marker; file may be truncated";
+    /// [`set_require_eof_block(true)`](Self::set_require_eof_block) makes it an error.
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof.missing()
+    }
+
+    /// Sets whether the file must end with the BGZF end-of-file marker block (default `false`).
+    /// With `true`, [`read_header`](Self::read_header) and the queries fail with
+    /// [`io::ErrorKind::UnexpectedEof`] for a file without it.
+    pub fn set_require_eof_block(&mut self, require: bool) {
+        self.eof.set_require(require);
     }
 }
 
@@ -667,6 +689,7 @@ impl<R: Read + Seek> IndexedReader<R> {
     /// Returns an error if seeking fails, and the errors listed for
     /// [`crate::Reader::read_header`].
     pub fn read_header(&mut self) -> io::Result<Header> {
+        self.eof.check(self.reader.get_mut().get_mut())?;
         self.reader
             .get_mut()
             .seek_to_virtual_position(VirtualPosition::MIN)?;
@@ -678,11 +701,16 @@ impl<R: Read + Seek> IndexedReader<R> {
     /// A sequence missing from the index yields no records: tabix indexes list only the
     /// sequences that have records. Records are read lazily as the iterator advances.
     ///
+    /// `region` is a [`Region`] or a region string such as `"chr1:100-200"`.
+    ///
     /// # Errors
     ///
-    /// The query itself does not fail; the iterator yields an error if seeking or reading
-    /// fails, or a record is malformed.
-    pub fn query(&mut self, region: &Region) -> io::Result<Query<'_, R>> {
+    /// Returns [`io::ErrorKind::InvalidInput`] if `region` is a string that is not a valid region,
+    /// or the end-of-file check error of [`set_require_eof_block`](Self::set_require_eof_block); the iterator yields an error if
+    /// seeking or reading fails, or a record is malformed.
+    pub fn query(&mut self, region: impl TryIntoRegion) -> io::Result<Query<'_, R>> {
+        let region = &region.try_into_region()?;
+        self.eof.check(self.reader.get_mut().get_mut())?;
         let (start, end) = region.to_zero_based();
         let chunks = match self.index.reference_id(region.name()) {
             Some(id) => self.index.query_chunks(id, start, end),
@@ -714,6 +742,7 @@ impl<R: Read + Seek> IndexedReader<R> {
     /// The query setup itself does not fail; the iterator yields an error if seeking or reading
     /// fails, or a record is malformed.
     pub fn query_regions(&mut self, regions: &[Region]) -> io::Result<MultiQuery<'_, R>> {
+        self.eof.check(self.reader.get_mut().get_mut())?;
         let mut ref_ids: HashMap<String, usize> = HashMap::new();
         let mut raw_intervals = Vec::with_capacity(regions.len());
         let mut raw_chunks = Vec::new();
@@ -998,6 +1027,7 @@ impl<R: Read + Seek> Iterator for MultiQuery<'_, R> {
 pub struct GenericIndexedReader<R> {
     reader: okazaki_bgzf::Reader<R>,
     index: Index,
+    eof: EofBlockCheck,
 }
 
 impl GenericIndexedReader<BufReader<File>> {
@@ -1022,7 +1052,9 @@ impl GenericIndexedReader<BufReader<File>> {
     pub fn from_paths(path: impl AsRef<Path>, tbi_path: impl AsRef<Path>) -> io::Result<Self> {
         let index = Index::read_from_path(tbi_path)?;
         let file = BufReader::new(File::open(path)?);
-        Self::new(file, index)
+        let mut reader = Self::new(file, index)?;
+        reader.eof.check(reader.reader.get_mut())?;
+        Ok(reader)
     }
 }
 
@@ -1049,12 +1081,31 @@ impl<R> GenericIndexedReader<R> {
         Ok(Self {
             reader: okazaki_bgzf::Reader::new(inner),
             index,
+            eof: EofBlockCheck::default(),
         })
     }
 
     /// Returns the tabix [`Index`].
     pub fn index(&self) -> &Index {
         &self.index
+    }
+
+    /// Returns `true` if the file does not end with the BGZF end-of-file marker block.
+    ///
+    /// The file is checked once, when a path constructor opens it, or else by the first
+    /// [`header_lines`](Self::header_lines) or query, by comparing its last 28 bytes with the marker as htslib's
+    /// `bgzf_check_EOF` does; this is `false` before that. Such a file is read by default, as
+    /// bcftools reads it with the warning "No BGZF EOF marker; file may be truncated";
+    /// [`set_require_eof_block(true)`](Self::set_require_eof_block) makes it an error.
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof.missing()
+    }
+
+    /// Sets whether the file must end with the BGZF end-of-file marker block (default `false`).
+    /// With `true`, [`header_lines`](Self::header_lines) and the queries fail with
+    /// [`io::ErrorKind::UnexpectedEof`] for a file without it.
+    pub fn set_require_eof_block(&mut self, require: bool) {
+        self.eof.set_require(require);
     }
 
     /// Returns a shared reference to the underlying BGZF reader.
@@ -1082,6 +1133,7 @@ impl<R: Read + Seek> GenericIndexedReader<R> {
     ///
     /// Returns any error from seeking or reading the BGZF stream.
     pub fn header_lines(&mut self) -> io::Result<Vec<String>> {
+        self.eof.check(self.reader.get_mut())?;
         self.reader.seek_to_virtual_position(VirtualPosition::MIN)?;
         let skip = usize::try_from(self.index.skip.max(0)).unwrap_or(0);
         let meta = self.index.meta;
@@ -1114,11 +1166,16 @@ impl<R: Read + Seek> GenericIndexedReader<R> {
     /// Sequences missing from the tabix index yield no lines. Use
     /// [`GenericQuery::read_line`] to reuse a single [`String`] buffer across lines.
     ///
+    /// `region` is a [`Region`] or a region string such as `"chr1:100-200"`.
+    ///
     /// # Errors
     ///
-    /// Query setup does not fail; the iterator yields errors if seeking, reading, or parsing a
-    /// line's coordinates fails.
-    pub fn query(&mut self, region: &Region) -> io::Result<GenericQuery<'_, R>> {
+    /// Returns [`io::ErrorKind::InvalidInput`] if `region` is a string that is not a valid region,
+    /// or the end-of-file check error of [`set_require_eof_block`](Self::set_require_eof_block); the iterator yields errors if
+    /// seeking, reading, or parsing a line's coordinates fails.
+    pub fn query(&mut self, region: impl TryIntoRegion) -> io::Result<GenericQuery<'_, R>> {
+        let region = &region.try_into_region()?;
+        self.eof.check(self.reader.get_mut())?;
         let (start, end) = region.to_zero_based();
         let chunks = match self.index.reference_id(region.name()) {
             Some(id) => self.index.query_chunks(id, start, end),
@@ -1149,6 +1206,7 @@ impl<R: Read + Seek> GenericIndexedReader<R> {
     /// Query setup does not fail; the iterator yields errors if seeking, reading, or parsing a
     /// line's coordinates fails.
     pub fn query_regions(&mut self, regions: &[Region]) -> io::Result<GenericMultiQuery<'_, R>> {
+        self.eof.check(self.reader.get_mut())?;
         let mut ref_ids: HashMap<String, usize> = HashMap::new();
         let mut raw_intervals = Vec::with_capacity(regions.len());
         let mut raw_chunks = Vec::new();

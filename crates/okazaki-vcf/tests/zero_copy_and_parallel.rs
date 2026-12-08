@@ -150,7 +150,7 @@ fn bcf_record_ref_zero_copy_accessors_and_genotypes() {
         let g0 = gt.genotype(0).unwrap();
         assert_eq!(g0.ploidy(), 2);
         assert!(g0.is_phased());
-        assert!(!g0.is_missing());
+        assert!(!g0.is_all_missing());
         assert_eq!(
             g0.alleles().collect::<Vec<_>>(),
             vec![
@@ -169,7 +169,7 @@ fn bcf_record_ref_zero_copy_accessors_and_genotypes() {
         // s2: ./.
         let g1 = gt.genotype(1).unwrap();
         assert_eq!(g1.ploidy(), 2);
-        assert!(g1.is_missing());
+        assert!(g1.is_all_missing());
         assert!(!g1.is_phased());
         assert_eq!(g1.to_genotype().unwrap(), Genotype::parse("./.").unwrap());
 

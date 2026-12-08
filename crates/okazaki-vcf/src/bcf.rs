@@ -37,10 +37,13 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, Read};
 use std::path::Path;
 
+use okazaki_bgzf::EofBlockStatus;
+
 use crate::header::{Header, Type};
 use crate::record::Record;
 use crate::value::write_float;
 
+mod editor;
 mod indexed_reader;
 #[cfg(feature = "rayon")]
 pub(crate) mod parallel;
@@ -48,6 +51,7 @@ mod reader_builder;
 mod record_ref;
 mod writer;
 
+pub use editor::{OwnedBcfRecord, RecordEditor};
 pub use indexed_reader::{IndexedReader, MultiQuery, Query};
 #[cfg(feature = "rayon")]
 pub use parallel::{BcfBatch, ParallelReader};
@@ -538,6 +542,10 @@ pub struct BcfDicts {
     contigs: DenseMap<String>,
     /// INFO key types by string dictionary index.
     info_types: DenseMap<Type>,
+    /// FORMAT key types by string dictionary index.
+    format_types: DenseMap<Type>,
+    /// String dictionary indices of FILTER IDs, `PASS` included.
+    filters: DenseMap<()>,
     string_ids: HashMap<String, i32>,
     contig_ids: HashMap<String, i32>,
     /// Sample columns declared by the header.
@@ -558,12 +566,22 @@ impl BcfDicts {
         let raw_contigs = header.contig_dictionary()?;
         let mut strings = DenseMap::default();
         let mut info_types = DenseMap::default();
+        let mut format_types = DenseMap::default();
+        let mut filters = DenseMap::default();
+        let filter_names: std::collections::HashSet<&str> =
+            header.filters().iter().map(|f| f.id.as_str()).collect();
         let mut string_ids = HashMap::with_capacity(raw_strings.len());
         for (idx, name) in raw_strings {
             check_field_str(&name)?;
             let key = idx as i32;
             if let Some(def) = header.info(&name) {
                 info_types.insert(key, def.ty);
+            }
+            if let Some(def) = header.format(&name) {
+                format_types.insert(key, def.ty);
+            }
+            if name == "PASS" || filter_names.contains(name.as_str()) {
+                filters.insert(key, ());
             }
             string_ids.entry(name.clone()).or_insert(key);
             strings.insert(key, name);
@@ -580,6 +598,8 @@ impl BcfDicts {
             strings,
             contigs,
             info_types,
+            format_types,
+            filters,
             string_ids,
             contig_ids,
             samples: header.samples().len(),
@@ -589,6 +609,7 @@ impl BcfDicts {
 
     /// Returns the number of sample columns declared by the header.
     #[inline]
+    #[cfg(feature = "rayon")]
     pub(crate) fn samples(&self) -> usize {
         self.samples
     }
@@ -622,6 +643,20 @@ impl BcfDicts {
     pub fn info_type(&self, key_id: i32) -> Option<Type> {
         self.info_types.get(key_id).copied()
     }
+
+    /// Returns the declared VCF FORMAT [`Type`] for string dictionary index `key_id`, if
+    /// present.
+    #[inline]
+    pub fn format_type(&self, key_id: i32) -> Option<Type> {
+        self.format_types.get(key_id).copied()
+    }
+
+    /// Returns whether string dictionary index `key_id` is a FILTER ID of the header, or
+    /// `PASS`.
+    #[inline]
+    pub fn is_filter(&self, key_id: i32) -> bool {
+        self.filters.get(key_id).is_some()
+    }
 }
 
 /// Whether a `##fileformat` version such as `VCFv4.4` is VCF 4.4 or later.
@@ -651,6 +686,10 @@ pub(crate) struct DecodedField {
 ///
 /// Call [`Reader::read_header`] once, then [`Reader::read_record`] until it returns
 /// `Ok(false)`.
+///
+/// BGZF input that ends without the BGZF end-of-file marker block is read to its end, as htslib
+/// reads it with a warning; [`eof_block_missing`](Reader::eof_block_missing) then reports it,
+/// and [`ReaderBuilder::set_require_eof_block`] makes it an error.
 #[derive(Debug)]
 pub struct Reader<R> {
     inner: R,
@@ -658,18 +697,26 @@ pub struct Reader<R> {
     shared: Vec<u8>,
     indiv: Vec<u8>,
     fields: Vec<DecodedField>,
+    /// Whether BGZF input ended without the end-of-file marker block.
+    eof_status: EofBlockStatus,
 }
 
 impl<R: Read> Reader<okazaki_bgzf::Reader<R>> {
-    /// Creates a reader over BGZF-compressed BCF data.
+    /// Creates a reader over BGZF-compressed BCF data. Input without the end-of-file marker
+    /// block is read to its end and reported by [`eof_block_missing`](Reader::eof_block_missing);
+    /// `get_mut().set_require_eof_block(true)` makes it an error.
     pub fn new(inner: R) -> Self {
-        Self::from_decompressed(okazaki_bgzf::Reader::new(inner))
+        let bgzf = okazaki_bgzf::Reader::new(inner);
+        let status = bgzf.eof_block_status();
+        Self::with_eof_status(bgzf, status)
     }
 }
 
 impl Reader<Box<dyn BufRead + Send>> {
     /// Opens a BCF file, compressed with BGZF or uncompressed, detected from its first bytes, and
-    /// decodes it on the calling thread; see [`ReaderBuilder`] for other settings.
+    /// decodes it on the calling thread; see [`ReaderBuilder`] for other settings. BGZF input
+    /// without the end-of-file marker block is read to its end and reported by
+    /// [`eof_block_missing`](Reader::eof_block_missing).
     ///
     /// # Errors
     ///
@@ -682,13 +729,37 @@ impl Reader<Box<dyn BufRead + Send>> {
 impl<R> Reader<R> {
     /// Creates a reader over uncompressed BCF data.
     pub fn from_decompressed(inner: R) -> Self {
+        Self::with_eof_status(inner, EofBlockStatus::default())
+    }
+
+    pub(crate) fn with_eof_status(inner: R, eof_status: EofBlockStatus) -> Self {
         Self {
             inner,
             dicts: BcfDicts::default(),
             shared: Vec::new(),
             indiv: Vec::new(),
             fields: Vec::new(),
+            eof_status,
         }
+    }
+
+    /// Returns `true` if the input is BGZF decoded by this crate ([`Reader::new`],
+    /// [`Reader::from_path`] or a [`ReaderBuilder`]), has been read to its end, and ended right
+    /// after a block holding data, without the BGZF end-of-file marker block.
+    ///
+    /// The records read are complete, but the file may have been cut short at a block boundary;
+    /// htslib reads such a file with the warning "EOF marker is absent". Such input is read by
+    /// default; [`ReaderBuilder::set_require_eof_block`] makes it an error instead. Always
+    /// `false` for uncompressed input and for a reader created with
+    /// [`from_decompressed`](Self::from_decompressed).
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof_status.eof_block_missing()
+    }
+
+    /// Returns a handle that reports what [`eof_block_missing`](Self::eof_block_missing) does,
+    /// and stays valid after this reader is moved or consumed.
+    pub fn eof_block_status(&self) -> EofBlockStatus {
+        self.eof_status.clone()
     }
 
     /// Returns the BCF header dictionaries populated by [`Reader::read_header`].
@@ -796,11 +867,30 @@ impl<R: Read> Reader<R> {
     /// [`io::ErrorKind::InvalidData`] if the record is malformed or refers to a contig, filter,
     /// INFO or FORMAT key missing from the header dictionaries.
     pub fn read_record(&mut self, record: &mut Record) -> io::Result<bool> {
+        self.read_record_samples(record, None)
+    }
+
+    /// [`read_record`](Self::read_record) decoding only the sample columns at `samples`, in
+    /// that order, when given; FORMAT is omitted when `samples` is empty. Each index must be
+    /// below the header's sample count.
+    pub(crate) fn read_record_samples(
+        &mut self,
+        record: &mut Record,
+        samples: Option<&[usize]>,
+    ) -> io::Result<bool> {
         if !self.read_raw()? {
             return Ok(false);
         }
-        self.decode_raw(record)?;
+        self.decode_raw(record, samples)?;
         Ok(true)
+    }
+
+    /// Returns `true` if the last raw BCF record read by this reader has a `GT` FORMAT field.
+    pub(crate) fn last_record_has_gt(&self) -> bool {
+        let Some(gt_id) = self.dicts.string_id("GT") else {
+            return false;
+        };
+        RecordRef::parse(&self.shared, &self.indiv).is_ok_and(|rec| rec.format_raw(gt_id).is_some())
     }
 
     /// Reads the next record into the site and sample buffers without decoding it. Returns
@@ -863,7 +953,7 @@ impl<R: Read> Iterator for Records<'_, R> {
 
 impl<R> Reader<R> {
     /// Decodes the record held in the site and sample buffers into `record`.
-    fn decode_raw(&mut self, record: &mut Record) -> io::Result<()> {
+    fn decode_raw(&mut self, record: &mut Record, samples: Option<&[usize]>) -> io::Result<()> {
         let (line, ends, col_count) = record.parts_mut();
         if let Err(e) = decode(
             &self.dicts,
@@ -873,6 +963,7 @@ impl<R> Reader<R> {
             line,
             ends,
             col_count,
+            samples,
         ) {
             line.clear();
             *col_count = 0;
@@ -907,7 +998,9 @@ fn read_exact_into<R: Read>(reader: &mut R, dst: &mut Vec<u8>, len: usize) -> io
     Ok(())
 }
 
-/// Decodes one BCF record into a VCF data line and records the column end offsets directly.
+/// Decodes one BCF record into a VCF data line and records the column end offsets directly,
+/// with only the sample columns at `samples` when given (and no FORMAT when it is empty).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode(
     dicts: &BcfDicts,
     shared: &[u8],
@@ -916,6 +1009,7 @@ pub(crate) fn decode(
     line: &mut String,
     ends: &mut [usize; 9],
     col_count: &mut u8,
+    samples: Option<&[usize]>,
 ) -> io::Result<()> {
     let mut c = Cursor {
         data: shared,
@@ -1034,22 +1128,33 @@ pub(crate) fn decode(
     }
     ends[7] = line.len();
 
-    if n_fmt == 0 {
+    if n_fmt == 0 || samples.is_some_and(<[usize]>::is_empty) {
         *col_count = 8;
         return Ok(());
     }
-    decode_samples(dicts, indiv, n_fmt as usize, n_sample, fields, line, ends)?;
+    decode_samples(
+        dicts,
+        indiv,
+        n_fmt as usize,
+        n_sample,
+        samples,
+        fields,
+        line,
+        ends,
+    )?;
     *col_count = 9;
     Ok(())
 }
 
 /// Decodes the individual (FORMAT and sample) data of a record into the FORMAT and sample
-/// columns.
+/// columns, of the samples at `samples` when given.
+#[allow(clippy::too_many_arguments)]
 fn decode_samples(
     dicts: &BcfDicts,
     indiv: &[u8],
     n_fmt: usize,
     n_sample: usize,
+    samples: Option<&[usize]>,
     fields: &mut Vec<DecodedField>,
     line: &mut String,
     ends: &mut [usize; 9],
@@ -1088,7 +1193,19 @@ fn decode_samples(
     }
     ends[8] = line.len();
 
-    for s in 0..n_sample {
+    let subset = samples.map(|indices| indices.iter().copied());
+    let all = samples.is_none().then_some(0..n_sample);
+    for s in subset
+        .into_iter()
+        .flatten()
+        .chain(all.into_iter().flatten())
+    {
+        if s >= n_sample {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("sample index {s} out of bounds for a record with {n_sample} samples"),
+            ));
+        }
         line.push('\t');
         let sample_start = line.len();
         // Length of the sample text up to its last present field.

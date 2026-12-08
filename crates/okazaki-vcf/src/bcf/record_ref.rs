@@ -7,7 +7,7 @@ use super::{
     TYPE_FLOAT, TYPE_INT8, TYPE_INT16, TYPE_INT32, TYPE_MISSING, check_field_str, decode, element,
     invalid, trim_nul, type_size,
 };
-use crate::genotype::{Allele, Genotype, Phasing};
+use crate::genotype::{Allele, Genotype, GenotypeClass, Phasing};
 use crate::record::Record;
 
 /// Primitive element type of a BCF typed vector (BCF 2.2 §6.3.3).
@@ -346,9 +346,55 @@ impl<'a> BcfGenotype<'a> {
     }
 
     /// Returns `true` if the genotype has no alleles or every allele is missing (`.`).
+    #[deprecated(since = "0.3.0", note = "use `is_all_missing` or `is_any_missing`")]
     #[inline]
     pub fn is_missing(&self) -> bool {
+        self.is_all_missing()
+    }
+
+    /// Returns `true` if the genotype has no allele or every allele is missing (`.`), as for
+    /// `./.` and `.` but not `0/.`.
+    #[inline]
+    pub fn is_all_missing(&self) -> bool {
         self.alleles().all(|a| a.index.is_none())
+    }
+
+    /// Returns `true` if the genotype has no allele or any allele is missing (`.`), as for
+    /// `./.`, `0/.` and `./1`; the genotypes that [`classify`](Self::classify) as
+    /// [`GenotypeClass::Missing`].
+    #[inline]
+    pub fn is_any_missing(&self) -> bool {
+        let mut alleles = self.alleles().peekable();
+        alleles.peek().is_none() || alleles.any(|a| a.index.is_none())
+    }
+
+    /// Classifies this zero-copy BCF genotype into [`GenotypeClass`] without allocating.
+    #[inline]
+    #[must_use]
+    pub fn classify(&self) -> GenotypeClass {
+        let mut first: Option<u32> = None;
+        let mut het = false;
+        let mut any = false;
+        for a in self.alleles() {
+            any = true;
+            let Some(idx) = a.index else {
+                return GenotypeClass::Missing;
+            };
+            match first {
+                None => first = Some(idx),
+                Some(f) if f != idx => het = true,
+                Some(_) => {},
+            }
+        }
+        if !any {
+            GenotypeClass::Missing
+        } else if het {
+            GenotypeClass::Het
+        } else if first == Some(0) {
+            GenotypeClass::HomRef
+        } else {
+            GenotypeClass::HomAlt
+        }
     }
 
     /// Returns `true` if the genotype is non-empty and every allele separator is phased (`|`).
@@ -653,6 +699,7 @@ pub struct RecordRef<'a> {
     alt_start: usize,
     filter_ty: u8,
     filter_count: usize,
+    filter_desc_start: usize,
     filter_range: (usize, usize),
     info_start: usize,
 }
@@ -699,6 +746,7 @@ impl<'a> RecordRef<'a> {
             }
         }
 
+        let filter_desc_start = c.pos;
         let (filter_ty, filter_count, filter_raw_start, filter_raw_end) = {
             let (ty, count) = c.descriptor()?;
             if !matches!(ty, TYPE_MISSING | TYPE_INT8 | TYPE_INT16 | TYPE_INT32) {
@@ -752,9 +800,20 @@ impl<'a> RecordRef<'a> {
             alt_start,
             filter_ty,
             filter_count,
+            filter_desc_start,
             filter_range: (filter_raw_start, filter_raw_end),
             info_start,
         })
+    }
+
+    #[inline]
+    pub(super) const fn filter_descriptor_offset(&self) -> usize {
+        self.filter_desc_start
+    }
+
+    #[inline]
+    pub(super) const fn info_offset(&self) -> usize {
+        self.info_start
     }
 
     /// Raw shared-site bytes of this BCF record.
@@ -926,6 +985,7 @@ impl<'a> RecordRef<'a> {
             line,
             ends,
             col_count,
+            None,
         ) {
             line.clear();
             *col_count = 0;

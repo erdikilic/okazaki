@@ -36,7 +36,7 @@ pub(super) fn int_type(min: i32, max: i32) -> u8 {
 
 /// One element of an integer or float vector.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum Element {
+pub(in crate::bcf) enum Element {
     Int(i32),
     Float(f32),
     Missing,
@@ -44,7 +44,7 @@ pub(super) enum Element {
 
 /// Appends `e` as an element of numeric type `ty`. Integer elements must lie in the range of
 /// `ty`.
-pub(super) fn put_element(out: &mut Vec<u8>, ty: u8, e: Element) {
+pub(in crate::bcf) fn put_element(out: &mut Vec<u8>, ty: u8, e: Element) {
     match ty {
         TYPE_INT8 => out.push(match e {
             Element::Int(v) => v as i8 as u8,
@@ -76,7 +76,7 @@ pub(super) fn put_element(out: &mut Vec<u8>, ty: u8, e: Element) {
 
 /// Appends a type descriptor for `count` elements of type `ty`, with an overflow count for
 /// vectors of 15 or more elements.
-pub(super) fn put_descriptor(out: &mut Vec<u8>, ty: u8, count: usize) -> io::Result<()> {
+pub(in crate::bcf) fn put_descriptor(out: &mut Vec<u8>, ty: u8, count: usize) -> io::Result<()> {
     if count < 15 {
         out.push((count as u8) << 4 | ty);
         return Ok(());
@@ -90,21 +90,21 @@ pub(super) fn put_descriptor(out: &mut Vec<u8>, ty: u8, count: usize) -> io::Res
 
 /// Appends a single typed integer, such as a dictionary key, in the smallest type that holds it.
 /// `v` must not be below the int32 range of BCF.
-pub(super) fn put_typed_int(out: &mut Vec<u8>, v: i32) {
+pub(in crate::bcf) fn put_typed_int(out: &mut Vec<u8>, v: i32) {
     let ty = int_type(v, v);
     out.push(1 << 4 | ty);
     put_element(out, ty, Element::Int(v));
 }
 
 /// Appends a typed character vector holding `s`.
-pub(super) fn put_typed_str(out: &mut Vec<u8>, s: &[u8]) -> io::Result<()> {
+pub(in crate::bcf) fn put_typed_str(out: &mut Vec<u8>, s: &[u8]) -> io::Result<()> {
     put_descriptor(out, TYPE_CHAR, s.len())?;
     out.extend_from_slice(s);
     Ok(())
 }
 
 /// Appends a typed integer vector in the smallest type that holds its present values.
-pub(super) fn put_typed_ints(out: &mut Vec<u8>, values: &[Option<i32>]) -> io::Result<()> {
+pub(in crate::bcf) fn put_typed_ints(out: &mut Vec<u8>, values: &[Option<i32>]) -> io::Result<()> {
     let (min, max) = values
         .iter()
         .flatten()

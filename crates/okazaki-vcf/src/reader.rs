@@ -3,6 +3,8 @@
 use std::io::{self, BufRead};
 use std::path::Path;
 
+use okazaki_bgzf::EofBlockStatus;
+
 use crate::header::Header;
 use crate::record::Record;
 
@@ -17,7 +19,10 @@ pub use parallel::{ParallelReader, RecordBatch};
 /// Reads a VCF header and then data lines from a [`BufRead`] stream.
 ///
 /// For BGZF-compressed (`.vcf.gz`) input, wrap the stream in a [`okazaki_bgzf::Reader`], or use
-/// [`Reader::from_path`] or a [`ReaderBuilder`], which detect the compression.
+/// [`Reader::from_path`] or a [`ReaderBuilder`], which detect the compression. BGZF input that
+/// ends without the BGZF end-of-file marker block is read to its end, as htslib reads it with a
+/// warning; [`eof_block_missing`](Reader::eof_block_missing) then reports it, and
+/// [`ReaderBuilder::set_require_eof_block`] makes it an error.
 ///
 /// ```
 /// use okazaki_vcf::{Reader, Record};
@@ -38,12 +43,38 @@ pub use parallel::{ParallelReader, RecordBatch};
 #[derive(Debug)]
 pub struct Reader<R> {
     inner: R,
+    /// Whether BGZF input decoded by a [`ReaderBuilder`] ended without the end-of-file marker
+    /// block.
+    eof_status: EofBlockStatus,
 }
 
 impl<R> Reader<R> {
     /// Creates a reader over uncompressed VCF text.
     pub fn new(inner: R) -> Self {
-        Self { inner }
+        Self::with_eof_status(inner, EofBlockStatus::default())
+    }
+
+    pub(crate) fn with_eof_status(inner: R, eof_status: EofBlockStatus) -> Self {
+        Self { inner, eof_status }
+    }
+
+    /// Returns `true` if the input is BGZF decoded by [`Reader::from_path`] or a
+    /// [`ReaderBuilder`], has been read to its end, and ended right after a block holding data,
+    /// without the BGZF end-of-file marker block.
+    ///
+    /// The records read are complete, but the file may have been cut short at a block boundary;
+    /// htslib reads such a file with the warning "EOF marker is absent". Such input is read by
+    /// default; [`ReaderBuilder::set_require_eof_block`] makes it an error instead. Always
+    /// `false` for other input and for a reader created with [`new`](Self::new); over an
+    /// [`okazaki_bgzf::Reader`] of your own, ask that reader through [`get_ref`](Self::get_ref).
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof_status.eof_block_missing()
+    }
+
+    /// Returns a handle that reports what [`eof_block_missing`](Self::eof_block_missing) does,
+    /// and stays valid after this reader is moved or consumed.
+    pub fn eof_block_status(&self) -> EofBlockStatus {
+        self.eof_status.clone()
     }
 
     /// Returns a shared reference to the underlying stream.
@@ -64,7 +95,9 @@ impl<R> Reader<R> {
 
 impl Reader<Box<dyn BufRead + Send>> {
     /// Opens a VCF file, detecting BGZF, other gzip, and plain text from its first bytes, and
-    /// decodes it on the calling thread; see [`ReaderBuilder`] for other settings.
+    /// decodes it on the calling thread; see [`ReaderBuilder`] for other settings. BGZF input
+    /// without the end-of-file marker block is read to its end and reported by
+    /// [`eof_block_missing`](Self::eof_block_missing).
     ///
     /// # Errors
     ///

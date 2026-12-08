@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use okazaki_bgzf::{AnyWriter, VirtualPosition};
 use okazaki_csi::{Chunk, Indexer};
 
+use super::RecordRef;
 use crate::csi;
 use crate::header::Header;
 use crate::indexing::SortCheck;
@@ -17,6 +18,10 @@ mod typed;
 
 pub use builder::WriterBuilder;
 use encode::{Dictionaries, Scratch, encode_indiv, encode_shared};
+pub(super) use typed::{
+    Element as TypedElement, put_descriptor, put_element, put_typed_int, put_typed_ints,
+    put_typed_str,
+};
 
 fn invalid_input(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
@@ -124,7 +129,16 @@ impl<W> Indexing<W> {
                 "BCF record has invalid position {pos}"
             )));
         }
-        let tid = usize::try_from(chrom).unwrap_or(usize::MAX);
+        let tid = match usize::try_from(chrom) {
+            Ok(tid) if tid < self.n_refs => tid,
+            _ => {
+                self.incomplete = true;
+                return Err(invalid_data(format!(
+                    "BCF record contig index {chrom} is out of range for header ({} contigs)",
+                    self.n_refs
+                )));
+            },
+        };
         let (beg, end) = crate::bcf::site_interval(pos, rlen);
         let name = self.contigs.get(&tid).map_or_default(String::as_str);
         let result = self
@@ -163,6 +177,17 @@ impl<W: Write> Writer<okazaki_bgzf::Writer<W>> {
         Self::from_uncompressed(okazaki_bgzf::Writer::new(inner))
     }
 
+    /// Creates a BGZF-compressed BCF writer over `inner` and immediately writes `header`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Writer::write_header`].
+    pub fn from_template(inner: W, header: &Header) -> io::Result<Self> {
+        let mut writer = Self::new(inner);
+        writer.write_header(header)?;
+        Ok(writer)
+    }
+
     /// Writes the remaining data and the BGZF end-of-file marker, and returns the underlying
     /// sink.
     ///
@@ -198,8 +223,9 @@ impl<W: Write> Writer<AnyWriter<W>> {
     /// # Errors
     ///
     /// Returns [`io::ErrorKind::InvalidInput`] if the writer was built without an index;
-    /// [`io::ErrorKind::InvalidData`] if a record could not be indexed (unsorted records, or a
-    /// record ending at or beyond 2^35); and the errors of [`finish`](Self::finish). The output is
+    /// [`io::ErrorKind::InvalidData`] if a record could not be indexed (unsorted records, a
+    /// contig index outside the header, an invalid position, or a record ending at or beyond
+    /// 2^35); and the errors of [`finish`](Self::finish). The output is
     /// dropped with the error.
     pub fn finish_with_index(self) -> io::Result<(W, csi::Index)> {
         let (Some(indexing), AnyWriter::Single(mut bgzf)) = (self.indexing, self.inner) else {
@@ -334,6 +360,86 @@ impl<W: Write> Writer<W> {
         written?;
         let stop = (indexing.position)(&self.inner);
         indexing.add(&self.record_buf[8..8 + shared_len], start, stop)
+    }
+
+    /// Writes a validated binary [`RecordRef`] directly without decoding to VCF text or
+    /// re-encoding (zero-copy binary pass-through).
+    ///
+    /// The caller must ensure the record uses the same header dictionaries (contig, FILTER, INFO,
+    /// and FORMAT indices) as the header written to this writer. The sample count is checked
+    /// against the header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if the header has not been written, if
+    /// `record.n_sample()` does not match the header's sample count, or if the record body
+    /// exceeds 4 GiB; and any error from writing. When building an index
+    /// ([`WriterBuilder::set_index`]), returns [`io::ErrorKind::InvalidData`] for a contig
+    /// index outside the header, a position below -1, or a record out of order or ending at or
+    /// beyond 2^35, after the record has been written; the index is then unusable.
+    pub fn write_record_ref(&mut self, record: &RecordRef<'_>) -> io::Result<()> {
+        let dicts = self
+            .dicts
+            .as_ref()
+            .ok_or_else(|| invalid_input("BCF header must be written before records"))?;
+        if record.n_sample() != dicts.n_samples() {
+            return Err(invalid_input(format!(
+                "BCF record has {} samples, but header defines {}",
+                record.n_sample(),
+                dicts.n_samples()
+            )));
+        }
+        self.write_framed(record.shared_bytes(), record.indiv_bytes())
+    }
+
+    /// Writes pre-encoded binary `(shared, indiv)` BCF record slices, such as those of an
+    /// [`OwnedBcfRecord`](super::OwnedBcfRecord). The slices are parsed as a [`RecordRef`] and
+    /// checked as by [`write_record_ref`](Self::write_record_ref).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if the slices are not a well-formed BCF record,
+    /// and the errors of [`write_record_ref`](Self::write_record_ref).
+    pub fn write_raw_record(&mut self, shared: &[u8], indiv: &[u8]) -> io::Result<()> {
+        if self.dicts.is_none() {
+            return Err(invalid_input("BCF header must be written before records"));
+        }
+        self.write_record_ref(&RecordRef::parse(shared, indiv)?)
+    }
+
+    /// Writes a record built by [`RecordEditor`](super::RecordEditor); see
+    /// [`write_raw_record`](Self::write_raw_record).
+    ///
+    /// # Errors
+    ///
+    /// As for [`write_raw_record`](Self::write_raw_record).
+    pub fn write_owned(&mut self, record: &super::OwnedBcfRecord) -> io::Result<()> {
+        self.write_raw_record(record.shared(), record.indiv())
+    }
+
+    /// Frames `shared` and `indiv` into the record buffer and writes it with one call, then
+    /// indexes the record.
+    fn write_framed(&mut self, shared: &[u8], indiv: &[u8]) -> io::Result<()> {
+        let l_shared = u32::try_from(shared.len())
+            .map_err(|_| invalid_input("BCF record site data exceeds 4 GiB"))?;
+        let l_indiv = u32::try_from(indiv.len())
+            .map_err(|_| invalid_input("BCF record sample data exceeds 4 GiB"))?;
+        self.record_buf.clear();
+        self.record_buf.extend_from_slice(&l_shared.to_le_bytes());
+        self.record_buf.extend_from_slice(&l_indiv.to_le_bytes());
+        self.record_buf.extend_from_slice(shared);
+        self.record_buf.extend_from_slice(indiv);
+        let Some(indexing) = self.indexing.as_deref_mut() else {
+            return self.inner.write_all(&self.record_buf);
+        };
+        let start = (indexing.position)(&self.inner);
+        let written = self.inner.write_all(&self.record_buf);
+        if written.is_err() {
+            indexing.incomplete = true;
+        }
+        written?;
+        let stop = (indexing.position)(&self.inner);
+        indexing.add(shared, start, stop)
     }
 
     /// Flushes the underlying sink.

@@ -136,6 +136,17 @@ impl<W: Write> Writer<W> {
         }
     }
 
+    /// Creates a writer over `inner` and immediately writes `header`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Writer::write_header`].
+    pub fn from_template(inner: W, header: &Header) -> io::Result<Self> {
+        let mut writer = Self::new(inner);
+        writer.write_header(header)?;
+        Ok(writer)
+    }
+
     /// Writes the header text (see [`Header::to_text`]).
     ///
     /// # Errors

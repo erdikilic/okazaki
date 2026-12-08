@@ -49,6 +49,27 @@
 //! [`bcf::Reader::from_decompressed`] and [`bcf::Writer::from_uncompressed`] do the same for
 //! BCF.
 //!
+//! # The BGZF end-of-file marker block
+//!
+//! A BGZF file normally ends with an empty block, the end-of-file marker. As in htslib, a
+//! `.vcf.gz` or `.bcf` that ends right after a complete block without it is read by default:
+//!
+//! - The sequential readers ([`Reader`], [`bcf::Reader`], [`VariantReader`] from [`open`], the
+//!   async readers) read it to its end, and their `eof_block_missing` method then returns `true`.
+//!   htslib reads such a file with the warning "EOF marker is absent".
+//! - The parallel readers report it through the [`EofBlockStatus`] of their `eof_block_status`
+//!   method, taken before the pass that consumes them.
+//! - The indexed readers compare the last 28 bytes of the file with the marker once, as htslib's
+//!   `bgzf_check_EOF` does when bcftools opens a file, and report it through `eof_block_missing`.
+//!
+//! The records read are complete, but the file may have been cut short at a block boundary.
+//! `set_require_eof_block(true)` on the builders and readers makes such a file an
+//! [`std::io::ErrorKind::UnexpectedEof`] error, returned after the records before the end.
+//! Input cut inside a block is an error in either mode. The builders take and return the builder
+//! (`set_require_eof_block(self, bool) -> Self`); the readers are set in place
+//! (`set_require_eof_block(&mut self, bool)`), and the parallel readers return `&mut Self` for
+//! chaining, as their `set_batch_bytes` does.
+//!
 //! # Examples
 //!
 //! ## Read and write VCF text
@@ -203,10 +224,22 @@
 //!
 //! # Feature flags
 //!
+//! - `libdeflate` (default): BGZF compression and decompression with the libdeflate C library
+//!   (compression levels 0 to 12).
+//! - `zlib-rs`: BGZF compression and decompression with the pure-Rust `zlib-rs` codec (levels 0 to
+//!   9), used when `libdeflate` is disabled. With `default-features = false`, enable `libdeflate`
+//!   or `zlib-rs`; without either the build fails with an error naming both.
 //! - `rayon` (default): enables [`ParallelReader`], [`RecordBatch`], [`bcf::ParallelReader`], and
 //!   [`bcf::BcfBatch`] for parallel VCF and BCF scanning.
+//! - `ndarray`: zero-copy `ndarray::ArrayView2` views of a [`GenotypeMatrix`]; `ndarray` 0.17 is
+//!   re-exported as `okazaki_vcf::ndarray`.
+//! - `serde`: `Serialize` and `Deserialize` of [`header::Number`], [`header::Type`], genotypes,
+//!   [`AlleleCounts`], [`GenotypeMatrix`], [`MatrixField`], and [`VariantFormat`] (with
+//!   [`AlleleCounts`] and [`GenotypeMatrix`] validated on deserialization), plus `Serialize` on
+//!   [`FormatMatrix`].
 //! - `async`: enables the `async` module, providing asynchronous Tokio readers and writers for VCF
-//!   text (plain, BGZF, and gzip), BCF 2.2, and tabix-indexed VCF region queries.
+//!   text (plain, BGZF, and gzip), BCF 2.2, and tabix-indexed VCF region queries. Not supported on
+//!   `wasm32`.
 
 #[cfg(feature = "async")]
 pub mod r#async;
@@ -214,8 +247,11 @@ pub mod r#async;
 mod batch_error;
 pub mod bcf;
 pub mod bed;
+pub mod cohort;
 mod compression;
 pub mod csi;
+mod field;
+mod front_door;
 mod genotype;
 pub mod gff;
 pub mod header;
@@ -228,13 +264,27 @@ pub mod tabix;
 mod value;
 mod writer;
 
+pub use cohort::{AlleleCounts, GenotypeMatrix, GenotypeMatrixBuilder, MISSING_DEPTH, MatrixField};
 pub use compression::Compression;
-pub use genotype::{Allele, Genotype, Phasing};
+pub use field::{FieldValue, FormatMatrix, InfoType};
+pub use front_door::{
+    VariantFormat, VariantIndexedReader, VariantQuery, VariantReader, VariantReaderBuilder, open,
+};
+pub use genotype::{Allele, Genotype, GenotypeClass, Phasing};
 pub use header::{
     Contig, FilterDef, FormatDef, Header, HeaderRecord, HeaderValue, InfoDef, Number, Type,
 };
 pub use indexed_reader::{IndexedReader, VcfIndex};
-pub use okazaki_core::Region;
+/// The `ndarray` crate (0.17) whose `ArrayView2` the [`GenotypeMatrix`] views return; its
+/// version is part of the `ndarray` feature, so a later `ndarray` minor version is a breaking
+/// change of `okazaki-vcf`.
+#[cfg(feature = "ndarray")]
+#[cfg_attr(docsrs, doc(cfg(feature = "ndarray")))]
+pub use ndarray;
+/// Report of a missing BGZF end-of-file marker block that outlives the reader, returned by the
+/// `eof_block_status` methods.
+pub use okazaki_bgzf::EofBlockStatus;
+pub use okazaki_core::{Region, TryIntoRegion};
 #[cfg(feature = "rayon")]
 pub use reader::{ParallelReader, RecordBatch};
 pub use reader::{Reader, ReaderBuilder, Records};

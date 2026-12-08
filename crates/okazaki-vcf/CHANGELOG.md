@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0 - 2026-12-08
+
+### Added
+
+  * `open` and `VariantReaderBuilder` (VCF/BCF, threads, samples, `-` for stdin); lazy region
+    queries taking a `Region` or a region string.
+  * BCF pass-through (`write_record_ref`), `RecordEditor` (FILTER, QUAL, INFO by name).
+  * `GenotypeMatrix` (flat `Vec`, optional `ndarray` 0.17 views), `GenotypeClass`,
+    `Record::info_as` / `format_as`.
+  * Cohort statistics matching `bcftools +fill-tags`: AN, AC, AF, MAF, NS, F_MISSING,
+    AC_Het/Hom/Hemi, HWE, ExcHet.
+  * `eof_block_missing()` on every reader.
+
+### Changed
+
+  * Breaking: BGZF input without the end-of-file marker block is read by default;
+    `set_require_eof_block(true)` restores the error.
+  * Breaking: with `default-features = false`, enable `libdeflate` or `zlib-rs`.
+  * Breaking: indexed `query` takes `impl TryIntoRegion` instead of `&Region` (pass `"chr1:1-1000"`
+    directly or a typed `&Region`).
+  * Output extensions are matched case-insensitively (`.GZ`, `.BGZ`): `out.VCF.GZ` is BGZF.
+  * Deprecated: `BcfGenotype::is_missing`; use `is_all_missing` or `is_any_missing`.
+  * Plain gzip VCF decodes about 1.28× faster (flate2 ≥ 1.1.10 with CPU detection).
+
 ## 0.2.0 - 2026-12-07
 
 ### Added

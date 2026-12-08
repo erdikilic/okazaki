@@ -1,0 +1,23 @@
+##fileformat=VCFv4.3
+##FILTER=<ID=PASS,Description="All filters passed">
+##contig=<ID=chr1,length=10000>
+##FILTER=<ID=LowQual,Description="Low quality">
+##INFO=<ID=DP,Number=1,Type=Integer,Description="Depth">
+##INFO=<ID=AC,Number=A,Type=Integer,Description="Allele count">
+##INFO=<ID=AN,Number=1,Type=Integer,Description="Allele number">
+##INFO=<ID=SOMATIC,Number=0,Type=Flag,Description="Somatic">
+##INFO=<ID=END,Number=1,Type=Integer,Description="End position">
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allelic depths">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Sample depth">
+##INFO=<ID=F_MISSING,Number=1,Type=Float,Description="Added by +fill-tags expression F_MISSING:1=F_MISSING">
+##INFO=<ID=NS,Number=1,Type=Integer,Description="Number of samples with data">
+##INFO=<ID=AC_Hom,Number=A,Type=Integer,Description="Allele counts in homozygous genotypes">
+##INFO=<ID=AC_Het,Number=A,Type=Integer,Description="Allele counts in heterozygous genotypes">
+##INFO=<ID=AC_Hemi,Number=A,Type=Integer,Description="Allele counts in hemizygous genotypes">
+##INFO=<ID=AF,Number=A,Type=Float,Description="Allele frequency">
+##INFO=<ID=MAF,Number=1,Type=Float,Description="Frequency of the second most common allele">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	s1	s2	s3	s4
+chr1	100	.	A	G	.	.	F_MISSING=0.25;NS=3;AN=6;AF=0.666667;MAF=0.333333;AC=4;AC_Het=2;AC_Hom=2;AC_Hemi=0	GT	0/0/1	1/1/1	0/1	./.
+chr1	200	.	A	G,T	.	.	F_MISSING=0.25;NS=4;AN=7;AF=0.428571,0.142857;MAF=0.428571;AC=3,1;AC_Het=2,1;AC_Hom=0,0;AC_Hemi=1,0	GT	0/0/.	0/1/2	1	0/0/0/1
+chr1	300	.	A	G,T	.	.	F_MISSING=0.5;NS=4;AN=7;AF=0.142857,0.428571;MAF=0.428571;AC=1,3;AC_Het=1,0;AC_Hom=0,2;AC_Hemi=0,1	GT	0/1/.	./././2	2/2/2	0/0

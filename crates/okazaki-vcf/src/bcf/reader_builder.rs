@@ -10,8 +10,9 @@ use crate::compression::{Compression, DecoderSettings};
 /// Builder for a BCF [`Reader`] over BGZF-compressed or uncompressed input.
 ///
 /// By default the compression is detected from the first bytes of the input, BGZF is inflated on
-/// the calling thread, and BGZF input must end with the BGZF end-of-file marker block.
-/// [`Reader::from_path`] uses these defaults.
+/// the calling thread, and BGZF input that ends without the BGZF end-of-file marker block is
+/// read to its end and reported by [`Reader::eof_block_missing`], as htslib reads it with a
+/// warning. [`Reader::from_path`] uses these defaults.
 ///
 /// ```
 /// use std::num::NonZeroUsize;
@@ -62,9 +63,12 @@ impl ReaderBuilder {
         self
     }
 
-    /// Sets whether BGZF input must end with the BGZF end-of-file marker block (default `true`).
-    /// With `false`, input that ends after any complete block is read to that point; see
-    /// `okazaki_bgzf::Reader::set_require_eof_block`.
+    /// Sets whether BGZF input must end with the BGZF end-of-file marker block (default `false`).
+    ///
+    /// By default, input that ends right after a complete block is read to that point, as
+    /// htslib does with a warning, and [`Reader::eof_block_missing`] reports it. With `true` it
+    /// fails with [`io::ErrorKind::UnexpectedEof`] after the records before the end. Input cut
+    /// inside a block is an error either way.
     #[must_use]
     pub fn set_require_eof_block(mut self, require: bool) -> Self {
         self.settings.require_eof_block = require;
@@ -82,9 +86,8 @@ impl ReaderBuilder {
         self,
         path: impl AsRef<Path>,
     ) -> io::Result<Reader<Box<dyn BufRead + Send>>> {
-        self.settings
-            .decoder_from_path(path.as_ref())
-            .map(Reader::from_decompressed)
+        let (stream, status) = self.settings.decoder_from_path(path.as_ref())?;
+        Ok(Reader::with_eof_status(stream, status))
     }
 
     /// Builds a reader over `reader`, such as a file, `stdin` or a pipe. The bytes read to
@@ -98,6 +101,7 @@ impl ReaderBuilder {
         self,
         reader: R,
     ) -> io::Result<Reader<Box<dyn BufRead + Send>>> {
-        self.settings.decoder(reader).map(Reader::from_decompressed)
+        let (stream, status) = self.settings.decoder(reader)?;
+        Ok(Reader::with_eof_status(stream, status))
     }
 }

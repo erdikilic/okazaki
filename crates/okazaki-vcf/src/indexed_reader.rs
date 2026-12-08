@@ -6,9 +6,10 @@ use std::io::{self, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 
 use okazaki_bgzf::VirtualPosition;
-use okazaki_core::Region;
+use okazaki_core::{Region, TryIntoRegion};
 use okazaki_csi::merge_chunks;
 
+use crate::compression::EofBlockCheck;
 use crate::csi;
 use crate::header::Header;
 use crate::indexing::{FORMAT_VCF, merge_intervals};
@@ -43,6 +44,7 @@ pub struct IndexedReader<R> {
     names: Option<HashMap<String, usize>>,
     /// Comment/header prefix byte (typically `b'#'`).
     meta: u8,
+    eof: EofBlockCheck,
 }
 
 fn with_appended_extension(path: &Path, ext: &str) -> PathBuf {
@@ -89,7 +91,9 @@ impl IndexedReader<BufReader<File>> {
     ) -> io::Result<Self> {
         let index = tabix::Index::read_from_path(tbi_path)?;
         let file = BufReader::new(File::open(path)?);
-        Self::with_tabix(file, index)
+        let mut reader = Self::with_tabix(file, index)?;
+        reader.eof.check(reader.reader.get_mut().get_mut())?;
+        Ok(reader)
     }
 
     /// Opens a BGZF-compressed VCF file with the CSI index at `csi_path`.
@@ -104,7 +108,9 @@ impl IndexedReader<BufReader<File>> {
     ) -> io::Result<Self> {
         let index = csi::Index::read_from_path(csi_path)?;
         let file = BufReader::new(File::open(path)?);
-        Self::with_csi(file, index)
+        let mut reader = Self::with_csi(file, index)?;
+        reader.eof.check(reader.reader.get_mut().get_mut())?;
+        Ok(reader)
     }
 }
 
@@ -133,6 +139,7 @@ impl<R> IndexedReader<R> {
             index: VcfIndex::Tabix(index),
             names: Some(names),
             meta,
+            eof: EofBlockCheck::default(),
         })
     }
 
@@ -179,12 +186,32 @@ impl<R> IndexedReader<R> {
             index: VcfIndex::Csi(index),
             names,
             meta,
+            eof: EofBlockCheck::default(),
         })
     }
 
     /// Returns the underlying index (`.tbi` or `.csi`).
     pub fn index(&self) -> &VcfIndex {
         &self.index
+    }
+
+    /// Returns `true` if the file does not end with the BGZF end-of-file marker block.
+    ///
+    /// The file is checked once, when a path constructor opens it, or else by the first
+    /// [`read_header`](Self::read_header) or query, by comparing its last 28 bytes with the
+    /// marker as htslib's `bgzf_check_EOF` does; this is `false` before that. Such a file is read
+    /// by default, as bcftools reads it with the warning "No BGZF EOF marker; file may be
+    /// truncated"; [`set_require_eof_block(true)`](Self::set_require_eof_block) makes it an
+    /// error.
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof.missing()
+    }
+
+    /// Sets whether the file must end with the BGZF end-of-file marker block (default `false`).
+    /// With `true`, [`read_header`](Self::read_header) and the queries fail with
+    /// [`io::ErrorKind::UnexpectedEof`] for a file without it.
+    pub fn set_require_eof_block(&mut self, require: bool) {
+        self.eof.set_require(require);
     }
 
     /// Returns a shared reference to the underlying VCF reader.
@@ -213,6 +240,7 @@ impl<R: Read + Seek> IndexedReader<R> {
     ///
     /// Returns an error if seeking fails or the VCF header is malformed.
     pub fn read_header(&mut self) -> io::Result<Header> {
+        self.eof.check(self.reader.get_mut().get_mut())?;
         self.reader
             .get_mut()
             .seek_to_virtual_position(VirtualPosition::MIN)?;
@@ -249,12 +277,17 @@ impl<R: Read + Seek> IndexedReader<R> {
     ///
     /// A contig absent from the index yields no records.
     ///
+    /// `region` is a [`Region`] or a region string such as `"chr1:100-200"`.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the VCF header must be read (for a CSI index without auxiliary data)
-    /// and reading fails. The iterator yields errors if seeking, reading, or parsing a record
-    /// fails.
-    pub fn query(&mut self, region: &Region) -> io::Result<Query<'_, R>> {
+    /// Returns [`io::ErrorKind::InvalidInput`] if `region` is a string that is not a valid region,
+    /// an error if the VCF header must be read (for a CSI index without auxiliary data) and reading
+    /// fails, or the end-of-file check error of [`set_require_eof_block`](Self::set_require_eof_block). The iterator yields errors
+    /// if seeking, reading, or parsing a record fails.
+    pub fn query(&mut self, region: impl TryIntoRegion) -> io::Result<Query<'_, R>> {
+        let region = &region.try_into_region()?;
+        self.eof.check(self.reader.get_mut().get_mut())?;
         let ref_id = self.ensure_names()?.get(region.name()).copied();
         let (start, end) = region.to_zero_based();
         let chunks = match ref_id {
@@ -284,6 +317,7 @@ impl<R: Read + Seek> IndexedReader<R> {
     /// and reading fails. The iterator yields errors if seeking, reading, or parsing a record
     /// fails.
     pub fn query_regions(&mut self, regions: &[Region]) -> io::Result<MultiQuery<'_, R>> {
+        self.eof.check(self.reader.get_mut().get_mut())?;
         let mut ref_ids: HashMap<String, usize> = HashMap::new();
         let mut raw_intervals = Vec::with_capacity(regions.len());
         let mut raw_chunks = Vec::new();
@@ -373,14 +407,14 @@ chrB\t200\tv2\tC\tT\t.\tPASS\t.
         let _ = reader.read_header().unwrap();
 
         let rec_a: Vec<String> = reader
-            .query(&"chrA:90-110".parse().unwrap())
+            .query("chrA:90-110")
             .unwrap()
             .map(|r| r.unwrap().ids().next().unwrap().to_owned())
             .collect();
         assert_eq!(rec_a, ["v1"]);
 
         let rec_b: Vec<String> = reader
-            .query(&"chrB:190-210".parse().unwrap())
+            .query("chrB:190-210")
             .unwrap()
             .map(|r| r.unwrap().ids().next().unwrap().to_owned())
             .collect();

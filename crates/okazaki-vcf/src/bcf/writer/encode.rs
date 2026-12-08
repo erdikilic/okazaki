@@ -15,7 +15,7 @@ use crate::bcf::{
     TYPE_MISSING,
 };
 use crate::header::{Header, Type};
-use crate::indexing::{is_reference_block, svlen_on_ref};
+use crate::indexing::{self, is_reference_block, svlen_on_ref};
 use crate::record::Record;
 
 /// A FORMAT or INFO key: its string dictionary index and value type.
@@ -99,6 +99,10 @@ impl Dictionaries {
     fn info_is_int(&self, key: &str) -> bool {
         self.infos.get(key).is_some_and(|k| k.ty == Type::Integer)
     }
+
+    pub(super) const fn n_samples(&self) -> usize {
+        self.n_samples
+    }
 }
 
 /// Returns the largest of the integer values of `text`, missing values counting as 0, applying
@@ -160,17 +164,13 @@ fn reference_length(
         }
     }
 
-    let mut len = 0;
+    let mut svlen = 0;
     if (0..alts.len()).any(sv_alt)
         && dicts.info_is_int("SVLEN")
         && let Some(Some(text)) = info.get("SVLEN")
     {
-        len = max_int(text, ints, sv_alt, i64::abs)?;
+        svlen = max_int(text, ints, sv_alt, i64::abs)?;
     }
-    if len == 0 && end != 0 {
-        len = if end > pos0 { end - pos0 - 1 } else { 0 };
-    }
-    let end_svlen = pos0 + len + 1;
 
     let mut len = 0;
     if alts.iter().any(|a| is_reference_block(a.as_bytes()))
@@ -186,12 +186,7 @@ fn reference_length(
             }
         }
     }
-    if len == 0 && end != 0 {
-        len = if end > pos0 { end - pos0 } else { 0 };
-    }
-    let end_fmtlen = pos0 + len;
-
-    let rlen = (end.max(end_svlen).max(end_fmtlen) - pos0).max(len_ref);
+    let rlen = indexing::reference_length(pos0, len_ref, end, svlen, len);
     i32::try_from(rlen).map_err(|_| too_long())
 }
 

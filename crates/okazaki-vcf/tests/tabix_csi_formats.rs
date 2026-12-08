@@ -292,7 +292,7 @@ fn generic_tabix_reader_keeps_empty_bed_intervals() {
         ("chr1:301-301", &[]),
     ] {
         let got: Vec<String> = reader
-            .query(&reg(region))
+            .query(reg(region))
             .unwrap()
             .map(|l| name(l.unwrap()))
             .collect();
@@ -323,17 +323,17 @@ fn generic_tabix_reader_bed_gff_and_point_tsv() {
     assert_eq!(bed_reader.header_lines().unwrap(), vec!["#bed header"]);
 
     // 1-based 10-10 is 0-based [9, 10) -> does NOT overlap [10, 20).
-    assert_eq!(bed_reader.query(&reg("chr1:10-10")).unwrap().count(), 0);
+    assert_eq!(bed_reader.query(reg("chr1:10-10")).unwrap().count(), 0);
     // 1-based 11-11 is 0-based [10, 11) -> overlaps [10, 20).
     let hits: Vec<String> = bed_reader
-        .query(&reg("chr1:11-11"))
+        .query(reg("chr1:11-11"))
         .unwrap()
         .collect::<io::Result<_>>()
         .unwrap();
     assert_eq!(hits, vec!["chr1\t10\t20\tfeat1"]);
     // 1-based 21-21 is 0-based [20, 21) -> misses [10, 20), hits [15, 50).
     let hits: Vec<String> = bed_reader
-        .query(&reg("chr1:21-21"))
+        .query(reg("chr1:21-21"))
         .unwrap()
         .collect::<io::Result<_>>()
         .unwrap();
@@ -366,7 +366,7 @@ fn generic_tabix_reader_bed_gff_and_point_tsv() {
         vec!["##gff-version 3", "#comment"]
     );
     let hits: Vec<String> = gff_reader
-        .query(&reg("chr1:20-20"))
+        .query(reg("chr1:20-20"))
         .unwrap()
         .collect::<io::Result<_>>()
         .unwrap();
@@ -397,12 +397,12 @@ fn generic_tabix_reader_bed_gff_and_point_tsv() {
     let mut tsv_reader = GenericIndexedReader::new(Cursor::new(&tsv_bgzf), tsv_tbi).unwrap();
     assert_eq!(tsv_reader.header_lines().unwrap(), vec!["chrom\tpos\tval"]);
     let hits: Vec<String> = tsv_reader
-        .query(&reg("chr1:50-50"))
+        .query(reg("chr1:50-50"))
         .unwrap()
         .collect::<io::Result<_>>()
         .unwrap();
     assert_eq!(hits, vec!["chr1\t50\ta"]);
-    assert_eq!(tsv_reader.query(&reg("chr1:52-99")).unwrap().count(), 0);
+    assert_eq!(tsv_reader.query(reg("chr1:52-99")).unwrap().count(), 0);
 }
 
 #[test]
@@ -440,7 +440,7 @@ fn csi_region_queries_on_bgzf_vcf_and_auto_detection() {
     assert!(matches!(reader.index(), VcfIndex::Csi(_)));
 
     let hits: Vec<u64> = reader
-        .query(&reg("chr1:600000000-600000000"))
+        .query(reg("chr1:600000000-600000000"))
         .unwrap()
         .map(|r| r.unwrap().position().unwrap())
         .collect();
@@ -468,7 +468,7 @@ fn csi_region_queries_on_bgzf_vcf_and_auto_detection() {
     let mut no_aux_reader = IndexedReader::with_csi(Cursor::new(&bgzf_vcf), no_aux).unwrap();
     // Querying without explicit `read_header()` automatically resolves contigs from the header.
     let hits: Vec<u64> = no_aux_reader
-        .query(&reg("chr2:700000000-700000000"))
+        .query(reg("chr2:700000000-700000000"))
         .unwrap()
         .map(|r| r.unwrap().position().unwrap())
         .collect();
@@ -534,7 +534,7 @@ fn vcf_writer_builds_tabix_index_matching_index_build() {
     // Verify queries with the writer-built tabix index.
     let mut reader = tabix::IndexedReader::new(Cursor::new(&data), built_tbi).unwrap();
     let hits: Vec<u64> = reader
-        .query(&reg("chr1:10000-30000"))
+        .query(reg("chr1:10000-30000"))
         .unwrap()
         .map(|r| r.unwrap().position().unwrap())
         .collect();

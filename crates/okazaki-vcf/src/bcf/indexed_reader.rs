@@ -6,10 +6,11 @@ use std::io::{self, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 
 use okazaki_bgzf::VirtualPosition;
-use okazaki_core::Region;
+use okazaki_core::{Region, TryIntoRegion};
 use okazaki_csi::{Chunk, merge_chunks};
 
 use super::Reader;
+use crate::compression::EofBlockCheck;
 use crate::csi;
 use crate::header::Header;
 use crate::indexing::{interval_overlaps, merge_intervals};
@@ -43,9 +44,8 @@ use crate::record::Record;
 ///
 /// let mut reader = bcf::IndexedReader::new(Cursor::new(data), index)?;
 /// reader.read_header()?;
-/// let region = "chr1:5,003-90,000".parse()?;
 /// let hits: Vec<u64> = reader
-///     .query(&region)?
+///     .query("chr1:5,003-90,000")?
 ///     .map(|r| r?.position())
 ///     .collect::<std::io::Result<_>>()?;
 /// assert_eq!(hits, [5_000, 90_000]);
@@ -57,6 +57,7 @@ pub struct IndexedReader<R> {
     /// BCF contig index by contig name, set by [`IndexedReader::read_header`].
     contigs: Option<HashMap<String, usize>>,
     index: csi::Index,
+    eof: EofBlockCheck,
 }
 
 impl IndexedReader<BufReader<File>> {
@@ -81,7 +82,9 @@ impl IndexedReader<BufReader<File>> {
     pub fn from_paths(path: impl AsRef<Path>, csi_path: impl AsRef<Path>) -> io::Result<Self> {
         let index = csi::Index::read_from_path(csi_path)?;
         let file = BufReader::new(File::open(path)?);
-        Self::new(file, index)
+        let mut reader = Self::new(file, index)?;
+        reader.eof.check(reader.reader.inner.get_mut())?;
+        Ok(reader)
     }
 }
 
@@ -106,12 +109,32 @@ impl<R> IndexedReader<R> {
             reader: Reader::from_decompressed(okazaki_bgzf::Reader::new(inner)),
             contigs: None,
             index,
+            eof: EofBlockCheck::default(),
         })
     }
 
     /// The CSI index.
     pub fn index(&self) -> &csi::Index {
         &self.index
+    }
+
+    /// Returns `true` if the file does not end with the BGZF end-of-file marker block.
+    ///
+    /// The file is checked once, when a path constructor opens it, or else by
+    /// [`read_header`](Self::read_header), by comparing its last 28 bytes with the marker as
+    /// htslib's `bgzf_check_EOF` does; this is `false` before that. Such a file is read by
+    /// default, as bcftools reads it with the warning "No BGZF EOF marker; file may be
+    /// truncated"; [`set_require_eof_block(true)`](Self::set_require_eof_block) makes it an
+    /// error.
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof.missing()
+    }
+
+    /// Sets whether the file must end with the BGZF end-of-file marker block (default `false`).
+    /// With `true`, [`read_header`](Self::read_header) and the queries fail with
+    /// [`io::ErrorKind::UnexpectedEof`] for a file without it.
+    pub fn set_require_eof_block(&mut self, require: bool) {
+        self.eof.set_require(require);
     }
 }
 
@@ -122,6 +145,7 @@ impl<R: Read + Seek> IndexedReader<R> {
     ///
     /// Returns an error if seeking fails, and the errors listed for [`Reader::read_header`].
     pub fn read_header(&mut self) -> io::Result<Header> {
+        self.eof.check(self.reader.inner.get_mut())?;
         self.reader
             .inner
             .seek_to_virtual_position(VirtualPosition::MIN)?;
@@ -139,12 +163,17 @@ impl<R: Read + Seek> IndexedReader<R> {
     /// Returns the records that overlap `region`, in file order. Records are read lazily as
     /// the iterator advances.
     ///
+    /// `region` is a [`Region`] or a region string such as `"chr1:100-200"`.
+    ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::InvalidInput`] if [`read_header`](Self::read_header) has not
-    /// been called or the region names a contig missing from the header. The iterator yields an
-    /// error if seeking or reading fails, or a record is malformed.
-    pub fn query(&mut self, region: &Region) -> io::Result<Query<'_, R>> {
+    /// Returns [`io::ErrorKind::InvalidInput`] if `region` is a string that is not a valid
+    /// region, [`read_header`](Self::read_header) has not been called, or the region names a
+    /// contig missing from the header. The iterator yields an error if seeking or reading fails,
+    /// or a record is malformed.
+    pub fn query(&mut self, region: impl TryIntoRegion) -> io::Result<Query<'_, R>> {
+        let region = &region.try_into_region()?;
+        self.eof.check(self.reader.inner.get_mut())?;
         let contigs = self.contigs.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -184,6 +213,7 @@ impl<R: Read + Seek> IndexedReader<R> {
     /// called or any region names a contig missing from the BCF header. The iterator yields errors
     /// if seeking, reading, or decoding fails.
     pub fn query_regions(&mut self, regions: &[Region]) -> io::Result<MultiQuery<'_, R>> {
+        self.eof.check(self.reader.inner.get_mut())?;
         let contigs = self.contigs.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -273,7 +303,7 @@ impl<R: Read + Seek> Query<'_, R> {
             }
             if end > self.start {
                 let mut record = Record::default();
-                self.reader.decode_raw(&mut record)?;
+                self.reader.decode_raw(&mut record, None)?;
                 return Ok(Some(record));
             }
         }
@@ -357,7 +387,7 @@ impl<R: Read + Seek> MultiQuery<'_, R> {
             let (beg, end) = crate::bcf::site_interval(pos, rlen);
             if interval_overlaps(&self.intervals, tid, beg, end) {
                 let mut record = Record::default();
-                self.reader.decode_raw(&mut record)?;
+                self.reader.decode_raw(&mut record, None)?;
                 return Ok(Some(record));
             }
         }

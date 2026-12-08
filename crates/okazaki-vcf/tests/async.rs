@@ -360,7 +360,7 @@ async fn async_tabix_queries_use_htslib_record_extents() {
     let mut all = Vec::new();
     for (i, &end) in ENDS.iter().enumerate() {
         for (pos, hit) in [(end, true), (end + 1, false)] {
-            let mut query = reader.query(&region(i, pos)).unwrap();
+            let mut query = reader.query(region(i, pos)).unwrap();
             assert_eq!(
                 query.read_record(&mut rec).await.unwrap(),
                 hit,

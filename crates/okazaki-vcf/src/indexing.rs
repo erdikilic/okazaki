@@ -274,6 +274,28 @@ pub(crate) fn is_reference_block(alt: &[u8]) -> bool {
     alt == b"<*>" || alt == b"<NON_REF>"
 }
 
+/// Returns the reference length `rlen` as htslib 1.24 computes it (`vcf.c` `get_rlen`) from the
+/// 0-based position `pos0`, the length of REF, INFO `END` (`0` when absent), the largest
+/// `|SVLEN|` over the ALT alleles for which SVLEN gives the reference length (`0` when none),
+/// and the largest FORMAT `LEN` of a `<*>` or `<NON_REF>` record (`0` when none).
+///
+/// The record ends at the largest of `END`, `pos0 + |SVLEN| + 1` (or `END` without SVLEN) and
+/// `pos0 + LEN` (or `END` without LEN); `rlen` is that end minus `pos0`, but at least the
+/// length of REF.
+pub(crate) fn reference_length(pos0: i64, len_ref: i64, end: i64, svlen: i64, fmt_len: i64) -> i64 {
+    let mut len = svlen;
+    if len == 0 && end != 0 {
+        len = if end > pos0 { end - pos0 - 1 } else { 0 };
+    }
+    let end_svlen = pos0 + len + 1;
+    let mut len = fmt_len;
+    if len == 0 && end != 0 {
+        len = if end > pos0 { end - pos0 } else { 0 };
+    }
+    let end_fmtlen = pos0 + len;
+    (end.max(end_svlen).max(end_fmtlen) - pos0).max(len_ref)
+}
+
 /// Largest number of ALT alleles htslib reads from one VCF line.
 const MAX_ALT_ALLELES: usize = 65_535;
 

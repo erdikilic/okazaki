@@ -13,8 +13,12 @@ keywords = ["bioinformatics", "vcf", "bcf", "tabix", "variants"]
 categories = ["science::bioinformatics", "parser-implementations"]
 
 [features]
-default = ["rayon"]
+default = ["libdeflate", "rayon"]
+libdeflate = ["okazaki-bgzf/libdeflate", "okazaki-csi/libdeflate"]
+zlib-rs = ["okazaki-bgzf/zlib-rs", "okazaki-csi/zlib-rs"]
 rayon = ["dep:rayon", "dep:crossbeam-channel", "okazaki-bgzf/rayon"]
+ndarray = ["dep:ndarray"]
+serde = ["dep:serde", "okazaki-core/serde"]
 async = ["dep:async-compression", "dep:tokio", "okazaki-bgzf/async"]
 
 [dependencies]
@@ -22,13 +26,16 @@ async-compression = { workspace = true, optional = true, features = ["gzip"] }
 crossbeam-channel = { workspace = true, optional = true }
 flate2.workspace = true
 memchr.workspace = true
+ndarray = { workspace = true, optional = true }
 okazaki-bgzf.workspace = true
 okazaki-core.workspace = true
 okazaki-csi.workspace = true
 rayon = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["fs", "io-util"] }
 
 [dev-dependencies]
+serde_json = "1"
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt"] }
 
 [lints]

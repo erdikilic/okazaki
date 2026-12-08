@@ -6,6 +6,8 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use okazaki_bgzf::EofBlockStatus;
+
 use super::{BcfDicts, Reader, RecordRef, invalid};
 use crate::batch_error::{AFTER_LAST_BATCH, EarliestError};
 use crate::header::Header;
@@ -191,6 +193,10 @@ enum Source {
 /// [`BcfBatch`] arenas and dispatched to a Rayon thread pool for parallel validation and user
 /// processing.
 ///
+/// BGZF input that ends without the BGZF end-of-file marker block is read to its end, as htslib
+/// reads it with a warning, and reported through [`eof_block_status`](Self::eof_block_status);
+/// [`set_require_eof_block(true)`](Self::set_require_eof_block) makes it an error.
+///
 /// Requires the `rayon` crate feature.
 pub struct ParallelReader {
     header: Header,
@@ -198,6 +204,9 @@ pub struct ParallelReader {
     source: Source,
     batch_bytes: usize,
     require_eof_block: bool,
+    /// Whether the last pass over BGZF input reached its end without the end-of-file marker
+    /// block.
+    eof_status: EofBlockStatus,
     max_seam_bytes: usize,
 }
 
@@ -238,7 +247,8 @@ impl ParallelReader {
                     dicts,
                     source: Source::BgzfFile { file, header_bytes },
                     batch_bytes: DEFAULT_BATCH_BYTES,
-                    require_eof_block: true,
+                    require_eof_block: false,
+                    eof_status: EofBlockStatus::default(),
                     max_seam_bytes: MAX_SEAM_BYTES,
                 });
             }
@@ -250,7 +260,8 @@ impl ParallelReader {
                 dicts,
                 source: Source::Plain(Box::new(reader)),
                 batch_bytes: DEFAULT_BATCH_BYTES,
-                require_eof_block: true,
+                require_eof_block: false,
+                eof_status: EofBlockStatus::default(),
                 max_seam_bytes: MAX_SEAM_BYTES,
             });
         }
@@ -300,7 +311,8 @@ impl ParallelReader {
                     header_bytes,
                 },
                 batch_bytes: DEFAULT_BATCH_BYTES,
-                require_eof_block: true,
+                require_eof_block: false,
+                eof_status: EofBlockStatus::default(),
                 max_seam_bytes: MAX_SEAM_BYTES,
             })
         } else {
@@ -313,7 +325,8 @@ impl ParallelReader {
                 dicts,
                 source: Source::Plain(Box::new(buf_reader)),
                 batch_bytes: DEFAULT_BATCH_BYTES,
-                require_eof_block: true,
+                require_eof_block: false,
+                eof_status: EofBlockStatus::default(),
                 max_seam_bytes: MAX_SEAM_BYTES,
             })
         }
@@ -335,10 +348,27 @@ impl ParallelReader {
         self
     }
 
-    /// Sets whether BGZF input must end with the BGZF end-of-file marker block (default `true`).
+    /// Sets whether BGZF input must end with the BGZF end-of-file marker block (default `false`).
+    ///
+    /// By default, input that ends right after a complete block is read to that point, as
+    /// htslib does with a warning, and the handle of [`eof_block_status`](Self::eof_block_status)
+    /// reports it. With `true` the pass fails with
+    /// [`io::ErrorKind::UnexpectedEof`] after the batches before the end. Input cut inside a
+    /// block is an error either way.
     pub fn set_require_eof_block(&mut self, require: bool) -> &mut Self {
         self.require_eof_block = require;
         self
+    }
+
+    /// Returns a handle that reports, once a pass has read BGZF input to its end, whether the
+    /// input ended right after a block holding data, without the BGZF end-of-file marker block.
+    ///
+    /// The passes consume the reader, so take the handle before the pass and ask
+    /// [`EofBlockStatus::eof_block_missing`] afterwards. The records read are complete, but the
+    /// file may have been cut short at a block boundary; htslib reads such a file with the
+    /// warning "EOF marker is absent". Always `false` for input that is not BGZF.
+    pub fn eof_block_status(&self) -> EofBlockStatus {
+        self.eof_status.clone()
     }
 
     #[cfg(test)]
@@ -396,6 +426,7 @@ impl ParallelReader {
         let errors = EarliestError::new();
         let on_pool = pool.current_thread_index().is_some();
         let require_eof = self.require_eof_block;
+        let eof_status = self.eof_status;
         let expected_samples = self.dicts.samples();
         let max_seam_bytes = self.max_seam_bytes;
 
@@ -445,30 +476,35 @@ impl ParallelReader {
 
             let feed_res: io::Result<()> = match self.source {
                 Source::BgzfFile { file, header_bytes } => {
-                    let mut batch_reader = okazaki_bgzf::ReaderBuilder::new()
+                    match okazaki_bgzf::ReaderBuilder::new()
                         .set_worker_count(worker_nz)
                         .set_require_eof_block(require_eof)
-                        .build_batch_reader(file);
-                    feed_bgzf_batches(
-                        &mut batch_reader,
-                        header_bytes,
-                        &mut framer,
-                        &recycle_rx,
-                        pool,
-                        on_pool,
-                        &aborted,
-                        &mut dispatch,
-                    )
+                        .set_eof_block_status(eof_status.clone())
+                        .build_batch_reader(file)
+                    {
+                        Ok(mut batch_reader) => feed_bgzf_batches(
+                            &mut batch_reader,
+                            header_bytes,
+                            &mut framer,
+                            &recycle_rx,
+                            pool,
+                            on_pool,
+                            &aborted,
+                            &mut dispatch,
+                        ),
+                        Err(e) => Err(e),
+                    }
                 },
                 Source::BgzfStream {
                     reader,
                     header_bytes,
-                } => {
-                    let mut batch_reader = okazaki_bgzf::ReaderBuilder::new()
-                        .set_worker_count(worker_nz)
-                        .set_require_eof_block(require_eof)
-                        .build_batch_reader(reader);
-                    feed_bgzf_batches(
+                } => match okazaki_bgzf::ReaderBuilder::new()
+                    .set_worker_count(worker_nz)
+                    .set_require_eof_block(require_eof)
+                    .set_eof_block_status(eof_status.clone())
+                    .build_batch_reader(reader)
+                {
+                    Ok(mut batch_reader) => feed_bgzf_batches(
                         &mut batch_reader,
                         header_bytes,
                         &mut framer,
@@ -477,7 +513,8 @@ impl ParallelReader {
                         on_pool,
                         &aborted,
                         &mut dispatch,
-                    )
+                    ),
+                    Err(e) => Err(e),
                 },
                 Source::Plain(mut reader) => {
                     let mut buf = vec![0u8; 256 * 1024];

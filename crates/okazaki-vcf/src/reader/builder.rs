@@ -10,8 +10,9 @@ use crate::compression::{Compression, DecoderSettings};
 /// Builder for a VCF [`Reader`] over plain, BGZF-compressed or gzip-compressed input.
 ///
 /// By default the compression is detected from the first bytes of the input, BGZF is inflated on
-/// the calling thread, and BGZF input must end with the BGZF end-of-file marker block.
-/// [`Reader::from_path`] uses these defaults.
+/// the calling thread, and BGZF input that ends without the BGZF end-of-file marker block is
+/// read to its end and reported by [`Reader::eof_block_missing`], as htslib reads it with a
+/// warning. [`Reader::from_path`] uses these defaults.
 ///
 /// ```
 /// use std::io::Write;
@@ -31,6 +32,37 @@ use crate::compression::{Compression, DecoderSettings};
 ///     .build_from_reader(std::io::Cursor::new(data))?;
 /// reader.read_header()?;
 /// assert_eq!(reader.records().count(), 1);
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// A `.vcf.gz` without the end-of-file marker block is read and reported by default, and is an
+/// error in strict mode:
+///
+/// ```
+/// use std::io::{Cursor, ErrorKind, Write};
+///
+/// use okazaki_vcf::ReaderBuilder;
+///
+/// let mut bgzf = okazaki_bgzf::Writer::new(Vec::new());
+/// bgzf.write_all(
+///     b"##fileformat=VCFv4.3\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+///       chr1\t10\t.\tA\tC\t.\t.\t.\n",
+/// )?;
+/// let mut data = bgzf.finish()?;
+/// // Drops the end-of-file marker block, as a writer that never finished would.
+/// data.truncate(data.len() - okazaki_bgzf::EOF_BLOCK.len());
+///
+/// let mut reader = ReaderBuilder::new().build_from_reader(Cursor::new(data.clone()))?;
+/// reader.read_header()?;
+/// assert_eq!(reader.records().count(), 1);
+/// assert!(reader.eof_block_missing());
+///
+/// let mut strict = ReaderBuilder::new()
+///     .set_require_eof_block(true)
+///     .build_from_reader(Cursor::new(data))?;
+/// strict.read_header()?;
+/// let err = strict.records().last().unwrap().unwrap_err();
+/// assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
 /// # Ok::<(), std::io::Error>(())
 /// ```
 #[derive(Debug, Clone, Default)]
@@ -61,9 +93,12 @@ impl ReaderBuilder {
         self
     }
 
-    /// Sets whether BGZF input must end with the BGZF end-of-file marker block (default `true`).
-    /// With `false`, input that ends after any complete block is read to that point; see
-    /// `okazaki_bgzf::Reader::set_require_eof_block`.
+    /// Sets whether BGZF input must end with the BGZF end-of-file marker block (default `false`).
+    ///
+    /// By default, input that ends right after a complete block is read to that point, as
+    /// htslib does with a warning, and [`Reader::eof_block_missing`] reports it. With `true` it
+    /// fails with [`io::ErrorKind::UnexpectedEof`] after the records before the end. Input cut
+    /// inside a block is an error either way.
     #[must_use]
     pub fn set_require_eof_block(mut self, require: bool) -> Self {
         self.settings.require_eof_block = require;
@@ -81,9 +116,8 @@ impl ReaderBuilder {
         self,
         path: impl AsRef<Path>,
     ) -> io::Result<Reader<Box<dyn BufRead + Send>>> {
-        self.settings
-            .decoder_from_path(path.as_ref())
-            .map(Reader::new)
+        let (stream, status) = self.settings.decoder_from_path(path.as_ref())?;
+        Ok(Reader::with_eof_status(stream, status))
     }
 
     /// Builds a reader over `reader`, such as a file, `stdin` or a pipe. The bytes read to
@@ -97,6 +131,7 @@ impl ReaderBuilder {
         self,
         reader: R,
     ) -> io::Result<Reader<Box<dyn BufRead + Send>>> {
-        self.settings.decoder(reader).map(Reader::new)
+        let (stream, status) = self.settings.decoder(reader)?;
+        Ok(Reader::with_eof_status(stream, status))
     }
 }

@@ -22,6 +22,7 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 ///
 /// Values of every kind but [`Number::Count`]`(1)` are typed as lists, except for `Flag` fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Number {
     /// A fixed number of values.
@@ -87,6 +88,7 @@ impl fmt::Display for Number {
 
 /// The `Type` attribute of an INFO or FORMAT definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Type {
     /// 32-bit signed integer.
     Integer,
@@ -622,6 +624,38 @@ impl Header {
         }
         self.samples = indices.iter().map(|&i| self.samples[i].clone()).collect();
         Ok(indices)
+    }
+
+    /// Adds the INFO `AC` and `AN` definitions that `bcftools view` adds when it recomputes
+    /// them for a sample subset, each unless the header defines that INFO key already:
+    ///
+    /// ```text
+    /// ##INFO=<ID=AC,Number=A,Type=Integer,Description="Allele count in genotypes">
+    /// ##INFO=<ID=AN,Number=1,Type=Integer,Description="Total number of alleles in called genotypes">
+    /// ```
+    ///
+    /// The lines are appended, so the BCF string dictionary keeps the indices of the existing
+    /// keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`push_record`](Self::push_record); none occur for these lines.
+    pub fn add_ac_an_definitions(&mut self) -> io::Result<()> {
+        for (id, line) in [
+            (
+                "AC",
+                "INFO=<ID=AC,Number=A,Type=Integer,Description=\"Allele count in genotypes\">",
+            ),
+            (
+                "AN",
+                "INFO=<ID=AN,Number=1,Type=Integer,Description=\"Total number of alleles in called genotypes\">",
+            ),
+        ] {
+            if self.info(id).is_none() {
+                self.push_record(HeaderRecord::parse(line)?)?;
+            }
+        }
+        Ok(())
     }
 
     /// Returns the INFO definition with key `id`.

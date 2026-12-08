@@ -103,6 +103,60 @@ impl Record {
         Ok(())
     }
 
+    /// Keeps the sample columns at the 0-based `indices`, in that order, writing `.` for an
+    /// index beyond the record's sample columns; with no index, FORMAT is dropped too. The
+    /// fixed columns are copied as they are, so the record is not parsed again. `scratch` and
+    /// `spans` are reused buffers.
+    pub(crate) fn select_samples(
+        &mut self,
+        indices: &[usize],
+        scratch: &mut String,
+        spans: &mut Vec<(usize, usize)>,
+    ) -> io::Result<()> {
+        if usize::from(self.col_count) < MAX_FIXED {
+            return Ok(());
+        }
+        spans.clear();
+        if self.ends[8] < self.line.len() {
+            let base = self.ends[8] + 1;
+            let mut start = base;
+            for tab in memchr_iter(b'\t', &self.line.as_bytes()[base..]) {
+                spans.push((start, base + tab));
+                start = base + tab + 1;
+            }
+            spans.push((start, self.line.len()));
+        }
+        scratch.clear();
+        if indices.is_empty() {
+            scratch.push_str(&self.line[..self.ends[7]]);
+        } else {
+            scratch.push_str(&self.line[..self.ends[8]]);
+            for &i in indices {
+                scratch.push('\t');
+                match spans.get(i) {
+                    Some(&(start, end)) => scratch.push_str(&self.line[start..end]),
+                    None => scratch.push('.'),
+                }
+            }
+        }
+        std::mem::swap(&mut self.line, scratch);
+        self.index()
+    }
+
+    /// Replaces the INFO column with `info`, copying the other columns as they are. `scratch`
+    /// is a reused buffer.
+    pub(crate) fn replace_info(&mut self, info: &str, scratch: &mut String) -> io::Result<()> {
+        if self.col_count < 8 {
+            return Ok(());
+        }
+        scratch.clear();
+        scratch.push_str(&self.line[..=self.ends[6]]);
+        scratch.push_str(info);
+        scratch.push_str(&self.line[self.ends[7]..]);
+        std::mem::swap(&mut self.line, scratch);
+        self.index()
+    }
+
     /// The whole line, without a line terminator.
     pub fn as_str(&self) -> &str {
         &self.line

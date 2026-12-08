@@ -402,3 +402,37 @@ fn info_keys_without_values_and_empty_strings_match_bcftools() {
     let ours: Vec<Record> = reader.records().collect::<io::Result<_>>().unwrap();
     assert_eq!(lines(ours), expected);
 }
+
+#[test]
+fn indexed_bcf_writer_rejects_out_of_range_chrom() {
+    let header = Header::parse(
+        b"##fileformat=VCFv4.3\n\
+          ##contig=<ID=chr1,length=1000>\n\
+          #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+    )
+    .unwrap();
+    let mut plain = bcf::Writer::from_uncompressed(Vec::new());
+    plain.write_header(&header).unwrap();
+    plain
+        .write_record(&Record::parse("chr1\t10\t.\tA\tC\t.\t.\t.").unwrap())
+        .unwrap();
+    let raw = plain.into_inner();
+    let mut reader = bcf::Reader::from_decompressed(raw.as_slice());
+    reader.read_header().unwrap();
+    let rec = reader.read_record_ref().unwrap().unwrap();
+    let base_shared = rec.shared_bytes().to_vec();
+    let base_indiv = rec.indiv_bytes().to_vec();
+
+    for bad_chrom in [-1i32, 1i32] {
+        let mut shared = base_shared.clone();
+        shared[0..4].copy_from_slice(&bad_chrom.to_le_bytes());
+        let bad_ref = bcf::RecordRef::parse(&shared, &base_indiv).unwrap();
+        let mut writer = bcf::WriterBuilder::new()
+            .set_index(true)
+            .build_from_writer(Vec::new())
+            .unwrap();
+        writer.write_header(&header).unwrap();
+        let err = writer.write_record_ref(&bad_ref).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "chrom={bad_chrom}");
+    }
+}

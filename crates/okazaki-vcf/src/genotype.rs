@@ -3,8 +3,68 @@
 use std::str::FromStr;
 use std::{fmt, io};
 
+/// Genotype class for cohort analysis: `HomRef = 0`, `Het = 1`, `HomAlt = 2`, `Missing = 3`.
+///
+/// A genotype with any missing allele is `Missing`, and the class uses every allele, whatever
+/// the ploidy: two or more distinct alleles make `Het`, all `0` make `HomRef`, and one
+/// repeated non-zero allele makes `HomAlt`.
+///
+/// The codes are those of cyvcf2's `gt_types` with `gts012=True`, but the classes are not
+/// always cyvcf2's: cyvcf2 by default (`gts012=False`) codes HOM_ALT as 3 and UNKNOWN as 2,
+/// with `strict_gt=False` it classifies a partially missing call by its called allele, and it
+/// reads only the first two alleles. Codes on the same genotypes (cyvcf2 1.x `as_gts`):
+///
+/// | GT | okazaki | cyvcf2 default | cyvcf2 `gts012` | cyvcf2 `gts012`, `strict_gt` |
+/// |---|---|---|---|---|
+/// | `0/0`, haploid `0` | 0 | 0 | 0 | 0 |
+/// | `0/1`, `1/2` | 1 | 1 | 1 | 1 |
+/// | `1/1`, `2/2`, haploid `1` | 2 | 3 | 2 | 2 |
+/// | `./.`, `.` | 3 | 2 | 3 | 3 |
+/// | `0/.` | 3 | 0 | 0 | 3 |
+/// | `./1` | 3 | 1 | 1 | 3 |
+/// | `0/0/1` | 1 | 0 | 0 | 0 |
+///
+/// Code ported from cyvcf2's default `v.gt_types == 3` (HOM_ALT) therefore compares with
+/// [`GenotypeClass::HomAlt`], whose code is 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[repr(u8)]
+pub enum GenotypeClass {
+    /// Homozygous reference (all alleles are `0`, e.g. `0/0`, `0|0`, or haploid `0`).
+    HomRef = 0,
+    /// Heterozygous (contains at least two distinct called alleles, e.g. `0/1`, `1/2`).
+    Het = 1,
+    /// Homozygous alternate (all alleles are the same non-zero ALT allele, e.g. `1/1`, `2|2`, or
+    /// haploid `1`).
+    HomAlt = 2,
+    /// No allele, or any allele missing (`./.`, `.`, `0/.`, `./1`).
+    Missing = 3,
+}
+
+impl GenotypeClass {
+    /// Returns the compact `u8` code (`0` = HomRef, `1` = Het, `2` = HomAlt, `3` = Missing).
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a `u8` code back into a [`GenotypeClass`] (any value `>= 3` maps to `Missing`).
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(code: u8) -> Self {
+        match code {
+            0 => Self::HomRef,
+            1 => Self::Het,
+            2 => Self::HomAlt,
+            _ => Self::Missing,
+        }
+    }
+}
+
 /// Whether an allele is phased with the allele before it (`|`) or not (`/`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Phasing {
     /// `|`.
     Phased,
@@ -14,6 +74,7 @@ pub enum Phasing {
 
 /// One allele of a [`Genotype`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Allele {
     /// Allele index: `0` for REF, `n` for the `n`-th ALT; `None` for a missing call (`.`).
     pub index: Option<usize>,
@@ -40,6 +101,7 @@ pub struct Allele {
 /// # Ok::<(), std::io::Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Genotype {
     alleles: Vec<Allele>,
 }
@@ -134,6 +196,90 @@ impl Genotype {
     /// Returns `true` if every allele is phased, including a phased first allele.
     pub fn is_phased(&self) -> bool {
         self.alleles.iter().all(|a| a.phasing == Phasing::Phased)
+    }
+
+    /// Classifies this genotype as [`GenotypeClass::HomRef`], [`GenotypeClass::Het`],
+    /// [`GenotypeClass::HomAlt`], or [`GenotypeClass::Missing`].
+    #[inline]
+    #[must_use]
+    pub fn classify(&self) -> GenotypeClass {
+        if self.alleles.is_empty() {
+            return GenotypeClass::Missing;
+        }
+        let mut first: Option<usize> = None;
+        let mut het = false;
+        for a in &self.alleles {
+            let Some(idx) = a.index else {
+                return GenotypeClass::Missing;
+            };
+            match first {
+                None => first = Some(idx),
+                Some(f) if f != idx => het = true,
+                Some(_) => {},
+            }
+        }
+        if het {
+            GenotypeClass::Het
+        } else if first == Some(0) {
+            GenotypeClass::HomRef
+        } else {
+            GenotypeClass::HomAlt
+        }
+    }
+
+    /// Returns the number of alternate (non-zero) alleles, or `None` if any allele is missing.
+    #[inline]
+    #[must_use]
+    pub fn alt_allele_count(&self) -> Option<u8> {
+        if self.alleles.is_empty() {
+            return None;
+        }
+        let mut alts = 0u8;
+        for a in &self.alleles {
+            let idx = a.index?;
+            if idx > 0 {
+                alts = alts.saturating_add(1);
+            }
+        }
+        Some(alts)
+    }
+
+    /// Returns `true` if the genotype has no allele or any allele is missing (`.`), as for
+    /// `./.`, `0/.` and `./1`; the genotypes that [`classify`](Self::classify) as
+    /// [`GenotypeClass::Missing`].
+    #[inline]
+    #[must_use]
+    pub fn is_any_missing(&self) -> bool {
+        self.alleles.is_empty() || self.alleles.iter().any(|a| a.index.is_none())
+    }
+
+    /// Returns `true` if the genotype has no allele or every allele is missing (`.`), as for
+    /// `./.` and `.` but not `0/.`.
+    #[inline]
+    #[must_use]
+    pub fn is_all_missing(&self) -> bool {
+        self.alleles.iter().all(|a| a.index.is_none())
+    }
+
+    /// Returns `true` if this genotype is classified as [`GenotypeClass::HomRef`].
+    #[inline]
+    #[must_use]
+    pub fn is_hom_ref(&self) -> bool {
+        self.classify() == GenotypeClass::HomRef
+    }
+
+    /// Returns `true` if this genotype is classified as [`GenotypeClass::Het`].
+    #[inline]
+    #[must_use]
+    pub fn is_het(&self) -> bool {
+        self.classify() == GenotypeClass::Het
+    }
+
+    /// Returns `true` if this genotype is classified as [`GenotypeClass::HomAlt`].
+    #[inline]
+    #[must_use]
+    pub fn is_hom_alt(&self) -> bool {
+        self.classify() == GenotypeClass::HomAlt
     }
 }
 

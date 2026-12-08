@@ -72,7 +72,7 @@ fn query_ours<R: io::Read + Seek>(
     end: u64,
 ) -> Vec<u64> {
     reader
-        .query(&reg(chrom, start, end))
+        .query(reg(chrom, start, end))
         .unwrap()
         .map(|r| r.unwrap().position().unwrap())
         .collect()
@@ -335,10 +335,7 @@ fn built_csi_for_bcf_answers_queries() {
 
     let mut ours_with_ours = bcf::IndexedReader::from_path(&path).unwrap();
     assert_eq!(
-        ours_with_ours
-            .query(&reg("chr1", 1, 10))
-            .unwrap_err()
-            .kind(),
+        ours_with_ours.query(reg("chr1", 1, 10)).unwrap_err().kind(),
         io::ErrorKind::InvalidInput
     );
     assert_eq!(
@@ -353,7 +350,7 @@ fn built_csi_for_bcf_answers_queries() {
         let expected = expected_positions(&records, chrom, start, end);
         total += expected.len();
         let got: Vec<Record> = ours_with_ours
-            .query(&reg(chrom, start, end))
+            .query(reg(chrom, start, end))
             .unwrap()
             .collect::<io::Result<_>>()
             .unwrap();
@@ -370,7 +367,7 @@ fn built_csi_for_bcf_answers_queries() {
     assert!(total > 1_000, "queries found only {total} records");
     assert_eq!(
         ours_with_ours
-            .query(&reg("chrUn", 1, 1_000))
+            .query(reg("chrUn", 1, 1_000))
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidInput
@@ -378,7 +375,7 @@ fn built_csi_for_bcf_answers_queries() {
     assert!("chr1:10-9".parse::<Region>().is_err());
     let all: usize = ["chr1", "chr2"]
         .iter()
-        .map(|c| ours_with_ours.query(&reg(c, 1, 1 << 31)).unwrap().count())
+        .map(|c| ours_with_ours.query(reg(c, 1, 1 << 31)).unwrap().count())
         .sum();
     assert_eq!(all, records.len());
 }
@@ -466,7 +463,7 @@ fn csi_grows_deeper_for_long_contigs() {
             .chain((start <= 2_147_483_000 && end >= 2_147_000_000).then_some(2_147_000_000))
             .collect();
         let got: Vec<u64> = ours_reader
-            .query(&reg("chr1", start, end))
+            .query(reg("chr1", start, end))
             .unwrap()
             .map(|r| r.unwrap().position().unwrap())
             .collect();
@@ -624,7 +621,7 @@ fn telomere_pos_zero_with_end_indexes_and_queries_consistently() {
     let mut bcf_reader = bcf::IndexedReader::new(io::Cursor::new(bcf_data), file_csi).unwrap();
     bcf_reader.read_header().unwrap();
     let bcf_query = |r: &mut bcf::IndexedReader<_>, start: u64, end: u64| -> Vec<u64> {
-        r.query(&reg("chr1", start, end))
+        r.query(reg("chr1", start, end))
             .unwrap()
             .map(|rec| rec.unwrap().position().unwrap())
             .collect()
@@ -922,7 +919,7 @@ fn bcf_writer_rlen_matches_bcftools() {
         let end = pos + rlen as u64 - 1;
         let query = |reader: &mut bcf::IndexedReader<_>, at: u64| -> Vec<u64> {
             reader
-                .query(&reg(chrom, at, at))
+                .query(reg(chrom, at, at))
                 .unwrap()
                 .map(|r| r.unwrap().position().unwrap())
                 .collect()

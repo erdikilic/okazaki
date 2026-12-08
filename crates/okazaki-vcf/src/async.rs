@@ -45,8 +45,8 @@ use std::pin::Pin;
 
 use async_compression::tokio::bufread::GzipDecoder;
 use okazaki_bgzf::r#async::Reader as BgzfReader;
-use okazaki_bgzf::{VirtualPosition, is_bgzf};
-use okazaki_core::Region;
+use okazaki_bgzf::{EofBlockStatus, VirtualPosition, is_bgzf};
+use okazaki_core::{Region, TryIntoRegion};
 use okazaki_csi::{Chunk, merge_chunks};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncSeek, AsyncWrite, AsyncWriteExt,
@@ -54,6 +54,7 @@ use tokio::io::{
 };
 
 use crate::bcf::{self, BcfDicts, DecodedField, MAX_PREALLOC_BYTES, RecordRef as BcfRecordRef};
+use crate::compression::EofBlockCheck;
 use crate::header::Header;
 use crate::indexing::{FORMAT_VCF, interval_overlaps, merge_intervals};
 use crate::record::Record;
@@ -67,8 +68,8 @@ pub type Decompressed = BufReader<Pin<Box<dyn AsyncRead + Send>>>;
 const MAGIC_LEN: usize = 64;
 
 /// Detects BGZF, gzip, or uncompressed input from its leading bytes and wraps it in a buffered
-/// async decoder.
-async fn open_decompressed<R>(mut inner: R) -> io::Result<Decompressed>
+/// async decoder; returns it with the report of a missing BGZF end-of-file marker block.
+async fn open_decompressed<R>(mut inner: R) -> io::Result<(Decompressed, EofBlockStatus)>
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
@@ -83,8 +84,11 @@ where
     }
     let (bgzf, gzip) = (is_bgzf(&magic), magic.starts_with(&[0x1f, 0x8b]));
     let stream = Cursor::new(magic).chain(inner);
+    let mut eof_status = EofBlockStatus::default();
     let decoded: Pin<Box<dyn AsyncRead + Send>> = if bgzf {
-        Box::pin(BgzfReader::new(stream))
+        let reader = BgzfReader::new(stream);
+        eof_status = reader.eof_block_status();
+        Box::pin(reader)
     } else if gzip {
         let mut decoder = GzipDecoder::new(BufReader::new(stream));
         decoder.multiple_members(true);
@@ -92,7 +96,37 @@ where
     } else {
         Box::pin(stream)
     };
-    Ok(BufReader::with_capacity(1 << 16, decoded))
+    Ok((BufReader::with_capacity(1 << 16, decoded), eof_status))
+}
+
+/// The end-of-file marker rule of the async readers: reports a missing marker of BGZF input
+/// decoded by this module, and makes it an error in strict mode.
+#[derive(Debug, Clone, Default)]
+struct EofRule {
+    status: EofBlockStatus,
+    require: bool,
+}
+
+impl EofRule {
+    fn new(status: EofBlockStatus) -> Self {
+        Self {
+            status,
+            require: false,
+        }
+    }
+
+    /// Returns `Ok(())` at the end of the input, or the strict-mode error.
+    fn at_end(&self) -> io::Result<()> {
+        if self.require && self.status.eof_block_missing() {
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "BGZF stream ends without the end-of-file marker block; the input is probably \
+                 truncated",
+            ))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// An asynchronous VCF reader. Call [`Reader::read_header`] once, then
@@ -100,6 +134,7 @@ where
 #[derive(Debug)]
 pub struct Reader<R> {
     inner: R,
+    eof: EofRule,
 }
 
 impl<R> Reader<R> {
@@ -117,12 +152,41 @@ impl<R> Reader<R> {
     pub fn into_inner(self) -> R {
         self.inner
     }
+
+    /// Returns `true` if the input is BGZF decoded by [`Reader::from_path`] or
+    /// [`Reader::from_compressed`], has been read to its end, and ended right after a block holding
+    /// data, without the BGZF end-of-file marker block.
+    ///
+    /// The records read are complete, but the file may have been cut short at a block boundary;
+    /// htslib reads such a file with the warning "EOF marker is absent". Such input is read by
+    /// default; [`set_require_eof_block(true)`](Self::set_require_eof_block) makes it an error.
+    /// Always `false` for other input and for a reader created with [`new`](Self::new).
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof.status.eof_block_missing()
+    }
+
+    /// Returns a handle that reports what [`eof_block_missing`](Self::eof_block_missing) does,
+    /// and stays valid after this reader is moved or consumed.
+    pub fn eof_block_status(&self) -> EofBlockStatus {
+        self.eof.status.clone()
+    }
+
+    /// Sets whether BGZF input must end with the BGZF end-of-file marker block (default
+    /// `false`). With `true`, reading a record at the end of input for which
+    /// [`eof_block_missing`](Self::eof_block_missing) is `true` fails with
+    /// [`io::ErrorKind::UnexpectedEof`], after the records before the end.
+    pub fn set_require_eof_block(&mut self, require: bool) {
+        self.eof.require = require;
+    }
 }
 
 impl<R: AsyncBufRead + Unpin> Reader<R> {
     /// Creates a reader over uncompressed VCF text.
     pub fn new(inner: R) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            eof: EofRule::default(),
+        }
     }
 
     /// Reads the header: the `##` meta lines and the `#CHROM` line.
@@ -167,6 +231,7 @@ impl<R: AsyncBufRead + Unpin> Reader<R> {
         loop {
             let buf = record.buf_mut();
             if self.inner.read_line(buf).await? == 0 {
+                self.eof.at_end()?;
                 return Ok(false);
             }
             let len = buf.trim_end_matches(['\n', '\r']).len();
@@ -199,7 +264,10 @@ impl Reader<Decompressed> {
     where
         R: AsyncRead + Send + Unpin + 'static,
     {
-        Ok(Self::new(open_decompressed(inner).await?))
+        let (decoded, status) = open_decompressed(inner).await?;
+        let mut reader = Self::new(decoded);
+        reader.eof = EofRule::new(status);
+        Ok(reader)
     }
 }
 
@@ -273,12 +341,17 @@ pub struct BcfReader<R> {
     shared: Vec<u8>,
     indiv: Vec<u8>,
     fields: Vec<DecodedField>,
+    eof: EofRule,
 }
 
 impl<R: AsyncRead + Unpin> BcfReader<BgzfReader<R>> {
     /// Creates an asynchronous BCF reader over BGZF-compressed input `inner`.
     pub fn new(inner: R) -> Self {
-        Self::from_decompressed(BgzfReader::new(inner))
+        let bgzf = BgzfReader::new(inner);
+        let status = bgzf.eof_block_status();
+        let mut reader = Self::from_decompressed(bgzf);
+        reader.eof = EofRule::new(status);
+        reader
     }
 }
 
@@ -301,7 +374,10 @@ impl BcfReader<Decompressed> {
     where
         R: AsyncRead + Send + Unpin + 'static,
     {
-        Ok(Self::from_decompressed(open_decompressed(inner).await?))
+        let (decoded, status) = open_decompressed(inner).await?;
+        let mut reader = Self::from_decompressed(decoded);
+        reader.eof = EofRule::new(status);
+        Ok(reader)
     }
 }
 
@@ -314,12 +390,39 @@ impl<R> BcfReader<R> {
             shared: Vec::new(),
             indiv: Vec::new(),
             fields: Vec::new(),
+            eof: EofRule::default(),
         }
     }
 
     /// Returns the BCF header dictionaries populated by [`read_header`](Self::read_header).
     pub fn dicts(&self) -> &BcfDicts {
         &self.dicts
+    }
+
+    /// Returns `true` if the input is BGZF decoded by [`BcfReader::new`], [`BcfReader::from_path`]
+    /// or [`BcfReader::from_compressed`], has been read to its end, and ended right after a block
+    /// holding data, without the BGZF end-of-file marker block.
+    ///
+    /// The records read are complete, but the file may have been cut short at a block boundary;
+    /// htslib reads such a file with the warning "EOF marker is absent". Such input is read by
+    /// default; [`set_require_eof_block(true)`](Self::set_require_eof_block) makes it an error.
+    /// Always `false` for other input and for a reader created with [`from_decompressed`](Self::from_decompressed).
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof.status.eof_block_missing()
+    }
+
+    /// Returns a handle that reports what [`eof_block_missing`](Self::eof_block_missing) does,
+    /// and stays valid after this reader is moved or consumed.
+    pub fn eof_block_status(&self) -> EofBlockStatus {
+        self.eof.status.clone()
+    }
+
+    /// Sets whether BGZF input must end with the BGZF end-of-file marker block (default
+    /// `false`). With `true`, reading a record at the end of input for which
+    /// [`eof_block_missing`](Self::eof_block_missing) is `true` fails with
+    /// [`io::ErrorKind::UnexpectedEof`], after the records before the end.
+    pub fn set_require_eof_block(&mut self, require: bool) {
+        self.eof.require = require;
     }
 
     /// Returns a shared reference to the underlying stream.
@@ -411,6 +514,7 @@ impl<R: AsyncRead + Unpin> BcfReader<R> {
             line,
             ends,
             col_count,
+            None,
         ) {
             line.clear();
             *col_count = 0;
@@ -424,7 +528,10 @@ impl<R: AsyncRead + Unpin> BcfReader<R> {
         let mut n = 0;
         while n < lengths.len() {
             match self.inner.read(&mut lengths[n..]).await {
-                Ok(0) if n == 0 => return Ok(false),
+                Ok(0) if n == 0 => {
+                    self.eof.at_end()?;
+                    return Ok(false);
+                },
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -471,6 +578,7 @@ async fn read_exact_into_async<R: AsyncRead + Unpin>(
 pub struct TabixIndexedReader<R> {
     reader: Reader<BgzfReader<R>>,
     index: tabix::Index,
+    eof: EofBlockCheck,
 }
 
 impl TabixIndexedReader<tokio::fs::File> {
@@ -499,7 +607,12 @@ impl TabixIndexedReader<tokio::fs::File> {
         let index_bytes = tokio::fs::read(tbi_path).await?;
         let index = tabix::Index::read(index_bytes.as_slice())?;
         let file = tokio::fs::File::open(path).await?;
-        Self::new(file, index)
+        let mut reader = Self::new(file, index)?;
+        reader
+            .eof
+            .check_async(reader.reader.inner.get_mut())
+            .await?;
+        Ok(reader)
     }
 }
 
@@ -520,14 +633,36 @@ impl<R> TabixIndexedReader<R> {
         Ok(Self {
             reader: Reader {
                 inner: BgzfReader::new(inner),
+                eof: EofRule::default(),
             },
             index,
+            eof: EofBlockCheck::default(),
         })
     }
 
     /// Returns the tabix index.
     pub fn index(&self) -> &tabix::Index {
         &self.index
+    }
+
+    /// Returns `true` if the file does not end with the BGZF end-of-file marker block.
+    ///
+    /// The file is checked once, when [`from_path`](TabixIndexedReader::from_path) or
+    /// [`from_paths`](TabixIndexedReader::from_paths) opens it, or else by the first
+    /// [`read_header`](Self::read_header) or query read, by comparing its last 28 bytes with the
+    /// marker as htslib's `bgzf_check_EOF` does; this is `false` before that. Such a file is read
+    /// by default, as bcftools reads it with the warning "No BGZF EOF marker; file may be
+    /// truncated"; [`set_require_eof_block(true)`](Self::set_require_eof_block) makes it an
+    /// error.
+    pub fn eof_block_missing(&self) -> bool {
+        self.eof.missing()
+    }
+
+    /// Sets whether the file must end with the BGZF end-of-file marker block (default `false`).
+    /// With `true`, [`read_header`](Self::read_header) and the reads of the queries fail with
+    /// [`io::ErrorKind::UnexpectedEof`] for a file without it.
+    pub fn set_require_eof_block(&mut self, require: bool) {
+        self.eof.set_require(require);
     }
 
     /// Returns a shared reference to the underlying VCF reader.
@@ -553,6 +688,7 @@ impl<R: AsyncRead + AsyncSeek + Unpin> TabixIndexedReader<R> {
     ///
     /// Returns an error if seeking fails or the VCF header is malformed.
     pub async fn read_header(&mut self) -> io::Result<Header> {
+        self.eof.check_async(self.reader.inner.get_mut()).await?;
         self.reader
             .get_mut()
             .seek_to_virtual_position(VirtualPosition::MIN)
@@ -565,11 +701,14 @@ impl<R: AsyncRead + AsyncSeek + Unpin> TabixIndexedReader<R> {
     ///
     /// A contig absent from the index yields no records.
     ///
+    /// `region` is a [`Region`] or a region string such as `"chr1:100-200"`.
+    ///
     /// # Errors
     ///
-    /// Query setup itself does not fail; reading records yields errors if seeking, reading, or
-    /// parsing fails.
-    pub fn query(&mut self, region: &Region) -> io::Result<TabixQuery<'_, R>> {
+    /// Returns [`io::ErrorKind::InvalidInput`] if `region` is a string that is not a valid region.
+    /// Reading records yields errors if seeking, reading, or parsing fails.
+    pub fn query(&mut self, region: impl TryIntoRegion) -> io::Result<TabixQuery<'_, R>> {
+        let region = &region.try_into_region()?;
         let (start, end) = region.to_zero_based();
         let chunks = match self.index.reference_id(region.name()) {
             Some(id) => self.index.query_chunks(id, start, end),
@@ -577,6 +716,7 @@ impl<R: AsyncRead + AsyncSeek + Unpin> TabixIndexedReader<R> {
         };
         Ok(TabixQuery {
             reader: &mut self.reader,
+            eof: &mut self.eof,
             chromosome: region.name().to_owned(),
             meta: self.index.meta,
             start,
@@ -616,6 +756,7 @@ impl<R: AsyncRead + AsyncSeek + Unpin> TabixIndexedReader<R> {
         let chunks = merge_chunks(raw_chunks);
         Ok(TabixMultiQuery {
             reader: &mut self.reader,
+            eof: &mut self.eof,
             ref_ids,
             meta: self.index.meta,
             intervals,
@@ -632,6 +773,8 @@ impl<R: AsyncRead + AsyncSeek + Unpin> TabixIndexedReader<R> {
 #[derive(Debug)]
 pub struct TabixQuery<'a, R> {
     reader: &'a mut Reader<BgzfReader<R>>,
+    /// The end-of-file marker check of the indexed reader, run before the first read.
+    eof: &'a mut EofBlockCheck,
     chromosome: String,
     meta: u8,
     start: u64,
@@ -692,6 +835,7 @@ impl<R: AsyncRead + AsyncSeek + Unpin> TabixQuery<'_, R> {
         if self.done {
             return Ok(false);
         }
+        self.eof.check_async(self.reader.inner.get_mut()).await?;
         while self.next_line(record).await? {
             if record.chromosome() != self.chromosome {
                 continue;
@@ -732,6 +876,8 @@ impl<R: AsyncRead + AsyncSeek + Unpin> TabixQuery<'_, R> {
 #[derive(Debug)]
 pub struct TabixMultiQuery<'a, R> {
     reader: &'a mut Reader<BgzfReader<R>>,
+    /// The end-of-file marker check of the indexed reader, run before the first read.
+    eof: &'a mut EofBlockCheck,
     ref_ids: HashMap<String, usize>,
     meta: u8,
     intervals: Vec<(usize, u64, u64)>,
@@ -788,7 +934,11 @@ impl<R: AsyncRead + AsyncSeek + Unpin> TabixMultiQuery<'_, R> {
     ///
     /// Returns any error from seeking, reading, or parsing a record.
     pub async fn read_record(&mut self, record: &mut Record) -> io::Result<bool> {
-        if self.done || self.intervals.is_empty() {
+        if self.done {
+            return Ok(false);
+        }
+        self.eof.check_async(self.reader.inner.get_mut()).await?;
+        if self.intervals.is_empty() {
             self.done = true;
             return Ok(false);
         }

@@ -92,22 +92,22 @@ fn vcf_writers_and_readers_agree_on_every_compression() {
     let forced = ReaderBuilder::new().set_compression(Compression::Bgzf);
     assert!(read_vcf(forced, io::Cursor::new(plain)).is_err());
 
-    // BGZF without the end-of-file marker block.
+    // BGZF without the end-of-file marker block: read by default, an error in strict mode.
     let cut = single[..single.len() - okazaki_bgzf::EOF_BLOCK.len()].to_vec();
-    assert_eq!(
-        read_vcf(ReaderBuilder::new(), io::Cursor::new(cut.clone()))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::UnexpectedEof
-    );
     for builder in [
         ReaderBuilder::new(),
         ReaderBuilder::new().set_worker_count(two()),
     ] {
-        let lenient = builder.set_require_eof_block(false);
         assert_eq!(
-            read_vcf(lenient, io::Cursor::new(cut.clone())).unwrap(),
+            read_vcf(builder.clone(), io::Cursor::new(cut.clone())).unwrap(),
             expected
+        );
+        let strict = builder.set_require_eof_block(true);
+        assert_eq!(
+            read_vcf(strict, io::Cursor::new(cut.clone()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
         );
     }
 }
