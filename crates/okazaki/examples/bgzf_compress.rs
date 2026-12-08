@@ -17,13 +17,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let threads: usize = args.next().map_or(Ok(8), |t| t.parse())?;
     let threads = NonZeroUsize::new(threads).ok_or("threads must be at least 1")?;
     let level: u8 = args.next().map_or(Ok(6), |l| l.parse())?;
-    let level = CompressionLevel::new(level).ok_or("compression level must be 0 to 12")?;
+    let level = CompressionLevel::try_from(level)?;
 
     let mut reader = BufReader::with_capacity(1 << 20, File::open(&input)?);
     let mut writer = WriterBuilder::new()
         .set_worker_count(threads)
         .set_compression_level(level)
-        .build_from_writer(BufWriter::with_capacity(1 << 20, File::create(&output)?));
+        .build_from_writer(BufWriter::with_capacity(1 << 20, File::create(&output)?))?;
     io::copy(&mut reader, &mut writer)?;
     writer.finish()?;
     Ok(())

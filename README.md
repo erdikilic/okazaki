@@ -22,22 +22,31 @@ them into one strand, and okazaki decodes a compressed file the same way.
 
 ```toml
 [dependencies]
-okazaki = "0.2"
+okazaki = "0.3"
 ```
 
 Or depend on one format, such as `okazaki-bam` or `okazaki-fastq`. BGZF uses
-libdeflate by default; FASTQ, FASTA and gzip also build in pure Rust:
+libdeflate (C) by default. Every format also builds in pure Rust with the
+`zlib-rs` codec instead; with `default-features = false`, name one of the two
+codecs:
 
 ```toml
-okazaki = { version = "0.2", default-features = false, features = ["fastq", "fasta", "zlib-rs"] }
+okazaki = { version = "0.3", default-features = false, features = ["bam", "vcf", "fastq", "fasta", "zlib-rs"] }
 ```
+
+The pure-Rust single-threaded readers and writers also build for
+`wasm32-unknown-unknown`; threads, files and `async` are not available there.
+See [Migration](docs/migration.md#webassembly-wasm32-unknown-unknown) for the
+details and for the changes from 0.2.
 
 ## Documentation
 
 The [API documentation](https://docs.rs/okazaki) describes every crate, with
 examples, and `cargo doc --open` builds it locally. Runnable programs are in
-[`crates/okazaki/examples`](crates/okazaki/examples), and how the code is
-tested in [Testing](docs/testing.md).
+[`crates/okazaki/examples`](crates/okazaki/examples), side-by-side examples for
+switching from `rust-htslib`, `noodles`, `needletail`, `paraseq` and `seq_io`
+are in [Migration](docs/migration.md), and how the code is tested in
+[Testing](docs/testing.md).
 
 ## Contributing
 

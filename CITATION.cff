@@ -7,7 +7,7 @@ authors:
     given-names: Erdi
 repository-code: "https://github.com/erdikilic/okazaki"
 license: Apache-2.0
-version: 0.1.0
+version: 0.3.0
 keywords:
   - bioinformatics
   - BAM

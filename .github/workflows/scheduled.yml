@@ -1,0 +1,54 @@
+name: Scheduled checks
+
+on:
+  schedule:
+    # Weekly on Sunday at 03:00 UTC.
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  fuzz:
+    name: short fuzzing
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo install cargo-fuzz --locked
+      # Every target runs even after a failure; the crashing inputs are uploaded.
+      - name: Run each fuzz target for 60s
+        working-directory: fuzz
+        run: |
+          failed=
+          for target in $(cargo +nightly fuzz list); do
+            echo "=== fuzz $target ==="
+            if ! cargo +nightly fuzz run "$target" -- -max_total_time=60 -rss_limit_mb=4096; then
+              failed="$failed $target"
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "fuzz targets failed:$failed" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+
+  miri-extended:
+    name: extended miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      - run: scripts/miri.sh extended

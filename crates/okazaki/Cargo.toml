@@ -1,7 +1,7 @@
 [package]
 name = "okazaki"
 description = "Fast, parallel BAM, CRAM, SAM, VCF, FASTQ, FASTA and gzip I/O for bioinformatics"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,24 +13,65 @@ keywords = ["bioinformatics", "bam", "fastq", "fasta", "sam"]
 categories = ["science::bioinformatics", "compression", "parser-implementations"]
 
 [features]
-default = ["bgzf", "sam", "bam", "fastq", "fasta", "parallel-gz", "libdeflate"]
-bgzf = ["dep:okazaki-bgzf", "okazaki-bgzf/rayon", "okazaki-bgzf/zlib-rs"]
+default = [
+    "bgzf",
+    "sam",
+    "bam",
+    "fastq",
+    "fasta",
+    "seq",
+    "fastx",
+    "parallel-gz",
+    "libdeflate",
+    "rayon",
+]
+bgzf = ["dep:okazaki-bgzf"]
 sam = ["dep:okazaki-sam"]
-bam = ["dep:okazaki-bam", "bgzf", "csi", "sam"]
+seq = ["dep:okazaki-seq"]
+bam = ["dep:okazaki-bam", "bgzf", "csi", "sam", "rayon"]
 csi = ["dep:okazaki-csi", "bgzf"]
-fastq = ["dep:okazaki-fastq", "bgzf", "sam"]
+fastq = ["dep:okazaki-fastq", "bgzf", "sam", "rayon", "okazaki-bam?/fastq"]
 fasta = ["dep:okazaki-fasta", "bgzf"]
+fastx = ["fastq", "fasta", "seq", "bam", "rayon", "dep:memchr"]
 vcf = ["dep:okazaki-vcf", "bgzf", "csi"]
 cram = ["dep:okazaki-cram", "bam", "fasta"]
+rayon = [
+    "dep:rayon",
+    "okazaki-bgzf?/rayon",
+    "okazaki-sam?/rayon",
+    "okazaki-vcf?/rayon",
+    "okazaki-cram?/rayon",
+]
 gz = ["okazaki-bgzf?/gz"]
 parallel-gz = ["okazaki-bgzf?/parallel-gz"]
 libdeflate = [
     "okazaki-bgzf?/libdeflate",
+    "okazaki-csi?/libdeflate",
+    "okazaki-bam?/libdeflate",
+    "okazaki-cram?/libdeflate",
     "okazaki-fastq?/libdeflate",
     "okazaki-fasta?/libdeflate",
+    "okazaki-vcf?/libdeflate",
 ]
-zlib-rs = ["okazaki-bgzf?/zlib-rs", "okazaki-fasta?/zlib-rs"]
-zstd = ["okazaki-fastq?/zstd"]
+zlib-rs = [
+    "okazaki-bgzf?/zlib-rs",
+    "okazaki-csi?/zlib-rs",
+    "okazaki-bam?/zlib-rs",
+    "okazaki-cram?/zlib-rs",
+    "okazaki-fastq?/zlib-rs",
+    "okazaki-fasta?/zlib-rs",
+    "okazaki-vcf?/zlib-rs",
+]
+zstd = ["okazaki-fastq?/zstd", "okazaki-bam?/zstd"]
+ndarray = ["okazaki-vcf?/ndarray"]
+serde = [
+    "dep:serde",
+    "okazaki-core/serde",
+    "okazaki-seq?/serde",
+    "okazaki-sam?/serde",
+    "okazaki-bam?/serde",
+    "okazaki-vcf?/serde",
+]
 async = [
     "okazaki-bgzf?/async",
     "okazaki-sam?/async",
@@ -42,16 +83,19 @@ async = [
 ]
 
 [dependencies]
-rayon.workspace = true
+memchr = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 
 okazaki-bam = { workspace = true, optional = true }
-okazaki-bgzf = { path = "../okazaki-bgzf", version = "0.2.0", optional = true, default-features = false }
+okazaki-bgzf = { workspace = true, optional = true }
 okazaki-core.workspace = true
 okazaki-cram = { workspace = true, optional = true }
 okazaki-csi = { workspace = true, optional = true }
-okazaki-fasta = { path = "../okazaki-fasta", version = "0.2.0", optional = true, default-features = false }
+okazaki-fasta = { workspace = true, optional = true }
 okazaki-fastq = { workspace = true, optional = true }
 okazaki-sam = { workspace = true, optional = true }
+okazaki-seq = { workspace = true, optional = true }
 okazaki-vcf = { workspace = true, optional = true }
 
 [dev-dependencies]

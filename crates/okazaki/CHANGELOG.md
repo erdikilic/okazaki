@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.0 - 2026-12-08
+
+### Added
+
+  * `fastx`: one reader and writer for FASTA, FASTQ and uBAM, plain, gzip, BGZF or zstd
+    (`fastx::open`, `fastx::create`); paired, interleaved and multi-file readers; a borrowed fast
+    path; ordered `par_map`; `ParallelProcessor`; `stats`; iterator adapters (filter, trim,
+    chunks, `subsample` as samtools); `extract_umi`. Parallel helpers keep memory bounded and
+    report a missing BGZF end-of-file block.
+  * `alignment::open`, `AlignmentReaderBuilder` and `AlignmentIndexedReader` (BAM `.bai`/`.csi`,
+    CRAM `.crai`); CRAM `idxstats`; `eof_block_missing()` on alignment readers.
+  * `seq` module (`okazaki-seq`); features `fastx`, `seq`, `rayon` (default), `serde`, `ndarray`.
+
+### Changed
+
+  * Breaking: features never select a BGZF codec; with `default-features = false`, add
+    `libdeflate` or `zlib-rs`. Parallel APIs need the `rayon` feature.
+  * Breaking: BGZF input without the end-of-file marker block is read by default, as in the
+    component crates.
+  * Breaking: `AlignmentFormat` is `#[non_exhaustive]`; `AlignmentReader::from_path("-")` reads
+    standard input; gzip/BGZF alignment input that is not BAM is read as SAM.
+  * Requires the 0.3 component crates; see their changelogs.
+
 ## 0.2.0 - 2026-12-07
 
 ### Added

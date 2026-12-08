@@ -122,13 +122,15 @@ fuzz_target!(|data: &[u8]| {
         base.clone()
             .set_blocks_per_batch(1)
             .set_positioned_reads(false)
-            .build_batch_reader(Cursor::new(input)),
+            .build_batch_reader(Cursor::new(input))
+            .expect("spawn the BGZF threads"),
     );
     let range = [17, 64, 300, 1024, 4096, 65536][usize::from(knob & 7) % 6];
     let reader = base
         .set_blocks_per_batch(usize::from(knob >> 3 & 3) + 1)
         .set_range_bytes(range)
-        .build_batch_reader(File::open(path()).expect("open the fuzz input file"));
+        .build_batch_reader(File::open(path()).expect("open the fuzz input file"))
+        .expect("spawn the BGZF threads");
     assert!(reader.uses_positioned_reads());
     let got = collect(reader);
     assert_eq!(got, expected);

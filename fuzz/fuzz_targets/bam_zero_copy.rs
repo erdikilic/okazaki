@@ -61,7 +61,8 @@ fuzz_target!(|data: &[u8]| {
     let bgzf_reader = ReaderBuilder::new()
         .set_worker_count(NonZeroUsize::MIN)
         .set_blocks_per_batch(blocks_per_batch)
-        .build_from_reader(Cursor::new(bgzf));
+        .build_from_reader(Cursor::new(bgzf))
+        .expect("spawn the BGZF threads");
     let mut reader = Reader::from_decompressed(bgzf_reader);
     reader.read_header().expect("valid header");
     let seen = Mutex::new(Vec::new());

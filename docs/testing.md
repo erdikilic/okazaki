@@ -37,6 +37,18 @@ Tests on real files run when these point to them, and are skipped otherwise:
 | `OKAZAKI_TEST_HTSCODECS` | the `tests` directory of an htscodecs checkout, whose precompressed CRAM codec streams are decoded and compared |
 | `OKAZAKI_TEST_HTSCODECS_TOOLS` | a directory holding the htscodecs `rans4x8` and `rans4x16pr` tools, used to check that the CRAM rANS encoders write streams htscodecs decodes |
 
+## Miri
+
+`scripts/miri.sh` runs the unit tests that reach `unsafe` code under Miri, with the nightly
+toolchain and its `miri` and `rust-src` components; CI runs it on every pull request, and
+`scripts/miri.sh extended` weekly. Miri treats every target feature that is not enabled at
+compile time as absent, so it checks the scalar and SSE2 kernels and the unchecked slicing of the
+FASTQ scanner and the BAM and BCF decoders, not the AVX2, SSSE3 or NEON kernels. Tests that run
+on a Rayon pool are only in the extended set, under Miri's Tree Borrows model
+(`-Zmiri-tree-borrows`), because crossbeam-epoch, which Rayon uses, fails the default Stacked
+Borrows model, and with `-Zmiri-ignore-leaks`, because the threads of a dropped pool outlive the
+test.
+
 ## Seeded fuzz tests
 
 The randomized tests of the parallel gzip decoder

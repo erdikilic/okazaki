@@ -13,11 +13,19 @@
 //! # Crates and modules
 //!
 //! - [`core`] (`okazaki-core`, always enabled): [`core::Region`], the genomic region taken by every
-//!   region query, and [`core::seq`], SIMD DNA sequence utilities (reverse complement, base
-//!   counting, 2-bit packing).
+//!   region query, [`core::intervals`] (`IntervalSet`, `IntervalMap`), and [`core::seq`], SIMD DNA
+//!   sequence utilities (reverse complement, base counting, 2-bit packing).
+//! - [`seq`] (`okazaki-seq`, feature `seq`, enabled by default): pure-Rust sequence helpers —
+//!   accurate LUT Phred quality/expected-error math, k-mers (`k <= 64`) and minimizers (`k <= 32`),
+//!   quality / poly-X / Mott trimming, UMI extraction, codon translation, homopolymer compression,
+//!   and [`seq::FastxStats`].
+//! - [`fastx`] (feature `fastx`, enabled by default): auto-detecting FASTA / FASTQ / uBAM
+//!   [`FastxReader`] and [`FastxWriter`] (`fastx::open`, `fastx::create`), paired / interleaved /
+//!   multi-file readers, ordered `par_map`, [`ParallelProcessor`], and `fastx::stats`.
 //! - [`alignment`]: unified format-agnostic [`AlignmentReader`] (with format detection that looks
-//!   inside gzip and BGZF compression, and extension fallback) and [`AlignmentWriter`] across SAM,
-//!   BAM, and CRAM.
+//!   inside gzip and BGZF compression, and extension fallback), an [`AlignmentIndexedReader`]
+//!   across BAM (`.bai`/`.csi`) and CRAM (`.crai`), and [`AlignmentWriter`] across SAM, BAM, and
+//!   CRAM.
 //! - [`bgzf`] (`okazaki-bgzf`): single- and multithreaded BGZF readers and writers, virtual
 //!   positions, `.gzi` block indexes with `Seek` support, gzip stream decoding, and parallel
 //!   decompression of plain gzip.
@@ -46,7 +54,8 @@
 //!   single- and multi-region union queries, generic tabix queries, BED/GFF/PAF parsers and writers
 //!   (`vcf::bed`, `vcf::gff`, `vcf::paf`), and Tokio asynchronous VCF, BCF, and tabix readers
 //!   (`async`).
-//! - [`rayon`]: the Rayon version whose thread pools the parallel readers and writers accept.
+//! - [`rayon`] (feature `rayon`): the Rayon version whose thread pools the parallel readers and
+//!   writers accept.
 //!
 //! # Threads
 //!
@@ -73,6 +82,10 @@
 //! - BGZF in general: [`bgzf::MultithreadedReader`] and [`bgzf::MultithreadedWriter`] implement
 //!   `Read`/`BufRead` and `Write`, so the SAM and FASTA readers and writers can use them;
 //!   [`bgzf::parallel_gz::Reader`] inflates a plain gzip file in parallel.
+//!
+//! Every builder or constructor that starts threads returns [`std::io::Result`]: a thread the OS
+//! refuses to start is an error, not a panic. The reader or writer passed to it is then dropped
+//! unread and unwritten, and a file created by `build_from_path` is left empty.
 //!
 //! Methods that take a pool come in two forms: `*_on_pool`, taking the caller's pool, and one
 //! without, which uses the pool the reader was built on or creates a pool with one thread per
@@ -175,26 +188,54 @@
 //!
 //! - `bgzf` (default): enables [`bgzf`].
 //! - `sam` (default): enables [`sam`] and [`alignment`].
-//! - `bam` (default): enables [`bam`]; implies `bgzf`, `csi` and `sam`.
+//! - `seq` (default): enables [`seq`] (`okazaki-seq`).
+//! - `bam` (default): enables [`bam`]; implies `bgzf`, `csi`, `sam` and `rayon`.
 //! - `csi`: enables [`csi`]; implies `bgzf`.
-//! - `fastq` (default): enables [`fastq`]; implies `bgzf` and `sam`. `okazaki-fastq` always enables
-//!   the parallel plain-gzip decoder of `okazaki-bgzf` (`parallel-gz`).
+//! - `fastq` (default): enables [`fastq`]; implies `bgzf`, `sam` and `rayon`. `okazaki-fastq`
+//!   always enables the parallel plain-gzip decoder of `okazaki-bgzf` (`parallel-gz`). With `bam`,
+//!   it also enables `bam::fastq_to_ubam` and `bam::ubam::FastqToUbam`.
 //! - `fasta` (default): enables [`fasta`]; implies `bgzf`.
+//! - `fastx` (default): enables [`fastx`]; implies `fastq`, `fasta`, `seq`, `bam` (for uBAM input)
+//!   and `rayon`.
 //! - `vcf`: enables `vcf` (`okazaki-vcf`); implies `bgzf` and `csi`.
 //! - `cram`: enables `cram` (`okazaki-cram`); implies `bam` and `fasta`.
+//! - `rayon` (default): enables the parallel APIs of `sam` and `vcf`,
+//!   [`bgzf::ReaderBuilder::set_rayon_pool`], and the [`rayon`] re-export. Without it, `sam` and
+//!   `vcf` contain no thread pools. `bam`, `fastq`, `fastx` and `cram` (which implies `bam`) always
+//!   use Rayon, so they imply it.
 //! - `gz`: enables `okazaki-bgzf/gz`, gzip stream decoding from any reader (`bgzf::gz`).
 //! - `parallel-gz` (default): enables `okazaki-bgzf/parallel-gz`, the parallel plain-gzip decoder
 //!   (`bgzf::parallel_gz`) and gzip stream decoding (`bgzf::gz`).
-//! - `libdeflate` (default): the libdeflate DEFLATE codec (C) for BGZF in `okazaki-bgzf`,
-//!   `okazaki-fastq` and `okazaki-fasta`. It takes precedence over `zlib-rs` when both are enabled.
-//! - `zlib-rs`: the pure-Rust `zlib-rs` DEFLATE codec, used for BGZF when `libdeflate` is disabled.
-//!   The `bgzf` feature enables `okazaki-bgzf/zlib-rs` as a pure-Rust fallback so
-//!   `--no-default-features --features bgzf` and `--no-default-features --features fastq,fasta`
-//!   build without C code. The `bam`, `csi`, `vcf` and `cram` crates use libdeflate in every build.
-//! - `zstd`: enables `okazaki-fastq/zstd`, reading and writing Zstandard-compressed FASTQ.
+//! - `libdeflate` (default): the libdeflate DEFLATE codec (C) for BGZF in every enabled crate, with
+//!   compression levels 0 to 12. It takes precedence over `zlib-rs` when both are enabled.
+//! - `zlib-rs`: the pure-Rust `zlib-rs` DEFLATE codec for BGZF in every enabled crate, with
+//!   compression levels 0 to 9.
+//! - `zstd`: reading and writing Zstandard-compressed FASTQ in `fastq` and `fastx`, and reading it
+//!   in `bam::fastq_to_ubam`.
+//! - `serde`: enables `serde::Serialize` and `serde::Deserialize` on [`core::Region`], the interval
+//!   sets and maps, base counts, `seq::FastxStats`, SAM flags, CIGAR operations, tags and header
+//!   records, BAM index statistics, and VCF genotypes and genotype matrices.
+//! - `ndarray`: enables `ndarray::ArrayView2` views of `vcf::GenotypeMatrix`.
 //! - `async`: enables the asynchronous Tokio modules of the enabled crates (`bgzf::r#async`,
 //!   `sam::r#async`, `bam::r#async`, `cram::r#async`, `fastq::r#async`, `fasta::r#async`,
 //!   `vcf::r#async`).
+//!
+//! Every feature that enables BGZF (`bgzf` and the formats that imply it) needs exactly one codec:
+//! the default `libdeflate`, or `zlib-rs`. The features of this crate never select a codec on
+//! their own: with `default-features = false`, add `libdeflate` or `zlib-rs`, or the build fails
+//! with an error naming both. `zlib-rs` without `libdeflate` builds without C code.
+//!
+//! # WebAssembly
+//!
+//! Without `libdeflate`, `zstd` and `async`, the crate builds for `wasm32-unknown-unknown`, for
+//! example with `default-features = false, features = ["sam", "vcf", "seq", "serde",
+//! "zlib-rs"]`; that feature set does not depend on Rayon. On that target:
+//!
+//! - the single-threaded readers and writers work over any `Read` or `Write`, such as `&[u8]` and
+//!   `Vec<u8>`; the target has no file system, so opening a path returns an error;
+//! - the target cannot start threads, so multithreaded builders, constructors and parallel APIs
+//!   return an error;
+//! - `async` is not supported: Tokio's file system support does not build for `wasm32`.
 //!
 //! # Not covered
 //!
@@ -203,16 +244,26 @@
 //! - sorting, merging, or `flagstat`-style statistics;
 //! - CRAM 2.x and 4.0, or the deprecated `GOLOMB` and `GOLOMB_RICE` encodings;
 //! - remote I/O (HTTP, FTP or cloud storage); input comes from local files or any `Read`;
-//! - interleaved FASTQ (multi-line FASTQ is supported);
 //! - full semantic validation of records against the format specifications;
-//! - `serde` support, or `no_std` builds.
+//! - `no_std` builds.
 
 #[cfg(doc)]
 pub mod _examples;
 #[cfg(any(feature = "sam", feature = "bam", feature = "cram"))]
 pub mod alignment;
 #[cfg(any(feature = "sam", feature = "bam", feature = "cram"))]
-pub use alignment::{AlignmentFormat, AlignmentReader, AlignmentRecords, AlignmentWriter};
+pub use alignment::{
+    AlignmentFormat, AlignmentReader, AlignmentReaderBuilder, AlignmentRecords, AlignmentWriter,
+    TryIntoRegion,
+};
+#[cfg(any(feature = "bam", feature = "cram"))]
+pub use alignment::{
+    AlignmentIndexedReader, AlignmentIndexedReaderBuilder, AlignmentMultiQuery, AlignmentQuery,
+};
+#[cfg(feature = "fastx")]
+pub mod fastx;
+#[cfg(feature = "fastx")]
+pub use fastx::{FastxFormat, FastxReader, FastxRecord, FastxRef, FastxWriter, ParallelProcessor};
 #[cfg(feature = "bam")]
 pub use okazaki_bam as bam;
 #[cfg(feature = "bgzf")]
@@ -228,6 +279,14 @@ pub use okazaki_fasta as fasta;
 pub use okazaki_fastq as fastq;
 #[cfg(feature = "sam")]
 pub use okazaki_sam as sam;
+#[cfg(feature = "seq")]
+pub use okazaki_seq as seq;
 #[cfg(feature = "vcf")]
 pub use okazaki_vcf as vcf;
+#[cfg(feature = "rayon")]
 pub use rayon;
+
+/// Compiles the Rust examples of `docs/migration.md` as doctests.
+#[cfg(all(doctest, feature = "bam", feature = "fastx"))]
+#[doc = include_str!("../../../docs/migration.md")]
+pub struct MigrationGuide;

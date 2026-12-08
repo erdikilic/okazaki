@@ -60,6 +60,7 @@ fuzz_target!(|data: &[u8]| {
     let mut multi = Vec::new();
     let workers = NonZeroUsize::new(2).unwrap();
     let multi_ok = MultithreadedReader::with_worker_count(workers, Cursor::new(data.to_vec()))
+        .expect("spawn the BGZF threads")
         .read_to_end(&mut multi)
         .is_ok();
     if single_ok && multi_ok {

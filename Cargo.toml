@@ -9,6 +9,7 @@ members = [
     "crates/okazaki-fasta",
     "crates/okazaki-fastq",
     "crates/okazaki-sam",
+    "crates/okazaki-seq",
     "crates/okazaki-vcf",
 ]
 exclude = ["fuzz"]
@@ -26,25 +27,31 @@ readme = "README.md"
 async-compression = { version = "0.4", default-features = false, features = ["tokio"] }
 bzip2 = "0.6"
 crossbeam-channel = "0.5"
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# `runtime_detection` builds zlib-rs with `std`, which selects its SIMD inflate and CRC-32 code
+# at run time.
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 libdeflater = "1.26"
 lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
 md-5 = "0.11"
 memchr = "2.8"
+ndarray = { version = "0.17", default-features = false, features = ["std"] }
 rayon = "1.12"
+serde = { version = "1", features = ["derive"] }
+sirocco = "0.3.1"
 tokio = { version = "1.54", default-features = false }
 zlib-rs = "0.6"
 zstd = { version = "0.14", default-features = false }
 
-okazaki-bam = { path = "crates/okazaki-bam", version = "0.2.0" }
-okazaki-bgzf = { path = "crates/okazaki-bgzf", version = "0.2.0" }
-okazaki-core = { path = "crates/okazaki-core", version = "0.2.0" }
-okazaki-cram = { path = "crates/okazaki-cram", version = "0.2.0" }
-okazaki-csi = { path = "crates/okazaki-csi", version = "0.2.0" }
-okazaki-fasta = { path = "crates/okazaki-fasta", version = "0.2.0" }
-okazaki-fastq = { path = "crates/okazaki-fastq", version = "0.2.0", default-features = false }
-okazaki-sam = { path = "crates/okazaki-sam", version = "0.2.0" }
-okazaki-vcf = { path = "crates/okazaki-vcf", version = "0.2.0" }
+okazaki-bam = { path = "crates/okazaki-bam", version = "0.3.0", default-features = false }
+okazaki-bgzf = { path = "crates/okazaki-bgzf", version = "0.3.0", default-features = false }
+okazaki-core = { path = "crates/okazaki-core", version = "0.3.0" }
+okazaki-cram = { path = "crates/okazaki-cram", version = "0.3.0", default-features = false }
+okazaki-csi = { path = "crates/okazaki-csi", version = "0.3.0", default-features = false }
+okazaki-fasta = { path = "crates/okazaki-fasta", version = "0.3.0", default-features = false }
+okazaki-fastq = { path = "crates/okazaki-fastq", version = "0.3.0", default-features = false }
+okazaki-sam = { path = "crates/okazaki-sam", version = "0.3.0", default-features = false }
+okazaki-seq = { path = "crates/okazaki-seq", version = "0.3.0", default-features = false }
+okazaki-vcf = { path = "crates/okazaki-vcf", version = "0.3.0", default-features = false }
 
 [profile.release]
 lto = "thin"

@@ -108,13 +108,41 @@ jobs:
       - run: cargo test -p okazaki-bgzf --no-default-features --features libdeflate --locked
       - run: cargo test -p okazaki-bgzf --no-default-features --features zlib-rs --locked
       - run: cargo test -p okazaki-bgzf --no-default-features --features parallel-gz,zlib-rs --locked
+      # Every crate that reads BGZF builds with either codec and without its other defaults.
+      - name: Each crate with one codec
+        run: |
+          for crate in okazaki-csi okazaki-bam okazaki-vcf okazaki-cram okazaki-fasta okazaki-fastq; do
+            for codec in zlib-rs libdeflate; do
+              cargo check -p "$crate" --no-default-features --features "$codec" --locked
+            done
+          done
+      # Without a codec the build stops with an error that names both codec features.
+      - name: Missing codec is a clear error
+        run: |
+          for crate in okazaki-bam okazaki-fastq; do
+            if cargo check -p "$crate" --no-default-features --locked 2> codec.err; then
+              echo "$crate built without a codec" >&2
+              exit 1
+            fi
+            grep -q 'no BGZF DEFLATE codec is selected' codec.err
+          done
+          if cargo check -p okazaki --no-default-features --features bam --locked 2> codec.err; then
+            echo "okazaki built bam without a codec" >&2
+            exit 1
+          fi
+          grep -q 'no BGZF DEFLATE codec is selected' codec.err
       - run: cargo check -p okazaki --no-default-features --locked
       - run: cargo check -p okazaki --no-default-features --features sam --locked
-      - run: cargo check -p okazaki --no-default-features --features bam --locked
-      - run: cargo test -p okazaki --no-default-features --features "bgzf,sam,bam,fastq,fasta,parallel-gz" --locked
-      - run: cargo check -p okazaki --no-default-features --features fasta --locked
-      - run: cargo check -p okazaki --no-default-features --features vcf --locked
-      - run: cargo check -p okazaki --no-default-features --features cram --locked
+      - run: cargo check -p okazaki --no-default-features --features sam,vcf,seq,serde,ndarray,zlib-rs --locked
+      - run: cargo check -p okazaki --no-default-features --features bam,zlib-rs --locked
+      # `fastx` implies `bam`, so `fastx::open` reads uBAM in every build with `fastx`.
+      - run: cargo test -p okazaki --no-default-features --features fastx,zlib-rs --locked --lib -- fastx::tests::ubam
+      - run: cargo check -p okazaki --no-default-features --features bam,zstd,zlib-rs --locked
+      - run: cargo test -p okazaki --no-default-features --features "bgzf,sam,bam,fastq,fasta,parallel-gz,libdeflate" --locked
+      - run: cargo check -p okazaki --no-default-features --features fasta,libdeflate --locked
+      - run: cargo check -p okazaki --no-default-features --features vcf,zlib-rs --locked
+      - run: cargo check -p okazaki --no-default-features --features cram,zlib-rs --locked
+      - run: cargo check -p okazaki --no-default-features --features cram,rayon,libdeflate --locked
       - run: cargo test -p okazaki-fastq --features async --locked
 
   # Surfaces breakage from newer stable releases before the pin is bumped.
@@ -159,3 +187,64 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check bans licenses sources advisories
+
+  wasm32:
+    name: wasm32 pure-rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --target wasm32-unknown-unknown -p okazaki-core --features serde --locked
+      - run: cargo check --target wasm32-unknown-unknown -p okazaki-seq --features serde --locked
+      - run: cargo check --target wasm32-unknown-unknown -p okazaki-bgzf --no-default-features --features zlib-rs --locked
+      - run: cargo check --target wasm32-unknown-unknown -p okazaki-csi --no-default-features --features zlib-rs --locked
+      - run: cargo check --target wasm32-unknown-unknown -p okazaki-sam --no-default-features --features serde --locked
+      - run: cargo check --target wasm32-unknown-unknown -p okazaki-bam --no-default-features --features zlib-rs,serde --locked
+      - run: cargo check --target wasm32-unknown-unknown -p okazaki-fasta --no-default-features --features zlib-rs --locked
+      - run: cargo check --target wasm32-unknown-unknown -p okazaki-fastq --no-default-features --features zlib-rs --locked
+      - run: cargo check --target wasm32-unknown-unknown -p okazaki-vcf --no-default-features --features zlib-rs,ndarray,serde --locked
+      - run: cargo check --target wasm32-unknown-unknown -p okazaki-cram --no-default-features --features zlib-rs --locked
+      - run: cargo check --target wasm32-unknown-unknown -p okazaki --no-default-features --features "zlib-rs,sam,bam,fasta,fastq,seq,fastx,vcf,cram,serde,ndarray" --locked
+      - run: cargo check --target wasm32-unknown-unknown -p okazaki --no-default-features --features "zlib-rs,sam,vcf,seq,serde,ndarray" --locked
+      # `cargo check` runs build scripts, so a C dependency could compile for wasm32 unnoticed;
+      # the dependency tree must hold none. The sam/vcf set must hold no thread pool either.
+      - name: No C dependencies or thread pools
+        run: |
+          tree() {
+            cargo tree --target wasm32-unknown-unknown -e normal --prefix none --locked "$@"
+          }
+          c_deps='^(libdeflate-sys|libdeflater|zstd-sys|zstd-safe|libz-sys|bzip2-sys|lzma-sys|cc) '
+          all="zlib-rs,sam,bam,fasta,fastq,seq,fastx,vcf,cram,serde,ndarray"
+          if tree -p okazaki --no-default-features --features "$all" | grep -E "$c_deps"; then
+            echo "C dependency in the pure-Rust build" >&2
+            exit 1
+          fi
+          if tree -p okazaki --no-default-features --features zlib-rs,sam,vcf,seq,serde,ndarray \
+              | grep -E '^(rayon|rayon-core) '; then
+            echo "rayon in the sam/vcf build without the rayon feature" >&2
+            exit 1
+          fi
+
+  semver:
+    name: semver checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          rust-toolchain: 1.100.1
+          # okazaki-seq has no release on crates.io to compare with before 0.3.0.
+          exclude: okazaki-seq
+
+  # Scalar and SSE2 kernels and the unchecked slicing; see scripts/miri.sh for what is covered.
+  miri:
+    name: miri (unsafe code, scalar and SSE2 kernels)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      - run: scripts/miri.sh
