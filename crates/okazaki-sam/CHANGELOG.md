@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0 - 2026-12-08
+
+### Added
+
+  * Typed tags: `tag::<T>`, `set_tag`, `remove_tag`, `rename_tag`, `retain_tags`; `ZString` and
+    `HexBytes`; PacBio, ONT and single-cell/UMI tag accessors (`CB`, `RX`, `QX`, `UB`, …).
+  * `TagPredicate` filters; `serde` feature (`Tag` serializes as `"NM"`).
+
+### Changed
+
+  * Typed writes narrow integers like the SAM parser and reject non-printable `Z`, NaN and
+    infinity; `Vec<u8>`/`&[u8]` values are `B:C` arrays.
+
 ## 0.2.0 - 2026-12-07
 
 ### Added

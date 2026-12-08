@@ -90,7 +90,11 @@
 //!
 //! - `rayon` (default): enables chunk-parallel reading with `Reader::par_for_each_chunk` and
 //!   `Reader::par_for_each_chunk_on_pool`, and the `LineChunk` and `LineChunkRecords` types.
-//! - `async`: enables the `async` module, an asynchronous SAM text reader on Tokio.
+//! - `serde`: derives `serde::Serialize` and `serde::Deserialize` on [`Flags`], CIGAR kinds and
+//!   operations, tags and array subtypes, and the header's reference sequences, records and sort
+//!   order.
+//! - `async`: enables the `async` module, an asynchronous SAM text reader on Tokio. Not supported
+//!   on `wasm32`.
 
 #[cfg(feature = "async")]
 pub mod r#async;
@@ -106,7 +110,8 @@ mod parallel;
 pub mod record;
 
 pub use aux::{
-    ArraySubtype, AuxArray, AuxArrayBuf, AuxField, AuxIter, AuxValue, AuxValueBuf, Tag,
+    ArraySubtype, AsTag, AuxArray, AuxArrayBuf, AuxField, AuxIter, AuxValue, AuxValueBuf,
+    FromAuxValue, HexBytes, IntoAuxValue, Tag, TagPredicate, TagPredicateBuilder, ZString,
     format_aux_buf_text, format_aux_text, parse_aux_text_field, parse_aux_text_fields,
 };
 pub use cigar::{CigarKind, CigarOp};

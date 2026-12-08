@@ -1,12 +1,29 @@
 //! SAM v1 text alignment records: a borrowed line view ([`RecordRef`]) and an owned, reusable
 //! record ([`Record`]).
 
-use std::io;
+use std::{fmt, io};
 
 use crate::aux::{
-    AuxValueBuf, DIGIT_PAIRS, Tag, format_aux_buf_text, parse_aux_text_fields,
-    parse_aux_text_fields_into,
+    AsTag, AuxValueBuf, DIGIT_PAIRS, FromAuxValue, IntoAuxValue, Tag, TagPredicate,
+    format_aux_buf_text, lookup_tag, lookup_tags, parse_aux_text_fields,
+    parse_aux_text_fields_into, type_mismatch, write_tag,
 };
+
+/// Defines named accessors that call `tag` with a [`Tag`] constant.
+macro_rules! tag_accessors {
+    ($($(#[$doc:meta])* $name:ident -> $ty:ty = $tag:ident;)+) => {
+        $(
+            $(#[$doc])*
+            ///
+            /// # Errors
+            ///
+            /// As for [`tag`](Self::tag).
+            pub fn $name(&self) -> io::Result<Option<$ty>> {
+                self.tag(Tag::$tag)
+            }
+        )+
+    };
+}
 use crate::cigar::{CigarKind, CigarOp};
 use crate::flags::Flags;
 
@@ -635,6 +652,61 @@ pub struct Record {
 }
 
 impl Record {
+    tag_accessors! {
+        // --- PacBio ---
+        /// PacBio predicted read accuracy (`rq` tag, `0.0..=1.0`).
+        pacbio_rq -> f32 = PB_READ_QUAL;
+        /// PacBio number of subread passes (`np` tag).
+        pacbio_np -> i32 = PB_NUM_PASSES;
+        /// PacBio average effective coverage (`ec` tag).
+        pacbio_ec -> f32 = PB_EFFECTIVE_COVERAGE;
+        /// PacBio ZMW hole number (`zm` tag).
+        pacbio_zm -> i32 = PB_ZMW;
+        /// PacBio barcode index pair (`bc` tag, `B:S`).
+        pacbio_bc -> Vec<u16> = PB_BARCODE;
+        /// PacBio barcode quality score (`bq` tag).
+        pacbio_bq -> i32 = PB_BARCODE_QUAL;
+        /// PacBio channel signal-to-noise ratios (`sn` tag, `B:f`).
+        pacbio_sn -> Vec<f32> = PB_SNR;
+        // --- ONT (Dorado / Guppy) ---
+        /// ONT mean read Q-score (`qs` tag). PacBio stores a coordinate in `qs`; see
+        /// [`Tag::ONT_MEAN_QSCORE`].
+        ont_qs -> f32 = ONT_MEAN_QSCORE;
+        /// ONT read duration in seconds (`du` tag).
+        ont_du -> f32 = ONT_DURATION;
+        /// ONT sequencing channel (`ch` tag).
+        ont_ch -> i32 = ONT_CHANNEL;
+        /// ONT read start timestamp (`st` tag).
+        ont_st -> &str = ONT_START_TIME;
+        /// ONT parent read ID (`pi` tag).
+        ont_pi -> &str = ONT_PARENT_ID;
+        /// ONT split offset in raw samples (`sp` tag).
+        ont_sp -> i64 = ONT_SPLIT_OFFSET;
+        /// ONT trimmed raw signal start samples (`ts` tag).
+        ont_ts -> i64 = ONT_TRIM_START;
+        /// ONT end of the basecalled signal interval in samples (`ns` tag).
+        ont_ns -> i64 = ONT_NUM_SAMPLES;
+        /// ONT move table (`mv` tag, `B:c`).
+        ont_mv -> Vec<i8> = ONT_MOVE_TABLE;
+        /// ONT estimated poly(A) tail length (`pt` tag).
+        ont_pt -> i32 = ONT_POLYA_TAIL;
+        /// ONT duplex flag (`dx` tag: `1` = duplex, `0` = simplex, `-1` = duplex parent).
+        ont_dx -> i8 = ONT_DUPLEX;
+        // --- Single-cell and UMI ---
+        /// Cell identifier (`CB` tag).
+        cell_barcode -> &str = CELL_BARCODE;
+        /// UMI bases, possibly corrected (`RX` tag).
+        umi_bases -> &str = UMI_BASES;
+        /// Phred+33 qualities of the UMI bases (`QX` tag).
+        umi_quality -> &str = UMI_QUALITY;
+        /// UMI bases as sequenced when `RX` holds corrected bases (`OX` tag).
+        original_umi_bases -> &str = ORIGINAL_UMI_BASES;
+        /// Molecular identifier (`MI` tag).
+        molecular_identifier -> &str = MOLECULAR_IDENTIFIER;
+        /// Corrected UMI written by 10x Genomics Cell Ranger (`UB` tag).
+        corrected_umi -> &str = CORRECTED_UMI;
+    }
+
     /// Creates an empty record; equivalent to [`Default::default`].
     pub fn new() -> Self {
         Self::default()
@@ -657,6 +729,12 @@ impl Record {
     }
 
     /// Returns the value of the first auxiliary field with `tag`, or `None` if absent.
+    ///
+    /// The `aux_*` methods are the low-level layer: they take a [`Tag`] and the stored value and
+    /// check nothing. The tag methods ([`tag`](Self::tag), [`tag_raw`](Self::tag_raw),
+    /// [`set_tag`](Self::set_tag), [`remove_tag`](Self::remove_tag), ...) accept any key type,
+    /// convert values, check that written values are valid SAM, and match the BAM record and
+    /// builder methods of `okazaki-bam`.
     pub fn aux_get(&self, tag: Tag) -> Option<&AuxValueBuf> {
         self.aux.iter().find(|(t, _)| *t == tag).map(|(_, v)| v)
     }
@@ -683,6 +761,147 @@ impl Record {
     pub fn aux_remove(&mut self, tag: Tag) -> Option<AuxValueBuf> {
         let i = self.aux.iter().position(|(t, _)| *t == tag)?;
         Some(self.aux.remove(i).1)
+    }
+
+    /// Returns the value of auxiliary `tag` converted to `T` (e.g. `rec.tag::<f32>("rq")?`), or
+    /// `Ok(None)` if the tag is absent. See [`FromAuxValue`] for the types each Rust type accepts.
+    ///
+    /// The BAM `RecordRef::tag` of `okazaki-bam` has the same signature.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if the key is not 2 bytes long, and
+    /// [`io::ErrorKind::InvalidData`] if the tag is present but its value does not convert to `T`
+    /// (a different type, or an integer out of `T`'s range).
+    pub fn tag<'a, T: FromAuxValue<'a>>(&'a self, tag: impl AsTag) -> io::Result<Option<T>> {
+        let tag = lookup_tag(tag)?;
+        match self.aux_get(tag) {
+            None => Ok(None),
+            Some(value) => T::from_aux_value_buf(value)
+                .map(Some)
+                .ok_or_else(|| type_mismatch::<T>(tag, value.type_code())),
+        }
+    }
+
+    /// Returns the value of auxiliary `tag` as stored, or `Ok(None)` if the tag is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if the key is not 2 bytes long.
+    pub fn tag_raw(&self, tag: impl AsTag) -> io::Result<Option<&AuxValueBuf>> {
+        Ok(self.aux_get(lookup_tag(tag)?))
+    }
+
+    /// Sets auxiliary `tag` to a typed value (e.g. `rec.set_tag("rq", 0.995)?`), replacing the
+    /// first field with `tag` in place and removing any later copy, or appending the field.
+    /// Returns the replaced value of the first field. See
+    /// [`IntoAuxValue`] for the SAM type each Rust type is written as.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if `tag` does not match `[A-Za-z][A-Za-z0-9]` or
+    /// `value` cannot be stored (see [`IntoAuxValue::into_aux_value`]). The record is unchanged
+    /// on error.
+    pub fn set_tag(
+        &mut self,
+        tag: impl AsTag,
+        value: impl IntoAuxValue,
+    ) -> io::Result<Option<AuxValueBuf>> {
+        let tag = write_tag(tag)?;
+        let value = value.into_aux_value()?;
+        let old = self.aux_insert(tag, value);
+        if old.is_some() {
+            self.remove_later_copies(tag);
+        }
+        Ok(old)
+    }
+
+    /// Removes every field with `tag` after the first.
+    fn remove_later_copies(&mut self, tag: Tag) {
+        let mut seen = false;
+        self.aux.retain(|(t, _)| {
+            if *t != tag {
+                return true;
+            }
+            !std::mem::replace(&mut seen, true)
+        });
+    }
+
+    /// Removes every auxiliary field with `tag`, returning the value of the first, or `Ok(None)`
+    /// if it was absent. The `okazaki-bam` record builder and editor also remove every copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if the key is not 2 bytes long.
+    pub fn remove_tag(&mut self, tag: impl AsTag) -> io::Result<Option<AuxValueBuf>> {
+        let tag = lookup_tag(tag)?;
+        let first = self.aux_remove(tag);
+        if first.is_some() {
+            self.aux.retain(|(t, _)| *t != tag);
+        }
+        Ok(first)
+    }
+
+    /// Keeps only the auxiliary fields whose tag is in `keep`, in their order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if a key is not 2 bytes long; the record is then
+    /// unchanged.
+    pub fn retain_tags<K: AsTag>(&mut self, keep: impl IntoIterator<Item = K>) -> io::Result<()> {
+        let keep = lookup_tags(keep)?;
+        self.aux.retain(|(t, _)| keep.contains(t));
+        Ok(())
+    }
+
+    /// Removes every auxiliary field whose tag is in `drop`, keeping the order of the others (for
+    /// example `rec.strip_tags(Tag::PB_KINETICS)?`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if a key is not 2 bytes long; the record is then
+    /// unchanged.
+    pub fn strip_tags<K: AsTag>(&mut self, drop: impl IntoIterator<Item = K>) -> io::Result<()> {
+        let drop = lookup_tags(drop)?;
+        self.aux.retain(|(t, _)| !drop.contains(t));
+        Ok(())
+    }
+
+    /// Renames the first auxiliary field with tag `from` to `to` in place, removing any other
+    /// field with tag `to`. Returns `Ok(false)`, leaving the record unchanged, if `from` is
+    /// absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if `from` is not 2 bytes long or `to` does not
+    /// match `[A-Za-z][A-Za-z0-9]`.
+    pub fn rename_tag(&mut self, from: impl AsTag, to: impl AsTag) -> io::Result<bool> {
+        let from = lookup_tag(from)?;
+        let to = write_tag(to)?;
+        let Some(pos) = self.aux.iter().position(|(t, _)| *t == from) else {
+            return Ok(false);
+        };
+        if from == to {
+            return Ok(true);
+        }
+        self.aux[pos].0 = to;
+        let mut idx = 0;
+        self.aux.retain(|(t, _)| {
+            let keep = idx == pos || *t != to;
+            idx += 1;
+            keep
+        });
+        Ok(true)
+    }
+
+    /// Evaluates a composable [`TagPredicate`] against this record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if the predicate names a key that is not 2 bytes
+    /// long.
+    pub fn matches_tag(&self, predicate: &TagPredicate) -> io::Result<bool> {
+        predicate.matches_sam(self)
     }
 
     /// Appends this record to `out` as a SAM v1 alignment line terminated by `\n`.
@@ -788,5 +1007,16 @@ impl Record {
         }
 
         out.push(b'\n');
+    }
+}
+
+impl fmt::Display for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut buf = Vec::new();
+        self.format_into(&mut buf);
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+        }
+        f.write_str(&String::from_utf8_lossy(&buf))
     }
 }

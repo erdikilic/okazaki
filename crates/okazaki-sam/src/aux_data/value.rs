@@ -206,6 +206,25 @@ pub enum AuxValue<'a> {
 }
 
 impl<'a> AuxValue<'a> {
+    /// Returns the SAM type character of this value: `A`, `c`, `C`, `s`, `S`, `i`, `I`, `f`, `Z`,
+    /// `H` or `B`.
+    #[inline]
+    pub const fn type_code(&self) -> u8 {
+        match self {
+            Self::Character(_) => b'A',
+            Self::Int8(_) => b'c',
+            Self::UInt8(_) => b'C',
+            Self::Int16(_) => b's',
+            Self::UInt16(_) => b'S',
+            Self::Int32(_) => b'i',
+            Self::UInt32(_) => b'I',
+            Self::Float(_) => b'f',
+            Self::String(_) => b'Z',
+            Self::Hex(_) => b'H',
+            Self::Array(_) => b'B',
+        }
+    }
+
     /// Returns the integer value as `i64` regardless of the stored BAM integer width, or `None`
     /// for non-integer values.
     #[inline]

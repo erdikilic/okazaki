@@ -4,6 +4,7 @@ use std::{fmt, io};
 
 /// A CIGAR operation kind (`MIDNSHP=X`), numerically matching BAM's 4-bit op code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 pub enum CigarKind {
     /// Alignment match (`M`, code 0). Consumes query & reference.
@@ -111,6 +112,7 @@ impl CigarKind {
 
 /// A single CIGAR operation (`(kind, len)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CigarOp {
     kind: CigarKind,
     len: u32,

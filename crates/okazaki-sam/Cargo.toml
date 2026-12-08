@@ -16,14 +16,17 @@ categories = ["science::bioinformatics", "parser-implementations"]
 default = ["rayon"]
 async = ["dep:tokio"]
 rayon = ["dep:rayon", "dep:crossbeam-channel"]
+serde = ["dep:serde"]
 
 [dependencies]
 crossbeam-channel = { workspace = true, optional = true }
 memchr.workspace = true
 rayon = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["fs", "io-util"] }
 
 [dev-dependencies]
+serde_json = "1"
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt"] }
 
 [lints]

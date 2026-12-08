@@ -248,6 +248,54 @@ impl AuxValueBuf {
         }
     }
 
+    /// Returns the SAM type character of this value: `A`, `c`, `C`, `s`, `S`, `i`, `I`, `f`, `Z`,
+    /// `H` or `B`.
+    pub const fn type_code(&self) -> u8 {
+        match self {
+            Self::Character(_) => b'A',
+            Self::Int8(_) => b'c',
+            Self::UInt8(_) => b'C',
+            Self::Int16(_) => b's',
+            Self::UInt16(_) => b'S',
+            Self::Int32(_) => b'i',
+            Self::UInt32(_) => b'I',
+            Self::Float(_) => b'f',
+            Self::String(_) => b'Z',
+            Self::Hex(_) => b'H',
+            Self::Array(_) => b'B',
+        }
+    }
+
+    /// Checks that the value can be written as SAMv1 text and read back: an `A` character is
+    /// printable (`[!-~]`), a `Z` string matches `[ !-~]*`, an `H` string is an even number of
+    /// uppercase hex digits, and floats (`f` and `B:f` elements) are finite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] naming the first rule the value breaks.
+    pub fn validate(&self) -> io::Result<()> {
+        let invalid = |msg: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, msg.to_owned()));
+        match self {
+            Self::Character(c) if !(b'!'..=b'~').contains(c) => {
+                invalid("SAM `A` value must be a printable ASCII character")
+            },
+            Self::String(s) if !s.iter().all(|b| (b' '..=b'~').contains(b)) => {
+                invalid("SAM `Z` value must be printable ASCII (space to `~`)")
+            },
+            Self::Hex(h)
+                if !h.len().is_multiple_of(2)
+                    || !h.iter().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')) =>
+            {
+                invalid("SAM `H` value must be an even number of uppercase hex digits")
+            },
+            Self::Float(x) if !x.is_finite() => invalid("SAM `f` value must be finite"),
+            Self::Array(AuxArrayBuf::Float(v)) if !v.iter().all(|x| x.is_finite()) => {
+                invalid("SAM `B:f` elements must be finite")
+            },
+            _ => Ok(()),
+        }
+    }
+
     /// Stores `n` in the narrowest BAM integer type that holds it, preferring unsigned types in the
     /// order `C`, `c`, `S`, `s`, `I`, `i` (the choice made by htslib and noodles).
     ///

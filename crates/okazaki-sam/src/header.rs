@@ -14,6 +14,7 @@ use std::path::Path;
 
 /// A reference sequence entry (`@SQ` / BAM binary reference table).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct ReferenceSequence {
     /// Reference name (`SN`), without a NUL terminator.
@@ -34,6 +35,7 @@ impl ReferenceSequence {
 
 /// A parsed SAM header line (e.g., `@HD`, `@SQ`, `@RG`, `@PG`, `@CO`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum HeaderRecord {
     /// Structured `@HD`, `@SQ`, `@RG`, `@PG` (or custom `@XX`) line with ordered `(tag, value)`
@@ -96,6 +98,7 @@ impl HeaderRecord {
 
 /// Sort order of the alignments of a file, the `SO` field of the `@HD` line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum SortOrder {
     /// `unknown`.
