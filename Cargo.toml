@@ -50,7 +50,7 @@ okazaki-csi = { path = "crates/okazaki-csi", version = "0.3.0", default-features
 okazaki-fasta = { path = "crates/okazaki-fasta", version = "0.3.0", default-features = false }
 okazaki-fastq = { path = "crates/okazaki-fastq", version = "0.3.0", default-features = false }
 okazaki-sam = { path = "crates/okazaki-sam", version = "0.3.0", default-features = false }
-okazaki-seq = { path = "crates/okazaki-seq", version = "0.3.0", default-features = false }
+okazaki-seq = { path = "crates/okazaki-seq", version = "0.1.0", default-features = false }
 okazaki-vcf = { path = "crates/okazaki-vcf", version = "0.3.0", default-features = false }
 
 [profile.release]
