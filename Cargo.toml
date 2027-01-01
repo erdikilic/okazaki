@@ -37,7 +37,7 @@ memchr = "2.8"
 ndarray = { version = "0.17", default-features = false, features = ["std"] }
 rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
-sirocco = "0.3.1"
+sirocco = "0.4.3"
 tokio = { version = "1.54", default-features = false }
 zlib-rs = "0.6"
 zstd = { version = "0.14", default-features = false }
